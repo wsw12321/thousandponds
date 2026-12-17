@@ -1,4 +1,4 @@
 [workspace]
-members = ["crates/core"]
+members = ["crates/core", "crates/runtime"]
 exclude = ["desktop/src-tauri"]
 resolver = "3"
