@@ -1,6 +1,6 @@
 # 千潭阁
 
-面向个人用户的多助手管理产品。用户可以建立多个助手水系，由源泉持续待命并调度下级助手。首版支持 OpenAI Responses 协议服务和本机 Codex CLI、Claude CLI。
+面向个人用户的多助手管理产品。用户可以建立多个助手水系，由源泉持续待命并调度下级助手。首版支持 OpenAI Responses 协议服务和本机 Codex CLI、Claude Code CLI 和 OpenCode CLI。
 
 ## 名称
 
@@ -43,11 +43,11 @@
 ## 首版能力
 
 - 通过配置 URL 和 API Key 使用兼容 OpenAI Responses 协议的服务。
-- 调用用户本机安装的 Codex CLI 与 Claude CLI。
+- 调用用户本机安装的 Codex CLI、Claude Code CLI 和 OpenCode CLI。
 - 创建多层级助手，支持助手创建、调度和管理下级助手。
 - 管理助手长期记忆，并由多个源泉保持 24 小时待命。
 
-首版范围见[首版需求](需求分析与产品规划.md)。
+首版范围见[首版需求](需求分析与产品规划.md)。开发与验证进展见[技术选型](docs/v1/调研与技术选型.md)和[验收计划](docs/v1/实现与验收计划.md)。
 
 ## 后续工作
 
