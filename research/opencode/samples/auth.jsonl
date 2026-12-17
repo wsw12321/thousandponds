@@ -1,0 +1,2 @@
+{"type":"step_start","timestamp":0,"sessionID":"ses_1","part":{"id":"prt_2","sessionID":"ses_1","messageID":"msg_3","type":"step-start"}}
+{"type":"error","timestamp":27,"sessionID":"ses_1","error":{"type":"provider.auth","message":"Unauthorized [redacted]","status":401,"response":{"body":"{\"error\": {\"message\": \"Unauthorized [redacted]\"}}"}}}

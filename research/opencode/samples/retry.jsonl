@@ -1,0 +1,4 @@
+{"type":"step_start","timestamp":0,"sessionID":"ses_1","part":{"id":"prt_2","sessionID":"ses_1","messageID":"msg_3","type":"step-start"}}
+{"type":"retry","timestamp":4,"sessionID":"ses_1","messageID":"msg_3","attempt":2,"nextRetryAt":2292,"error":{"type":"provider.rate-limit","message":"limited","status":429,"response":{"body":"{\"error\":{\"message\":\"limited\"}}"},"retryAfterMs":1000}}
+{"type":"text","timestamp":2350,"sessionID":"ses_1","part":{"id":"prt_4","sessionID":"ses_1","messageID":"msg_3","type":"text","text":"测试通过","time":{"start":2345,"end":2350}}}
+{"type":"step_finish","timestamp":2355,"sessionID":"ses_1","part":{"id":"prt_5","sessionID":"ses_1","messageID":"msg_3","type":"step-finish","reason":"stop","cost":0,"tokens":{"input":7,"output":2,"reasoning":0,"cache":{"read":0,"write":0}}}}
