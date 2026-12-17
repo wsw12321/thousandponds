@@ -1,0 +1,152 @@
+use crate::*;
+use rusqlite::{OptionalExtension, Params, Row};
+
+pub(crate) fn list<T>(
+    db: &Connection,
+    sql: &str,
+    params: impl Params,
+    map: fn(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    Ok(db
+        .prepare(sql)?
+        .query_map(params, map)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+// Map only public columns by name so adding a runtime-only column cannot expose it.
+macro_rules! row_model {
+    ($ty:ident { $($field:ident),+ }) => {
+        impl $ty {
+            pub(crate) fn read(r:&Row<'_>)->rusqlite::Result<Self>{
+                Ok(Self { $($field:r.get(stringify!($field))?),+ })
+            }
+        }
+    }
+}
+row_model!(Assistant {
+    id,
+    root_id,
+    parent_id,
+    creator_id,
+    name,
+    deletable,
+    service_id,
+    created_at,
+    deleted_at
+});
+row_model!(Service {
+    id,
+    root_id,
+    url,
+    model,
+    allow_delegation,
+    configured,
+    created_at
+});
+row_model!(Session {
+    id,
+    assistant_id,
+    service_id,
+    created_at
+});
+row_model!(Task {
+    id,
+    root_id,
+    assistant_id,
+    initiator_id,
+    parent_id,
+    session_id,
+    service_id,
+    backend,
+    prompt,
+    status,
+    result,
+    created_at,
+    updated_at
+});
+row_model!(Memory {
+    id,
+    assistant_id,
+    task_id,
+    body,
+    state,
+    created_at,
+    confirmed_at
+});
+row_model!(Event {
+    seq,
+    task_id,
+    assistant_id,
+    kind,
+    detail,
+    created_at
+});
+
+pub(crate) fn assistant(db: &Connection, id: &str) -> Result<Assistant> {
+    db.query_row(
+        "SELECT * FROM assistants WHERE id=?1 AND deleted_at IS NULL",
+        [id],
+        Assistant::read,
+    )
+    .optional()?
+    .ok_or(Error::Invalid("助手不存在或已删除"))
+}
+
+pub(crate) fn task(db: &Connection, id: &str) -> Result<Task> {
+    db.query_row("SELECT * FROM tasks WHERE id=?1", [id], Task::read)
+        .optional()?
+        .ok_or(Error::Invalid("任务不存在"))
+}
+
+pub(crate) fn leased(db: &Connection, lease: &Lease) -> Result<Task> {
+    db.query_row(
+        "SELECT * FROM tasks WHERE id=?1 AND token=?2 AND status='running'",
+        [&lease.task.id, &lease.token],
+        Task::read,
+    )
+    .optional()?
+    .ok_or(Error::Stale)
+}
+
+pub(crate) fn service(db: &Connection, id: &str) -> Result<RuntimeService> {
+    db.query_row(
+        "SELECT *, credential_ref IS NOT NULL AS configured FROM bound_services WHERE id=?1",
+        [id],
+        |r| {
+            Ok(RuntimeService {
+                service: Service::read(r)?,
+                credential_ref: r.get("credential_ref")?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or(Error::Invalid("服务配置不可用"))
+}
+
+impl Store {
+    pub fn snapshot(&self) -> Result<Snapshot> {
+        let mut db = self.connect()?;
+        let tx = db.transaction()?;
+        let snapshot = Snapshot {
+            assistants: list(&tx, "SELECT * FROM assistants ORDER BY rowid", [], Assistant::read)?,
+            services: list(
+                &tx,
+                "SELECT id,root_id,url,model,allow_delegation,credential_ref IS NOT NULL AS configured,created_at
+                FROM bound_services ORDER BY created_at,id",
+                [],
+                Service::read,
+            )?,
+            sessions: list(&tx, "SELECT * FROM sessions ORDER BY rowid", [], Session::read)?,
+            tasks: list(&tx, "SELECT * FROM tasks ORDER BY rowid", [], Task::read)?,
+            memories: list(&tx, "SELECT * FROM memories ORDER BY rowid", [], Memory::read)?,
+            events: list(
+                &tx,
+                "SELECT events.*, tasks.assistant_id FROM events JOIN tasks ON tasks.id=events.task_id ORDER BY seq",
+                [],
+                Event::read,
+            )?,
+        };
+        tx.commit()?;
+        Ok(snapshot)
+    }
+}

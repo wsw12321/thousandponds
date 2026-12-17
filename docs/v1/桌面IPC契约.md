@@ -12,7 +12,7 @@ type Request =
   | { op: 'delete_assistant', id: ID }
   | { op: 'configure', assistantId: ID, url: string, model: string, apiKey: string, allowDelegation: boolean }
   | { op: 'bind_service', assistantId: ID, serviceId: ID|null }
-  | { op: 'submit', assistantId: ID, sessionId: ID|null, prompt: string }
+  | { op: 'submit', assistantId: ID, sessionId: ID|null, prompt: string, serviceId: ID, authorized: true }
   | { op: 'submit_cli', assistantId: ID, backend: Cli, model: string, prompt: string, apiKey: string, authorized: true }
   | { op: 'cancel', taskId: ID }
   | { op: 'retry', taskId: ID }
@@ -40,6 +40,6 @@ type Snapshot = {
 ```
 
 - 初始化、写后及窗口恢复刷新 snapshot。可见时串行轮询，防止旧结果覆盖新状态。时间戳 Unix 毫秒。数组顺序、字段意义见[核心接口契约](核心接口契约.md)。已删除助手保留历史身份。历史会话不可跨助手或版本继续。
-- 创建助手返回助手 ID，configure 返回服务 ID，submit / submit_cli 返回任务 ID，add_memory 返回记忆 ID。通过返回的任务 ID 查 sessionId。服务切换显式选择同水系的活动绑定版本。切换后旧版本无人使用才由 Rust 回收钥匙串引用。
+- 创建助手返回助手 ID，configure 返回服务 ID，submit / submit_cli 返回任务 ID，add_memory 返回记忆 ID。通过返回的任务 ID 查 sessionId。Responses 确认时一并提交用户审阅过的 serviceId，入队事务内再次核验绑定；若此时已切换服务则要求重新确认。服务切换显式选择同水系的活动绑定版本。切换后旧版本无人使用才由 Rust 回收钥匙串引用。
 - 登录启动默认不主动注册，需用户切换。关窗隐藏，托盘/再次启动恢复，明确退出终止进程。UI 只显示 worker 实际状态，不声称连续在线时长。
-- 仅 configure 和 submit_cli 接收 apiKey，输入使用 password，不记录日志或浏览器持久化，提交后清空。CLI 仅限用户逐次同意发送的文本，固定工具及参数和新建空临时目录，禁止自动调用、重试和复用 Responses 凭证/记忆/历史。提交后任务含此次 prompt，须在确认前提示可能计费和本地留存。取消/领取均消耗一次性授权，重启不重发。
+- 仅 configure 和 submit_cli 接收 apiKey，输入使用 password，不记录日志或浏览器持久化，提交后清空。CLI 的用户输入仅限逐次同意的文本。调用前说明工具还可能附带内置指令、临时目录等运行信息，固定工具及参数和新建空临时目录，禁止自动调用、重试和复用 Responses 凭证/记忆/历史。提交后任务含此次 prompt，须在确认前提示可能计费和本地留存。取消/领取均消耗一次性授权，重启不重发。
