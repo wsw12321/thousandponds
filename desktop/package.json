@@ -7,6 +7,7 @@
     "node": "^22.12.0 || >=24"
   },
   "scripts": {
+    "start": "npm run build && cargo run --locked --manifest-path src-tauri/Cargo.toml",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "test:ui": "npm run build && cargo build --locked --manifest-path ../crates/runtime/Cargo.toml --example desktop_fixture && playwright test",

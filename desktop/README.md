@@ -21,7 +21,7 @@ CHROMIUM_PATH=/usr/bin/chromium npm run test:ui
 
 - `npm run build` 检查 TypeScript，输出 `dist/`。
 - `npm run test:ui` 重新构建页面和 Rust `desktop_fixture`，在回环地址 `127.0.0.1:4198` 预览生产构建，使用与桌面配置一致的内容安全策略。`tests/desktop.spec.ts` 用 Playwright 操作页面。测试桥将 IPC 请求交给临时进程，真实执行分派、SQLite 和任务调度。凭证库、模型、三种 CLI 和登录启动均使用离线替身。`tests/transport.spec.ts` 另行模拟连接故障及授权期间服务变更。
-- `npm run tauri dev` 启动桌面应用，使用实际本机数据及系统服务。此入口与测试进程彼此独立。需要验证外部服务时，先确认费用、数据范围和授权。
+- `npm start` 构建并启动桌面应用，使用实际本机数据及系统服务。此入口与测试进程彼此独立。需要验证外部服务时，先确认费用、数据范围和授权。
 - `npm run tauri build` 构建应用。macOS 的系统钥匙串、登录启动、窗口恢复、签名、安装和长时间运行需按[验收计划](../docs/v1/实现与验收计划.md)在目标主机另验。
 
 ## 使用顺序
