@@ -1,0 +1,12 @@
+[package]
+name = "thousandponds-sqlite-research"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.89"
+
+[workspace]
+
+[dev-dependencies]
+rusqlite = { version = "=0.44.0", features = ["bundled", "backup"] }
+tempfile = "3.27"
