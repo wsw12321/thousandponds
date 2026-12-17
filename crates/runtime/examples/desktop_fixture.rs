@@ -1,0 +1,431 @@
+//! Offline UI harness. The production executable has no fixture switch or stdin bridge.
+//! Each invocation owns an empty temporary database. Only synthetic input belongs here.
+use std::{
+    collections::HashSet,
+    io::{self, BufRead, Write},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+use thousandponds_core::{Action, Backend, Lease, Service, Store};
+use thousandponds_runtime::{
+    app::{Autostart, CliSubmission, Desktop},
+    credentials::{ApiKey, Vault},
+    responses::{Turn, TurnError},
+    worker::Runtime,
+};
+use uuid::Uuid;
+use zeroize::Zeroize;
+
+#[derive(Default)]
+struct Login(AtomicBool);
+
+impl Autostart for Login {
+    fn enabled(&self) -> Option<bool> {
+        Some(self.0.load(Ordering::Relaxed))
+    }
+    fn set_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.0.store(enabled, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct FixtureVault {
+    ids: Mutex<HashSet<String>>,
+    locked: AtomicBool,
+}
+
+impl Vault for FixtureVault {
+    fn supported(&self) -> bool {
+        true
+    }
+    fn save(&self, _: &str, _: &str, _: ApiKey) -> Result<String, String> {
+        if self.locked.load(Ordering::Relaxed) {
+            return Err("测试凭证库已锁定".into());
+        }
+        let id = Uuid::new_v4().to_string();
+        self.ids.lock().unwrap().insert(id.clone());
+        Ok(id)
+    }
+    fn read(&self, reference: &str, _: &str, _: &str) -> Result<ApiKey, String> {
+        if !self.ids.lock().unwrap().contains(reference) {
+            return Err("缺少测试凭证".into());
+        }
+        ApiKey::new("fixture-only".into())
+    }
+    fn delete(&self, reference: &str) -> Result<(), String> {
+        if self.locked.load(Ordering::Relaxed) {
+            return Err("测试凭证库已锁定".into());
+        }
+        self.ids.lock().unwrap().remove(reference);
+        Ok(())
+    }
+}
+
+struct FixtureCli;
+
+impl CliSubmission for FixtureCli {
+    fn submit(
+        &self,
+        store: &Store,
+        assistant: &str,
+        backend: Backend,
+        _: &str,
+        prompt: &str,
+        mut key: String,
+    ) -> Result<String, String> {
+        key.zeroize();
+        store
+            .submit_cli(assistant, backend, prompt)
+            .map(|task| task.id)
+            .map_err(|e| e.to_string())
+    }
+    fn revoke(&self, _: &str) {}
+}
+
+fn call(name: &str, args: Value, action: Action) -> Turn {
+    let id = Uuid::new_v4().to_string();
+    let output = vec![json!({
+        "type":"function_call", "name":name, "arguments":args.to_string(), "call_id":id
+    })];
+    Turn::Call {
+        output,
+        call_id: id,
+        action,
+    }
+}
+
+#[derive(Default)]
+struct Fixture {
+    interrupted: AtomicBool,
+    stopping: AtomicBool,
+}
+
+impl Runtime for Fixture {
+    fn turn(&self, _: &Service, _: &ApiKey, input: &[Value]) -> Result<Turn, TurnError> {
+        let last = input
+            .last()
+            .ok_or_else(|| TurnError::Failed("测试输入为空".into()))?;
+        let prompt = input
+            .iter()
+            .rev()
+            .find(|v| v["role"] == "user")
+            .and_then(|v| v["content"].as_str())
+            .unwrap_or_default();
+
+        if last["type"] == "function_call_output" {
+            let data: Value = serde_json::from_str(last["output"].as_str().unwrap_or_default())
+                .unwrap_or(Value::Null);
+            if let Some(children) = data["children"].as_array() {
+                let Some(id) = children.first().and_then(|v| v["id"].as_str()) else {
+                    return Err(TurnError::Failed("测试需要绑定同一服务的下级助手".into()));
+                };
+                let next = if prompt == "三级协作" {
+                    "二级协作"
+                } else {
+                    "末级汇报"
+                };
+                return Ok(call(
+                    "delegate",
+                    json!({"assistant_id":id,"prompt":next}),
+                    Action::Delegate {
+                        assistant_id: id.to_owned(),
+                        prompt: next.into(),
+                    },
+                ));
+            }
+            return Ok(Turn::Final("测试工具已返回结果".into()));
+        }
+
+        Ok(match prompt {
+            "三级协作" | "二级协作" => {
+                call("list_children", json!({}), Action::ListChildren)
+            }
+            "创建支流" => call(
+                "create_child",
+                json!({"name":"新支流"}),
+                Action::CreateChild {
+                    name: "新支流".into(),
+                },
+            ),
+            "建议记忆" => call(
+                "suggest_memory",
+                json!({"body":"喜欢茉莉花茶"}),
+                Action::SuggestMemory {
+                    body: "喜欢茉莉花茶".into(),
+                },
+            ),
+            "模拟中断" if !self.interrupted.fetch_xor(true, Ordering::Relaxed) => {
+                return Err(TurnError::Interrupted("模拟中断，请手动重试".into()));
+            }
+            "等待取消" => {
+                for _ in 0..100 {
+                    if self.stopping.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Turn::Final("已结束等待".into())
+            }
+            _ => {
+                let memory = input
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .and_then(|item| serde_json::from_str::<Value>(item["content"].as_str()?).ok())
+                    .filter(|item| item["type"] == "retained_memories");
+                let retained = memory
+                    .as_ref()
+                    .and_then(|item| item["items"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item["body"].as_str())
+                    .collect::<Vec<_>>();
+                Turn::Final(format!("本地测试应答：{prompt} {}", retained.join("、")))
+            }
+        })
+    }
+
+    fn cli(&self, _: &Store, lease: &Lease) -> Result<String, TurnError> {
+        Ok(format!("本机工具测试应答：{}", lease.task.backend.as_str()))
+    }
+    fn shutdown(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let desktop = Desktop::with_runtime(
+        &dir.path().join("data"),
+        Login::default(),
+        Arc::new(FixtureVault::default()),
+        Arc::new(Fixture::default()),
+        FixtureCli,
+    )?;
+    let mut output = io::stdout().lock();
+    for line in io::stdin().lock().lines() {
+        let request = serde_json::from_str(&line?).unwrap_or(Value::Null);
+        writeln!(output, "{}", desktop.dispatch(request))?;
+        output.flush()?;
+    }
+    desktop.shutdown();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{path::Path, time::Instant};
+
+    fn app(path: &Path, vault: &Arc<FixtureVault>) -> Desktop {
+        Desktop::with_runtime(
+            path,
+            Login::default(),
+            vault.clone(),
+            Arc::new(Fixture::default()),
+            FixtureCli,
+        )
+        .unwrap()
+    }
+
+    fn write(host: &Desktop, command: Value) -> Value {
+        let reply = host.dispatch(command);
+        assert_eq!(reply["ok"], true, "{reply}");
+        reply["id"].clone()
+    }
+
+    fn snapshot(host: &Desktop) -> Value {
+        host.dispatch(json!({"op":"snapshot"}))["snapshot"].take()
+    }
+
+    fn create(host: &Desktop, parent: Value) -> Value {
+        write(
+            host,
+            json!({"op":"create_assistant","name":"测试助手","parentId":parent,"deletable":false}),
+        )
+    }
+
+    fn configure(id: &Value) -> Value {
+        json!({"op":"configure","assistantId":id, "model":"example", "allowDelegation":true,
+               "url":"https://example.invalid/v1/responses","apiKey":"fixture-secret"})
+    }
+
+    #[test]
+    fn key_rotation_and_failure_leave_only_needed_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data");
+        let vault = Arc::new(FixtureVault::default());
+        let count = || vault.ids.lock().unwrap().len();
+        let host = app(&path, &vault);
+        let owner = create(&host, Value::Null);
+        let child = create(&host, owner.clone());
+        let first = write(&host, configure(&owner));
+        write(
+            &host,
+            json!({"op":"bind_service","assistantId":child,"serviceId":first}),
+        );
+        vault.locked.store(true, Ordering::Relaxed);
+        assert_eq!(host.dispatch(configure(&owner))["ok"], false);
+        assert_eq!(snapshot(&host)["assistants"][0]["serviceId"], first);
+        vault.locked.store(false, Ordering::Relaxed);
+        assert_eq!(host.dispatch(configure(&json!("missing")))["ok"], false);
+        assert_eq!(count(), 1);
+        let second = write(&host, configure(&owner));
+        assert_ne!(first, second);
+        let mut request = json!({"op":"submit","assistantId":owner,"sessionId":null,
+            "prompt":"计划","serviceId":first,"authorized":true});
+        assert_eq!(host.dispatch(request.clone())["ok"], false);
+        request["serviceId"] = second.clone();
+        request["authorized"] = json!(false);
+        assert_eq!(host.dispatch(request.clone())["ok"], false);
+        request.as_object_mut().unwrap().remove("authorized");
+        assert_eq!(host.dispatch(request)["ok"], false);
+        assert_eq!(snapshot(&host)["tasks"], json!([]));
+        assert_eq!(count(), 2);
+        vault.locked.store(true, Ordering::Relaxed);
+        write(
+            &host,
+            json!({"op":"bind_service","assistantId":child,"serviceId":null}),
+        );
+        assert_eq!(count(), 2);
+        drop(host);
+        vault.locked.store(false, Ordering::Relaxed);
+        let host = app(&path, &vault);
+        assert_eq!(count(), 1);
+        assert_eq!(
+            host.dispatch(json!({"op":"bind_service","assistantId":child,"serviceId":first}))["ok"],
+            false
+        );
+        let view = snapshot(&host);
+        assert_eq!(view["services"].as_array().unwrap().len(), 1);
+        assert!(!view.to_string().contains("fixture-secret"));
+        for id in vault.ids.lock().unwrap().iter() {
+            assert!(!view.to_string().contains(id));
+        }
+        write(
+            &host,
+            json!({"op":"bind_service","assistantId":owner,"serviceId":null}),
+        );
+        assert_eq!(count(), 0);
+    }
+
+    fn wait(host: &Desktop, id: &Value, status: &str) -> Value {
+        let started = Instant::now();
+        loop {
+            let data = snapshot(host);
+            let task = data["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == *id)
+                .unwrap();
+            if task["status"] == status {
+                return data;
+            }
+            assert!(started.elapsed().as_secs() < 8, "{task}");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    #[test]
+    fn owner_request_uses_real_worker_and_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data");
+        let vault = Arc::new(FixtureVault::default());
+        let host = app(&path, &vault);
+        assert_eq!(snapshot(&host)["workerRunning"], true);
+        write(&host, json!({"op":"set_autostart","enabled":true}));
+        assert_eq!(snapshot(&host)["autostart"], true);
+        let owner = create(&host, Value::Null);
+        let child = create(&host, owner.clone());
+        let leaf = create(&host, child.clone());
+        let service = write(&host, configure(&owner));
+        for id in [&child, &leaf] {
+            write(
+                &host,
+                json!({"op":"bind_service","assistantId":id,"serviceId":service}),
+            );
+        }
+
+        let submit = |prompt| {
+            write(
+                &host,
+                json!({
+                    "op":"submit","assistantId":owner,"sessionId":null,"prompt":prompt,
+                    "serviceId":service,"authorized":true
+                }),
+            )
+        };
+        let chain = wait(&host, &submit("三级协作"), "succeeded");
+        assert_eq!(chain["tasks"].as_array().unwrap().len(), 3);
+        for (i, id) in [&owner, &child, &leaf].iter().enumerate() {
+            assert_eq!(chain["tasks"][i]["assistantId"], **id);
+            if i > 0 {
+                assert_eq!(chain["tasks"][i]["parentId"], chain["tasks"][i - 1]["id"]);
+            }
+        }
+        let suggestion = wait(&host, &submit("建议记忆"), "succeeded");
+        let memory = &suggestion["memories"][0];
+        assert_eq!(memory["state"], "pending");
+        write(
+            &host,
+            json!({"op":"review_memory","id":memory["id"],"state":"retained"}),
+        );
+        let recalled = wait(&host, &submit("花茶"), "succeeded");
+        assert!(
+            recalled["tasks"].as_array().unwrap().last().unwrap()["result"]
+                .as_str()
+                .unwrap()
+                .contains("喜欢茉莉花茶")
+        );
+
+        let interrupted = submit("模拟中断");
+        wait(&host, &interrupted, "interrupted");
+        write(&host, json!({"op":"retry","taskId":interrupted}));
+        wait(&host, &interrupted, "succeeded");
+
+        let pending = submit("等待取消");
+        wait(&host, &pending, "running");
+        write(&host, json!({"op":"cancel","taskId":pending}));
+        wait(&host, &pending, "cancelled");
+        host.shutdown();
+        assert_eq!(snapshot(&host)["workerRunning"], false);
+        drop(host);
+        let reopened = app(&path, &vault);
+        assert_eq!(snapshot(&reopened)["memories"][0]["state"], "retained");
+        wait(&reopened, &pending, "cancelled");
+    }
+
+    #[test]
+    fn reject_unapproved_cli_without_echo_or_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = app(&dir.path().join("data"), &Arc::new(FixtureVault::default()));
+        let owner = create(&host, Value::Null);
+        let request = json!({"op":"submit_cli","assistantId":owner,"prompt":"归纳本段文本",
+            "backend":"codex","model":"example","apiKey":"hidden-key","authorized":true});
+        for (field, invalid) in [
+            ("apiKey", json!({"unexpected":"hidden-key"})),
+            ("backend", json!("responses")),
+            ("authorized", json!(false)),
+            ("prompt", json!("hidden-key")),
+            ("cwd", json!("/")),
+        ] {
+            let mut command = request.clone();
+            command[field] = invalid;
+            let result = host.dispatch(command);
+            assert_eq!(result["ok"], false);
+            assert!(!result.to_string().contains("hidden-key"));
+        }
+        assert_eq!(snapshot(&host)["tasks"], json!([]));
+        let task = write(&host, request);
+        let saved = wait(&host, &task, "succeeded");
+        assert!(!saved.to_string().contains("hidden-key"));
+        assert_eq!(saved["tasks"][0]["assistantId"], owner);
+    }
+}

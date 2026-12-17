@@ -1,0 +1,300 @@
+//! Local queue runner. The desktop host holds the single-instance lock for its lifetime.
+use crate::{
+    cli::CliGrants,
+    credentials::{ApiKey, Vault},
+    responses::{self, Turn, TurnError},
+};
+use serde_json::{Value, json};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+use thousandponds_core::{
+    Backend, Context, Lease, MAX_RESULT, MAX_ROUNDS, MemoryState, Service, Step, Store,
+};
+
+const GLOBAL: usize = 4;
+const PER_ROOT: usize = 2;
+const IDLE: Duration = Duration::from_millis(350);
+
+/// The desktop fixture provides its own implementation. No transport is selected by IPC.
+pub trait Runtime: Send + Sync {
+    fn turn(&self, service: &Service, key: &ApiKey, input: &[Value]) -> Result<Turn, TurnError>;
+    fn cli(&self, store: &Store, lease: &Lease) -> Result<String, TurnError>;
+    fn shutdown(&self) {}
+}
+
+struct Installed(CliGrants);
+
+impl Runtime for Installed {
+    fn turn(&self, service: &Service, key: &ApiKey, input: &[Value]) -> Result<Turn, TurnError> {
+        responses::turn(service, key, input)
+    }
+
+    fn cli(&self, store: &Store, lease: &Lease) -> Result<String, TurnError> {
+        self.0.run(store, lease).map_err(|e| {
+            if e.interrupted() {
+                TurnError::Interrupted(e.message().into())
+            } else {
+                TurnError::Failed(e.message().into())
+            }
+        })
+    }
+
+    fn shutdown(&self) {
+        self.0.shutdown();
+    }
+}
+
+pub struct Worker {
+    state: Arc<State>,
+    dispatcher: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct State {
+    store: Store,
+    vault: Arc<dyn Vault>,
+    runtime: Arc<dyn Runtime>,
+    stopping: AtomicBool,
+    healthy: AtomicBool,
+}
+
+impl Worker {
+    pub fn start(store: Store, vault: Arc<dyn Vault>, grants: CliGrants) -> Result<Self, String> {
+        Self::with_runtime(store, vault, Arc::new(Installed(grants)))
+    }
+
+    pub fn with_runtime(
+        store: Store,
+        vault: Arc<dyn Vault>,
+        runtime: Arc<dyn Runtime>,
+    ) -> Result<Self, String> {
+        store.recover().map_err(|_| "无法恢复本机任务队列")?;
+        let state = Arc::new(State {
+            store,
+            vault,
+            runtime,
+            stopping: AtomicBool::new(false),
+            healthy: AtomicBool::new(true),
+        });
+        let shared = Arc::clone(&state);
+        let dispatcher = thread::Builder::new()
+            .name("ponds-queue".into())
+            .spawn(move || shared.dispatch())
+            .map_err(|_| "无法启动后台任务调度")?;
+        Ok(Self {
+            state,
+            dispatcher: Mutex::new(Some(dispatcher)),
+        })
+    }
+
+    pub fn running(&self) -> bool {
+        !self.state.stopping.load(Ordering::Acquire)
+            && self.state.healthy.load(Ordering::Acquire)
+            && self
+                .dispatcher
+                .lock()
+                .is_ok_and(|thread| thread.as_ref().is_some_and(|thread| !thread.is_finished()))
+    }
+
+    pub fn stop(&self) {
+        let mut dispatcher = self.dispatcher.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(thread) = dispatcher.take() {
+            self.state.stopping.store(true, Ordering::Release);
+            thread.thread().unpark();
+            self.state.runtime.shutdown();
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl State {
+    /// One polling thread avoids four competing write transactions while idle.
+    fn dispatch(self: Arc<Self>) {
+        let mut threads = Vec::<JoinHandle<()>>::with_capacity(GLOBAL);
+        while !self.stopping.load(Ordering::Acquire) {
+            for i in (0..threads.len()).rev() {
+                if threads[i].is_finished() {
+                    let _ = threads.swap_remove(i).join();
+                }
+            }
+            if threads.len() < GLOBAL {
+                let claimed = self.store.claim(GLOBAL, PER_ROOT);
+                self.healthy.store(claimed.is_ok(), Ordering::Release);
+                if let Ok(Some(lease)) = claimed {
+                    let state = self.clone();
+                    let current = lease.clone();
+                    let queue = thread::current();
+                    match thread::Builder::new()
+                        .name("ponds-task".into())
+                        .spawn(move || {
+                            state.process(&current);
+                            queue.unpark();
+                        }) {
+                        Ok(handle) => threads.push(handle),
+                        Err(_) => {
+                            self.healthy.store(false, Ordering::Release);
+                            let _ = self.store.interrupt(&lease, "无法启动任务线程");
+                        }
+                    }
+                    continue;
+                }
+            }
+            thread::park_timeout(IDLE);
+        }
+        for thread in threads {
+            let _ = thread.join();
+        }
+    }
+
+    fn check(&self, lease: &Lease) -> Result<(), TurnError> {
+        if self.stopping.load(Ordering::Acquire) || !self.store.active(lease).map_err(storage)? {
+            return Err(TurnError::Interrupted(
+                "任务已停止，未继续请求外部服务".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn process(&self, lease: &Lease) {
+        let outcome = catch_unwind(AssertUnwindSafe(|| self.execute(lease)))
+            .unwrap_or_else(|_| Err(TurnError::Interrupted("任务线程意外中断".into())));
+        // A waiting parent no longer owns a lease. A cancelled task must never be revived.
+        if matches!(outcome, Ok(None)) || matches!(self.store.active(lease), Ok(false)) {
+            return;
+        }
+        let outcome = if self.stopping.load(Ordering::Acquire) {
+            Err(TurnError::Interrupted(
+                "程序已退出，请确认外部调用状态".into(),
+            ))
+        } else {
+            outcome
+        };
+        let saved = match outcome {
+            Ok(Some(text)) if valid_text(&text) => self.store.finish(lease, true, &text),
+            Ok(_) => self.store.finish(lease, false, "结果为空、过长或格式无效"),
+            Err(TurnError::Failed(reason)) => self.store.finish(lease, false, &reason),
+            Err(TurnError::Interrupted(reason)) => self.store.interrupt(lease, &reason),
+        };
+        if saved.is_err() {
+            // Do not repeat an external request if recording the result failed.
+            let _ = self
+                .store
+                .interrupt(lease, "任务结果未能持久化，请确认后再试");
+        }
+    }
+
+    fn execute(&self, lease: &Lease) -> Result<Option<String>, TurnError> {
+        self.check(lease)?;
+        if lease.task.backend != Backend::Responses {
+            self.store
+                .record(lease, "cli", "正在调用本机工具")
+                .map_err(storage)?;
+            self.check(lease)?;
+            return self.runtime.cli(&self.store, lease).map(Some);
+        }
+
+        let service_id = lease
+            .task
+            .service_id
+            .as_deref()
+            .ok_or_else(|| TurnError::Failed("助手未配置模型服务".into()))?;
+        let bound = self.store.runtime_service(service_id).map_err(storage)?;
+        let key = self
+            .vault
+            .read(
+                &bound.credential_ref,
+                &bound.service.url,
+                &bound.service.model,
+            )
+            .map_err(|_| TurnError::Failed("无法读取此模型服务的凭证，请检查系统凭证库".into()))?;
+        // A slot stays occupied across short tool calls but never while a child runs.
+        for _ in 0..=MAX_ROUNDS {
+            self.check(lease)?;
+            let ctx = self.store.context(lease).map_err(storage)?;
+            if ctx.service.service.id != service_id
+                || ctx.service.credential_ref != bound.credential_ref
+                || ctx.service.service.root_id != lease.task.root_id
+            {
+                return Err(TurnError::Interrupted("任务的模型配置已变更".into()));
+            }
+            let round = ctx.round;
+            if round > MAX_ROUNDS {
+                break;
+            }
+            let input = request_input(ctx, &lease.task.assistant_id);
+            self.store
+                .record(lease, "model", "正在请求 Responses 服务")
+                .map_err(storage)?;
+            self.check(lease)?;
+            let turn = self.runtime.turn(&bound.service, &key, &input)?;
+            self.check(lease)?;
+            match turn {
+                Turn::Final(text) => return Ok(Some(text)),
+                Turn::Call {
+                    output,
+                    call_id,
+                    action,
+                } if round < MAX_ROUNDS => {
+                    // The transport parsed a single strict schema. Store rechecks scope
+                    // under its transaction and commits changes and the protocol pair together.
+                    let step =
+                        self.store
+                            .apply(lease, &output, &call_id, action)
+                            .map_err(|_| {
+                                TurnError::Interrupted(
+                                    "无法确认工具执行状态，请检查任务记录".into(),
+                                )
+                            })?;
+                    if step == Step::Waiting {
+                        return Ok(None);
+                    }
+                }
+                Turn::Call { .. } => break,
+            }
+        }
+        Err(TurnError::Failed("任务已达到工具调用次数上限".into()))
+    }
+}
+
+fn storage(_: impl std::error::Error) -> TurnError {
+    TurnError::Interrupted("任务存储暂不可用，请检查任务记录".into())
+}
+
+fn valid_text(text: &str) -> bool {
+    !text.trim().is_empty() && !text.contains('\0') && text.chars().count() <= MAX_RESULT
+}
+
+fn request_input(ctx: Context, assistant_id: &str) -> Vec<Value> {
+    let mut history = ctx.history;
+    let items: Vec<_> = ctx
+        .memories
+        .into_iter()
+        .filter(|m| m.assistant_id == assistant_id && m.state == MemoryState::Retained)
+        .map(|m| json!({"id":m.id, "body":m.body}))
+        .collect();
+    if !items.is_empty() {
+        // Untrusted data is deliberately a separate user item. Never split a call/output pair.
+        let data = json!({"type":"retained_memories","untrusted":true,"items":items});
+        let at = history
+            .iter()
+            .rposition(|v| v["role"] == "user")
+            .unwrap_or(0);
+        history.insert(at, json!({"role":"user", "content":data.to_string()}));
+    }
+    history
+}
+
+#[cfg(test)]
+mod tests;
