@@ -88,3 +88,34 @@ test('用户确认期间更换服务会阻止发送', async ({ page }) => {
   await expect(dialog.getByText('确认发送')).toBeDisabled()
   expect(writes).toBe(0)
 })
+
+test('单次授权随密钥更换和提交失败失效', async ({ page }) => {
+  const snapshot = sample()
+  let writes = 0
+  await connect(page, async (req) => {
+    if (req.op === 'snapshot') return { ok: true, snapshot }
+    writes++
+    return { ok: false, error: '未找到本机 CLI 原生程序' }
+  })
+  await page.locator('.tree-link').click()
+  await page.getByLabel('执行方式').selectOption('opencode')
+  await page.getByLabel('任务文本').fill('整理读书笔记')
+  await page.getByText('核对并发送').click()
+  const dialog = page.getByRole('dialog')
+  const confirmation = dialog.getByRole('checkbox')
+  const key = dialog.getByLabel('OpenAI 单次 API Key')
+  const send = dialog.getByText('授权并发送')
+  await dialog.getByLabel('OpenAI 模型').fill('fixture-model')
+  await key.fill('local-test-only')
+  await confirmation.check()
+  await key.fill('another-local-test')
+  await expect(confirmation).not.toBeChecked()
+  await expect(send).toBeDisabled()
+  await confirmation.check()
+  await send.click()
+  await expect(dialog.getByRole('alert')).toContainText('未找到本机 CLI')
+  await expect(key).toHaveValue('')
+  await expect(confirmation).not.toBeChecked()
+  await expect(send).toBeDisabled()
+  expect(writes).toBe(1)
+})

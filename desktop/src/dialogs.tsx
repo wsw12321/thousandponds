@@ -148,13 +148,14 @@ function ServiceInfo({ service }: { service: Service }) {
   )
 }
 
-function Secret({ label }: { label: string }) {
+function Secret({ label, onEdit }: { label: string; onEdit?: () => void }) {
   return (
     <label>
       {label}
       <input
         type="password"
         name="secret"
+        onInput={onEdit}
         autoComplete="new-password"
         placeholder="输入 API Key"
         spellCheck={false}
@@ -298,7 +299,7 @@ function ServiceForm({ a }: { a: Assistant }) {
 }
 
 function Send({ item }: { item: Extract<Modal, { name: 'send' }> }) {
-  const { snapshot, who, byId, write } = useApp()
+  const { snapshot, who, byId, write, busy } = useApp()
   const cli = item.backend !== 'responses'
   const provider = item.backend === 'claude' ? 'Anthropic' : 'OpenAI'
   const service = snapshot.services.find((s) => s.id === item.service)
@@ -307,7 +308,9 @@ function Send({ item }: { item: Extract<Modal, { name: 'send' }> }) {
   const stale = !cli && (!service || byId.get(item.id)?.serviceId !== item.service)
   function send(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
-    if (stale || !approved) return
+    if (stale || !approved || busy) return
+    // One attempt consumes the confirmation, even if the response is lost.
+    approve(false)
     const base = { assistantId: item.id, prompt: item.prompt }
     const done = (id: string | null) => {
       if (id) item.sent(id)
@@ -358,7 +361,7 @@ function Send({ item }: { item: Extract<Modal, { name: 'send' }> }) {
               }}
             />
           </label>
-          <Secret label={provider + ' 单次 API Key'} />
+          <Secret label={provider + ' 单次 API Key'} onEdit={() => approve(false)} />
           <small>
             <KeyRound size={14} />
             密钥仅供本次使用。工具在空临时目录运行，会附带工具自带说明、临时目录等信息，不附带本机既有历史、项目文件、记忆或旧授权。
@@ -381,7 +384,7 @@ function Send({ item }: { item: Extract<Modal, { name: 'send' }> }) {
         </>
       )}
       <label className="check">
-        <input type="checkbox" checked={approved} onChange={(e) => approve(e.target.checked)} />
+        <input type="checkbox" disabled={busy} checked={approved} onChange={(e) => approve(e.target.checked)} />
         {cli ? '同意仅为本次任务授权此工具和模型' : '同意本次请求的授权范围和可能产生的费用'}
       </label>
       <Submit
