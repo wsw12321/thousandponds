@@ -8,7 +8,7 @@ on:
       - "scripts/prepare_release.py"
       - "scripts/test_prepare_release.py"
   push:
-    branches: [feat/desktop-updater, main]
+    branches: [feat/desktop-updater, feat/linux-updater, main]
     tags: ["v*"]
 
 permissions:

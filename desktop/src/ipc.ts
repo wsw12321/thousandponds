@@ -11,7 +11,7 @@ export type UpdateRequest =
 export type UpdateStatus = {
   currentVersion: string
   channel: UpdateChannel
-  availability: 'ready' | 'unconfigured' | 'unsupported' | 'not_installed'
+  availability: 'ready' | 'unconfigured' | 'unsupported' | 'not_installed' | 'linux_manual' | 'appimage_unavailable'
   phase: 'idle' | 'checking' | 'available' | 'current' | 'ahead' | 'downloading' | 'installing' | 'failed'
   candidate: { version: string; notes: string; size: number } | null
   downloaded: number

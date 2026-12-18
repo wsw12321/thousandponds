@@ -1,20 +1,22 @@
 //! Only the two channel pointers and signed, validated release assets are fetched.
 //! Never follow a second redirect, forward credentials, or return a CDN URL in errors.
+use super::update_manifest::{CURRENT, DOWNLOAD};
 use std::io::Read;
 use tauri::Url;
 
 const NETWORK: &str = "更新服务连接失败或超时，请检查网络后重试。";
 const BAD_CONTENT: &str = "更新文件大小或内容校验失败，已停止更新。";
 const REDIRECT: &str = "更新下载地址不在受信任的发布位置，已停止更新。";
-#[cfg(windows)]
-const MISSING: &str = "此通道未发布更新清单或安装包，请稍后再试或打开发布页。";
+#[cfg(any(windows, target_os = "linux"))]
+const MISSING: &str = "此渠道尚未提供当前平台的更新清单或安装包，请稍后再试或打开发布页。";
 
 pub(super) fn endpoint(channel: &str) -> Result<Url, String> {
-    match channel {
-        "stable" => "https://github.com/wsw12321/thousandponds/releases/download/update-stable/windows-x86_64.json",
-        "preview" => "https://github.com/wsw12321/thousandponds/releases/download/update-preview/windows-x86_64.json",
-        _ => return Err(REDIRECT.into()),
-    }.parse().map_err(|_| REDIRECT.into())
+    if !matches!(channel, "stable" | "preview") {
+        return Err(REDIRECT.into());
+    }
+    format!("{DOWNLOAD}/update-{channel}/{}", CURRENT.feed())
+        .parse()
+        .map_err(|_| REDIRECT.into())
 }
 
 #[cfg(any(test, not(feature = "updater-fixture")))]
@@ -28,7 +30,13 @@ fn signed_cdn(raw: &str) -> Result<Url, String> {
         || url.fragment().is_some()
         || !url
             .path()
-            .starts_with("/github-production-release-asset/1500988729/")
+            .strip_prefix("/github-production-release-asset/1500988729/")
+            .is_some_and(|name| {
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
     {
         return Err(REDIRECT.into());
     }
@@ -50,6 +58,7 @@ fn read_bounded(
         if bytes.len() as u64 + n as u64 > limit {
             return Err(BAD_CONTENT.into());
         }
+        bytes.try_reserve(n).map_err(|_| BAD_CONTENT)?;
         bytes.extend_from_slice(&buf[..n]);
         progress(bytes.len() as u64);
     }
@@ -59,9 +68,18 @@ fn read_bounded(
     Ok(bytes)
 }
 
-#[cfg(all(windows, not(feature = "updater-fixture")))]
+#[cfg(all(target_os = "linux", feature = "updater-fixture"))]
+fn fixture_url(origin: &Url) -> Result<Url, String> {
+    // Preserve only the already checked path. No address, trust anchor or
+    // redirect can be supplied by the renderer, a response or a runtime env var.
+    let mut local = Url::parse("https://127.0.0.1:38443").map_err(|_| REDIRECT)?;
+    local.set_path(origin.path());
+    Ok(local)
+}
+
+#[cfg(any(target_os = "linux", all(windows, not(feature = "updater-fixture"))))]
 fn fetch(url: Url, _: &str, limit: u64, progress: impl FnMut(u64)) -> Result<Vec<u8>, String> {
-    use reqwest::{StatusCode, blocking::Client, header::LOCATION};
+    use reqwest::{StatusCode, blocking::Client};
     use std::time::Duration;
 
     let client = Client::builder()
@@ -70,26 +88,40 @@ fn fetch(url: Url, _: &str, limit: u64, progress: impl FnMut(u64)) -> Result<Vec
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(12))
-        .timeout(Duration::from_secs(if limit <= 65536 { 30 } else { 300 }))
-        .user_agent("ThousandPonds-Updater")
-        .build()
-        .map_err(|_| NETWORK)?;
-    let mut response = client
+        .timeout(Duration::from_secs(if limit <= 65536 { 30 } else { 300 }));
+    #[cfg(not(feature = "updater-fixture"))]
+    let client = client.user_agent("ThousandPonds-Updater");
+    #[cfg(feature = "updater-fixture")]
+    let (client, url) = {
+        let pem = option_env!("THOUSANDPONDS_FIXTURE_CA_PEM").ok_or(NETWORK)?;
+        let cert = reqwest::Certificate::from_pem(pem.as_bytes()).map_err(|_| NETWORK)?;
+        (
+            client
+                .tls_certs_only([cert])
+                .user_agent("ThousandPonds-Fixture-HTTPS"),
+            fixture_url(&url)?,
+        )
+    };
+    let client = client.build().map_err(|_| NETWORK)?;
+    let response = client
         .get(url)
         .header("Cache-Control", "no-cache")
         .send()
         .map_err(|_| NETWORK)?;
-    if response.status().is_redirection() {
+    #[cfg(not(feature = "updater-fixture"))]
+    let response = if response.status().is_redirection() {
         let location = response
             .headers()
-            .get(LOCATION)
+            .get(reqwest::header::LOCATION)
             .and_then(|s| s.to_str().ok())
             .ok_or(REDIRECT)?;
-        response = client
+        client
             .get(signed_cdn(location)?)
             .send()
-            .map_err(|_| NETWORK)?;
-    }
+            .map_err(|_| NETWORK)?
+    } else {
+        response
+    };
     match response.status() {
         StatusCode::OK => (),
         StatusCode::NOT_FOUND => return Err(MISSING.into()),
@@ -128,12 +160,12 @@ fn fetch(
     )
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) fn feed(channel: &str) -> Result<Vec<u8>, String> {
     fetch(endpoint(channel)?, channel, 64 * 1024, |_| {})
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) fn package(
     channel: &str,
     manifest: &super::update_manifest::Manifest,
@@ -154,7 +186,25 @@ mod tests {
 
     #[test]
     fn origin_and_one_repository_specific_cdn_are_closed_sets() {
-        assert_ne!(endpoint("stable").unwrap(), endpoint("preview").unwrap());
+        let expected = if cfg!(target_os = "linux") {
+            "linux-x86_64.json"
+        } else {
+            "windows-x86_64.json"
+        };
+        for channel in ["stable", "preview"] {
+            let url = endpoint(channel).unwrap();
+            assert_eq!(
+                url.as_str(),
+                format!(
+                    "https://github.com/wsw12321/thousandponds/releases/download/update-{channel}/{expected}"
+                )
+            );
+            #[cfg(all(target_os = "linux", feature = "updater-fixture"))]
+            assert_eq!(
+                fixture_url(&url).unwrap().as_str(),
+                format!("https://127.0.0.1:38443{}", url.path())
+            );
+        }
         assert!(endpoint("../preview").is_err());
         let path = "/github-production-release-asset/1500988729/asset";
         let cdn = format!("https://release-assets.githubusercontent.com{path}?token=temporary");
@@ -163,6 +213,9 @@ mod tests {
             cdn.replace("https:", "http:"),
             cdn.replace(".com/", ".com.evil/"),
             cdn.replace("1500988729", "1"),
+            cdn.replace("/asset?", "/asset/sub?"),
+            cdn.replace("/asset?", "/asset%2fsub?"),
+            cdn.replace("/asset?", "/?"),
             cdn.replace("https://", "https://user@"),
             cdn.replace(".com/", ".com:8443/"),
             format!("{cdn}#anchor"),

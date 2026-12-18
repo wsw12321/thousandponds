@@ -8,6 +8,7 @@ publish = false
 [workspace]
 
 [build-dependencies]
+serde_json = "1"
 tauri-build = { version = "2.8.1", features = [] }
 
 [dependencies]
@@ -27,6 +28,12 @@ tauri-plugin-autostart = "2.7.0"
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6.1"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_WindowsProgramming"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+tempfile = "3"
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 dirs = "7.0.0"
 tauri-plugin-updater = { version = "=2.14.1", default-features = false, features = ["rustls-tls"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "blocking"] }

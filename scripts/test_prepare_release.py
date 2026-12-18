@@ -5,6 +5,8 @@ import importlib.util
 import json
 from pathlib import Path
 import secrets
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -19,6 +21,25 @@ VERSION = "0.1.1-preview.1"
 EXERCISE = "--exercise-signer" in sys.argv
 if EXERCISE:
     sys.argv.remove("--exercise-signer")
+
+
+def elf_header(*, appimage=True):
+    # Synthetic test data only. No executable code or runtime is included.
+    header = bytearray(128)
+    header[:7] = b"\x7fELF\x02\x01\x01"
+    if appimage:
+        header[8:11] = b"AI\x02"
+    struct.pack_into("<HH", header, 16, 3, 62)
+    struct.pack_into("<Q", header, 40, 64)
+    struct.pack_into("<HH", header, 58, 64, 1)
+    return bytes(header)
+
+
+def linux_desktop(keys, *, fixture=False):
+    return b"\0".join([elf_header(appimage=False), release.APP_ID.encode(), b"__TAURI_BUNDLE_TYPE_VAR_APP",
+                       f"ThousandPonds-AppImage-v1:{VERSION}".encode(),
+                       b"ThousandPonds-Fixture-HTTPS" if fixture else b"ThousandPonds-Updater",
+                       *(value.encode() for value in keys.values())])
 
 
 class Preflight(unittest.TestCase):
@@ -81,8 +102,15 @@ class Preflight(unittest.TestCase):
     def test_unsupported_platform_or_wrong_asset_cannot_reach_signing(self):
         candidate = self.tmp / f"千潭阁_{VERSION}_x64-setup.exe"
         candidate.write_bytes(b"MZ")
-        with patch.object(release, "sys", SimpleNamespace(platform="linux")), self.assertRaises(release.Invalid):
-            release.prepare(candidate, self.tmp / "out", VERSION, "preview", "notes")
+        for platform, name in (("darwin", candidate.name), ("linux", candidate.name),
+                               ("linux", f"千潭阁_{VERSION}_aarch64.AppImage"),
+                               ("linux", f"千潭阁_{VERSION}_amd64.deb"),
+                               ("linux", "千潭阁_0.1.0_amd64.AppImage"),
+                               ("win32", f"千潭阁_{VERSION}_amd64.AppImage")):
+            with (patch.object(release, "sys", SimpleNamespace(platform=platform)),
+                  patch.object(release, "configured_keys", side_effect=AssertionError),
+                  self.assertRaises(release.Invalid)):
+                release.prepare(self.tmp / name, self.tmp / "out", VERSION, "preview", "notes")
         with patch.object(release, "sys", SimpleNamespace(platform="win32")):
             for source, destination in [(self.tmp / "renamed.exe", self.tmp / "out"),
                                         (candidate, self.tmp)]:
@@ -107,6 +135,51 @@ class Preflight(unittest.TestCase):
         for marker in (b"MZ", b"d\x86", b"thousandponds", b"second_public", b"first_public"):
             with self.assertRaises(release.Invalid):
                 release.check_program(app.replace(marker, b"_"), keys)
+
+    def test_type2_header_and_filesystem_offset(self):
+        header = elf_header()
+        image = header + b"hsqs"
+        self.source.write_bytes(image)
+        self.assertEqual(release.squashfs_offset(self.source), 128)
+        extended = bytearray(header)
+        struct.pack_into("<QQ", extended, 64 + 24, 128, 16)
+        self.source.write_bytes(extended + bytes(16) + b"hsqs")
+        self.assertEqual(release.squashfs_offset(self.source), 144)
+        for corrupted in (b"MZ", image[:64], image.replace(b"hsqs", b"xxxx"),
+                          image.replace(b"AI\x02", b"AI\x01"), image.replace(b"\x3e", b"\xb7"),
+                          image[:40] + b"\xff" * 8 + image[48:], extended + b"hsqs"):
+            self.source.write_bytes(corrupted)
+            with self.assertRaises(release.Invalid):
+                release.squashfs_offset(self.source)
+
+    def test_linux_desktop_version_keys_and_transport_must_match(self):
+        keys = {"stable": "first_public", "preview": "second_public"}
+        program = linux_desktop(keys)
+        fixture = linux_desktop(keys, fixture=True)
+        release.check_appimage_program(program, VERSION, keys)
+        release.check_appimage_program(fixture, VERSION, keys, local_fixture=True)
+        for marker in (b"\x7fELF", b"\x3e", release.APP_ID.encode(), b"first_public", b"second_public",
+                       b"ThousandPonds-Updater", b"__TAURI_BUNDLE_TYPE_VAR_APP", VERSION.encode() + b"\0"):
+            with self.assertRaises(release.Invalid):
+                release.check_appimage_program(program.replace(marker, b"x"), VERSION, keys)
+        with self.assertRaises(release.Invalid):
+            release.check_appimage_program(program + b"__TAURI_BUNDLE_TYPE_VAR_UNK", VERSION, keys)
+        for rejected in (fixture, program + b"ThousandPonds-Fixture-HTTPS"):
+            with self.assertRaisesRegex(release.Invalid, "Unexpected updater transport"):
+                release.check_appimage_program(rejected, VERSION, keys)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux staging")
+    def test_finalization_cannot_replace_an_existing_empty_directory(self):
+        out = self.tmp / "out"
+        staging = self.tmp / "stage"
+        out.mkdir()
+        staging.mkdir()
+        with self.assertRaises(release.Invalid):
+            release.finish_linux(staging, out)
+        self.assertTrue(staging.is_dir())
+        out.rmdir()
+        release.finish_linux(staging, out)
+        self.assertTrue(out.is_dir())
 
     def test_missing_secrets_and_malformed_channel_keys_are_rejected(self):
         with patch.object(release.os, "environ", {}):
@@ -140,31 +213,37 @@ class TemporarySigning(unittest.TestCase):
         cls.env[release.PASSWORD] = password
 
     def test_signed_envelope_installer_and_rejections(self):
+        self.check_signed_update("windows-x86_64", "nsis", "_x64-setup.exe", b"MZ synthetic bytes")
+        self.check_signed_update("linux-x86_64", "appimage", "_amd64.AppImage", elf_header())
+
+    def check_signed_update(self, platform, package, suffix, contents):
         with patch.object(release.os, "environ", self.env):
             keys = release.configured_keys()
-            folder = self.root / "signed"
-            folder.mkdir()
-            target = folder / f"ThousandPonds_{VERSION}_x64-setup.exe"
-            target.write_bytes(b"MZ synthetic bytes for detached signature tests only")
+            folder = self.root / platform / "signed"
+            folder.mkdir(parents=True)
+            target = folder / f"ThousandPonds_{VERSION}{suffix}"
+            target.write_bytes(contents)
             notes = release.read_notes(VERSION, "preview")
-            release.build_files(folder, target, VERSION, "preview", notes, keys["preview"])
-            envelope = json.loads((folder / "windows-x86_64.json").read_bytes())
+            release.build_files(folder, target, VERSION, "preview", notes, keys["preview"],
+                                appimage=package == "appimage")
+            envelope = json.loads((folder / f"{platform}.json").read_bytes())
             self.assertEqual(set(envelope), {"manifest", "signature"})
             raw = base64.b64decode(envelope["manifest"], validate=True)
-            self.assertEqual(raw, (self.root / "payload.json").read_bytes())
+            self.assertEqual(raw, (folder.parent / "payload.json").read_bytes())
             payload = json.loads(raw)
             self.assertEqual(set(payload), {"version", "channel", "notes", "platforms"})
             self.assertEqual((payload["version"], payload["channel"]), (VERSION, "preview"))
             self.assertEqual(payload["notes"].encode(), (folder / "RELEASE_NOTES.md").read_bytes())
-            self.assertEqual(set(payload["platforms"]), {"windows-x86_64-nsis"})
-            asset = payload["platforms"]["windows-x86_64-nsis"]
+            self.assertEqual(payload["notes"], notes)
+            self.assertEqual(set(payload["platforms"]), {f"{platform}-{package}"})
+            asset = payload["platforms"][f"{platform}-{package}"]
             sig = Path(str(target) + ".sig").read_text().strip()
             self.assertEqual(asset, {
                 "url": f"https://github.com/wsw12321/thousandponds/releases/download/v{VERSION}/{target.name}",
                 "size": len(target.read_bytes()), "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
                 "signature": sig,
             })
-            for path, signature in ((self.root / "payload.json", envelope["signature"]), (target, sig)):
+            for path, signature in ((folder.parent / "payload.json", envelope["signature"]), (target, sig)):
                 release.verify_signature(path, VERSION, keys["preview"], signature)
                 with self.assertRaises(release.Invalid):
                     release.verify_signature(path, VERSION, keys["stable"], signature)
@@ -173,6 +252,36 @@ class TemporarySigning(unittest.TestCase):
                 path.write_bytes(path.read_bytes() + b"!")
                 with self.assertRaises(release.Invalid):
                     release.verify_signature(path, VERSION, keys["preview"], signature)
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("mksquashfs")
+                         and shutil.which("unsquashfs"), "Requires Linux squashfs-tools")
+    def test_appimage_inspection_and_staging(self):
+        with patch.object(release.os, "environ", self.env):
+            keys = release.configured_keys()
+            appdir = self.root / "appdir"
+            program = appdir / "usr/bin/thousandponds"
+            program.parent.mkdir(parents=True)
+            installer = self.root / f"千潭阁_{VERSION}_amd64.AppImage"
+            notes = release.read_notes(VERSION, "preview")
+            for fixture in (False, True):
+                program.write_bytes(linux_desktop(keys, fixture=fixture))
+                squash = self.root / f"{fixture}.squashfs"
+                subprocess.run(["mksquashfs", appdir, squash, "-noappend", "-processors", "1"],
+                               check=True, env=release.tool_env(), capture_output=True, timeout=30)
+                installer.write_bytes(elf_header() + squash.read_bytes())
+                out = self.root / f"linux-release-{fixture}"
+                args = (installer, out, VERSION, "preview", notes)
+                with self.assertRaisesRegex(release.Invalid, "Unexpected updater transport"):
+                    release.prepare(*args, local_fixture=not fixture)
+                self.assertFalse(out.exists())
+                release.prepare(*args, local_fixture=fixture)
+                target = f"ThousandPonds_{VERSION}_amd64.AppImage"
+                self.assertEqual({p.name for p in out.iterdir()}, {
+                    target, target + ".sig", "linux-x86_64.json", "RELEASE_NOTES.md",
+                })
+                self.assertEqual(installer.read_bytes(), (out / target).read_bytes())
+                with self.assertRaises(release.Invalid):
+                    release.prepare(*args, local_fixture=fixture)
 
     def test_wrong_private_key_password_or_duplicate_public_key(self):
         keys = self.env.copy()
