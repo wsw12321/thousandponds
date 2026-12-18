@@ -3955,6 +3955,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tempfile",
  "thousandponds-runtime",
+ "windows-registry",
 ]
 
 [[package]]
@@ -3991,6 +3992,7 @@ dependencies = [
  "tokio",
  "toml",
  "uuid",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

@@ -131,6 +131,13 @@ fn invalid_or_lost_authorization_never_runs() {
             .submit(&db, &id, Responses, "fixture", INPUT, KEY.into())
             .is_err()
     );
+    #[cfg(windows)]
+    for kind in [Codex, Claude, Opencode] {
+        assert!(matches!(
+            grants.submit(&db, &id, kind, "fixture", INPUT, KEY.into()),
+            Err(CliError::Sandbox)
+        ));
+    }
     assert!(db.snapshot().unwrap().tasks.is_empty());
     db.submit_cli(&id, Codex, INPUT).unwrap();
     let lease = db.claim(1, 1).unwrap().unwrap();
