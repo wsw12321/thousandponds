@@ -1,0 +1,302 @@
+name: Publish verified 0.1.1-preview.2
+on:
+  push:
+    branches: [release/publish-0.1.1-preview.2]
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: publish-verified-preview
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'wsw12321/thousandponds' && github.repository_id == '1500988729' && github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ff07acf36198c381ff82a0e8657f295ff1c2fc65
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/prepare_release.py
+            /scripts/preview_common.py
+            /scripts/preview_sign.py
+            /scripts/preview_tool.py
+            /scripts/preview_keys.json
+            /desktop/package-lock.json
+            /release-notes/0.1.1-preview.2.md
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - name: Pin the verification tool without signing credentials
+        run: python3 -IB scripts/preview_tool.py install "$RUNNER_TEMP/verify-tool"
+      - name: Download the verified artifact from the protected signing run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: verified-preview-0.1.1-preview.2-ff07acf36198c381ff82a0e8657f295ff1c2fc65
+          github-token: ${{ github.token }}
+          run-id: '50320031168'
+          digest-mismatch: error
+          path: ${{ runner.temp }}/ready
+      - name: Check source, receipts, five signatures and public prerelease downloads before rolling preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -IB - <<'PY'
+          """One-time preview publisher. No signing credentials or platform executables are used."""
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import runpy
+          import subprocess
+          import time
+
+          repo = 'wsw12321/thousandponds'
+          source = 'ff07acf36198c381ff82a0e8657f295ff1c2fc65'
+          version = '0.1.1-preview.2'
+          tag = 'v' + version
+          channel = 'update-preview'
+          run = '50320031168'
+          zip_digest = 'sha256:efeb85707ee9dd5e7762c22364b5d5ceb31c04f369216839c895600a8aa8c475'
+          artifact_id = '17239025929'
+          baseline = {
+              'windows-x86_64.json': (901450627, 'sha256:af87b5dd712f44c2e6413242f1551397faea901c540333b70b5213c3a299260d'),
+              'linux-x86_64.json': (901450628, 'sha256:b4b73eb02118381b451e4418fcf2693410fd6b96dadd9ad5971be4be5bfe4247'),
+          }
+          packages = {
+              'windows': ('cfb5d790b51f1d030c1d1877b843be1a2817818ed6612811ec6cfe43ab18f955', 4985029),
+              'linux': ('661b29d70f42286f7e8929af182973dc7b394648b736c4818ffa700e13dc7caf', 87439864),
+          }
+          work = Path(os.environ['RUNNER_TEMP'])
+          ready = work / 'ready'
+          sign = runpy.run_path('scripts/preview_sign.py')
+          common = sign['common']
+          release = sign['release']
+          check = sign['require']
+          base = release.DOWNLOAD + '/'
+          release.CLI = sign['tool'].verified_cli(work / 'verify-tool')
+          notes = release.read_notes(version, 'preview')
+          channel_body = f'千潭阁预览版更新清单。下载安装包请前往 [千潭阁 {version}](https://github.com/{repo}/releases/tag/{tag})。'
+
+          def api(path, method='GET', **fields):
+              args = ['gh', 'api', '-H', 'Cache-Control: no-cache', '--method', method, 'repos/' + repo + '/' + path]
+              if fields:
+                  args.extend(['--input', '-'])
+              data = subprocess.check_output(args, input=release.encode(fields) if fields else None, timeout=20)
+              return json.loads(data) if data else None
+
+          def digest(n):
+              return 'sha256:' + sign['sha'](ready / n)
+
+          def verify_inputs():
+              info = api('actions/runs/' + run)
+              check(info['head_sha'] == source and info['head_branch'] == 'main' and info['run_attempt'] == 1
+                    and info['conclusion'] == 'success' and info['event'] == 'workflow_dispatch'
+                    and info['path'] == '.github/workflows/preview-sign.yml', 'Unexpected signing run')
+              artifacts = {a['name']: a for a in api('actions/runs/' + run + '/artifacts')['artifacts']}
+              file = artifacts[f'verified-preview-{version}-{source}']
+              check(str(file['id']) == artifact_id and file['digest'] == zip_digest and not file['expired'],
+                    'Unexpected signed artifact')
+              receipts = {}
+              for platform, (sha, size) in packages.items():
+                  raw = artifacts[platform + '.bin']
+                  check(raw['digest'] == 'sha256:' + sha and raw['size_in_bytes'] == size, 'Inspection mismatch')
+                  receipts[platform] = dict(common.metadata(version, source), platform=platform, sha256=sha, size=size)
+              sign['verify'](ready, version, source, receipts)
+              print('Verified source, both native packages, signed manifests, release notes and checksums.', flush=True)
+              return receipts
+
+          def public(path, n):
+              # Use the actual updater URL and the same single-hop HTTPS policy. Never log a signed Location.
+              url = base + path + '/' + n
+              size = (ready / n).stat().st_size
+              for delay in [0, 2, 5, 10, 20, 30]:
+                  time.sleep(delay)
+                  head = subprocess.run(['curl','-sS','--proto','=https','-H','Cache-Control: no-cache','--max-time','15','-D','-',
+                                         '-o',os.devnull, url], capture_output=True)
+                  dest = re.search(rb'(?im)^location:\s*(https://release-assets\.githubusercontent\.com/github-production-release-asset/1500988729/[A-Za-z0-9-]+(?:\?[^#\s]*)?)\r?$', head.stdout)
+                  if head.returncode or not dest or not re.search(rb'HTTP/[\d.]+ 30[1278]',head.stdout):
+                      continue
+                  link = dest[1].decode('ascii')
+                  check('"' not in link and '\\' not in link, 'Invalid release redirect')
+                  got = subprocess.run(['curl','--config','-','--silent','--proto','=https','--max-time',('15' if path == channel else '120'),
+                                        '--max-filesize',str(size),'-w','%{http_code}'],
+                                       input=('url = "' + link + '"\n').encode(),capture_output=True)
+                  if not got.returncode and got.stdout[-3:] == b'200' and got.stdout[:-3] == (ready / n).read_bytes():
+                      print('Verified public bytes:', url, flush=True)
+                      return got.stdout[:-3]
+              raise RuntimeError('Could not verify public bytes for ' + url)
+
+          def current_main():
+              check(api('git/ref/heads/main')['object']['sha'] == source, 'Main advanced during release')
+
+          def asset_ok(a, name):
+              return (a['state'] == 'uploaded' and a.get('digest') == digest(name)
+                      and a['size'] == (ready / name).stat().st_size)
+
+          def wait_uploaded(fetch, expected):
+              # GitHub can expose a new asset before its digest is available.
+              for delay in [0, 1, 2, 4, 8]:
+                  time.sleep(delay)
+                  result = fetch()
+                  files = {a['name']: a for a in result['assets']}
+                  if all(n in files and files[n]['state'] == 'uploaded' and files[n].get('digest')
+                         for n in expected):
+                      return result
+              raise RuntimeError('GitHub has not finalized the upload')
+
+          def publish_version():
+              latest = [r for r in api('releases?per_page=100') if r['tag_name'] == tag]
+              refs = [r for r in api('git/matching-refs/tags/' + tag) if r['ref'] == 'refs/tags/' + tag]
+              check(len(latest) <= 1 and (not refs or (len(refs) == 1 and refs[0]['object']['sha'] == source)),
+                    'Conflicting version tag or release')
+              title = '千潭阁 ' + version
+              if not latest:
+                  check(not refs, 'Unexpected existing tag')
+                  r = api('releases','POST', tag_name=tag,target_commitish=source,name=title,body=notes,
+                          draft=True,prerelease=True,make_latest='false')
+              else:
+                  r = latest[0]
+              route = 'releases/' + str(r['id'])
+              def inspect(r):
+                  check(r['tag_name'] == tag and r['prerelease'] and r['target_commitish'] == source
+                        and r['body'].replace('\r\n','\n').strip() == notes.strip() and r['name'] == title,
+                        'Version metadata mismatch')
+                  pending = {f.name for f in ready.iterdir()}
+                  for a in r['assets']:
+                      n = a['name']
+                      check(n in pending and asset_ok(a,n), 'Unexpected release asset')
+                      pending.remove(n)
+                  return pending
+              pending = inspect(r)
+              if r['draft']:
+                  if pending:
+                      subprocess.run(['gh','release','upload',tag,'--repo',repo,*[str(ready / n) for n in sorted(pending)]],check=True,timeout=200)
+                  check(not inspect(wait_uploaded(lambda: api(route), pending)), 'Incomplete draft')
+                  current_main()
+                  api(route,'PATCH',draft=False,prerelease=True,make_latest='false')
+              r = api(route)
+              check(not r['draft'] and not inspect(r) and api('git/ref/tags/' + tag)['object']['sha'] == source,
+                    'Release not published at verified source')
+              print('Published:', r['html_url'], flush=True)
+
+          def channel_release():
+              r = api('releases/tags/' + channel)
+              check(r['id'] == 488007452 and r['tag_name'] == channel and r['prerelease']
+                    and r.get('immutable') is False and not r['draft'], 'Unexpected channel release')
+              return r
+
+          def roll_channel():
+              # Stage validated replacements without deleting either published file.
+              route = 'releases/488007452'
+              def staged(n):
+                  return 'staged-' + version + '-' + n
+              def backup(n):
+                  return 'previous-' + version + '-' + n
+              def old(a,n):
+                  return a is not None and (a['id'],a['digest']) == baseline[n]
+              def new(a,n):
+                  return a is not None and asset_ok(a,n) and a['id'] != baseline[n][0]
+              def assets():
+                  items = {a['name']:a for a in channel_release()['assets']}
+                  allowed = {f for n in baseline for f in [n,staged(n),backup(n)]}
+                  check(items.keys() <= allowed, 'Unexpected preview assets')
+                  for n in baseline:
+                      if n in items:
+                          check(old(items[n],n) or new(items[n],n), 'Unexpected live channel version')
+                      if backup(n) in items:
+                          check(old(items[backup(n)],n), 'Unexpected backup')
+                      if staged(n) in items:
+                          check(new(items[staged(n)],n), 'Unexpected staging file')
+                  return items
+              def rename(identifier, new_name):
+                  result = api('releases/assets/' + str(identifier),'PATCH',name=new_name)
+                  check(result['id'] == identifier and result['name'] == new_name, 'Rename failed')
+              def restore_one(n):
+                  for attempt in range(3):
+                      try:
+                          items = assets()
+                          if old(items.get(n), n):
+                              return
+                          check(old(items.get(backup(n)), n), 'Missing original file')
+                          if n in items:
+                              check(new(items[n], n) and staged(n) not in items, 'Unexpected replacement')
+                              rename(items[n]['id'], staged(n))
+                          rename(baseline[n][0], n)
+                          check(old(assets().get(n), n), 'Restore incomplete')
+                          return
+                      except Exception:
+                          time.sleep(attempt + 1)
+              def restore():
+                  for n in baseline:
+                      restore_one(n)
+                  items = assets()
+                  check(all(old(items.get(n),n) for n in baseline), 'Check original channel names')
+                  if channel_release()['body'] == channel_body:
+                      api(route, 'PATCH', body=previous_body, prerelease=True, make_latest='false')
+                  for n in baseline:
+                      a = items.get(staged(n))
+                      if new(a,n):
+                          api('releases/assets/' + str(a['id']), 'DELETE')
+              def finish():
+                  for n in baseline:
+                      items = assets()
+                      check(all(new(items.get(k),k) for k in baseline), 'Unexpected live channel')
+                      if backup(n) in items:
+                          check(old(items[backup(n)],n), 'Backup identity changed')
+                          api('releases/assets/' + str(baseline[n][0]), 'DELETE')
+                  check(set(assets()) == set(baseline), 'Check channel filenames')
+              previous_body = channel_body.replace(version, '0.1.1-preview.1')
+              check(channel_release()['body'].strip() in (previous_body,channel_body), 'Unexpected channel description')
+              original = assets()
+              if all(new(original.get(n),n) for n in baseline):
+                  for n in baseline:
+                      public(channel,n)
+                  api(route,'PATCH',body=channel_body,prerelease=True,make_latest='false')
+                  finish()
+                  return
+              if set(original) != set(baseline) or not all(old(original.get(n), n) for n in baseline):
+                  restore()
+              stage = work / 'staged'
+              stage.mkdir()
+              for n in baseline:
+                  (stage / staged(n)).write_bytes((ready / n).read_bytes())
+              try:
+                  subprocess.run(['gh','release','upload',channel,'--repo',repo,*map(str,stage.iterdir())],
+                                 check=True, timeout=90)
+                  wait_uploaded(channel_release, [staged(n) for n in baseline])
+                  candidates = assets()
+                  for n in baseline:
+                      check(old(candidates.get(n),n) and new(candidates.get(staged(n)),n), 'Channel or staged file changed')
+                  current_main()
+                  for n, (identifier, sha) in baseline.items():
+                      rename(identifier, backup(n))
+                      rename(candidates[staged(n)]['id'], n)
+                  updated = assets()
+                  for n in baseline:
+                      check(new(updated.get(n),n) and updated[n]['id'] == candidates[staged(n)]['id'],
+                            'Unexpected channel asset')
+                      public(channel,n)
+                  result = api(route,'PATCH',body=channel_body,prerelease=True,make_latest='false')
+                  check(result['body'] == channel_body and result['prerelease'], 'Channel description mismatch')
+              except Exception:
+                  restore()
+                  raise
+              finish()
+
+          receipts = verify_inputs()
+          current_main()
+          channel_release()
+          publish_version()
+          public_set = work / 'published'
+          public_set.mkdir()
+          for f in sorted(ready.iterdir()):
+              (public_set / f.name).write_bytes(public(tag, f.name))
+          sign['verify'](public_set,version,source,receipts)
+          roll_channel()
+          print('Preview version and both update paths verified.')
+          PY
