@@ -222,7 +222,12 @@ export function ProviderForm({ provider }: { provider?: Provider }) {
           }}
         />
       </label>
-      <small>填写 HTTPS 基础地址或完整端点。获取模型时会向该供应商发送密钥。</small>
+      <small>
+        {protocol === 'openai'
+          ? '内置 Codex 直连 HTTPS 服务，地址可填到 /v1 或 /v1/responses。'
+          : '填写 HTTPS 基础地址或完整端点。'}
+        获取模型时会向该供应商发送密钥。
+      </small>
       <div className="row provider-key">
         <label className="grow">
           API Key

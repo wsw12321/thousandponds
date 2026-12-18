@@ -71,7 +71,7 @@ type Snapshot = {
 - Windows 主窗口仅允许 WebView2 内置文档 `http://tauri.localhost/` 或其 `index.html`。Windows 原生后端返回 `cliTextSupported: false` 并拒绝单次文本任务 `submit_cli`。此限制不影响 `submit` 使用[内置 Codex 助手](内置Codex助手.md)。
 - [交互式 CLI](交互式CLI使用与验收.md)仅由本人点击启动。本次选择或更改工具、模式后均需确认。主进程仅接收上列四个字段。选目录由 Rust 调用原生对话框，WebView 不获得文件系统、终端或对话框插件权限。返回 `{ok:true,id:null}` 只表示启动请求已提交。取消或失败返回非敏感提示，不自动重试。目录、服务、密钥、模型、开发内容和结果不经此 IPC，也不产生数据库事件。
 - 初始化、写后及窗口恢复时刷新 `snapshot`。窗口可见且有排队、运行或等待任务时，约每 300 毫秒轮询一次，其他可见时段约每 2.5 秒一次。读请求串行，写操作等待在途读结束。时间戳为 Unix 毫秒，数组顺序及字段含义见[核心接口契约](核心接口契约.md)。
-- `snapshot.live` 映射任务 ID 到当前累计的可见输出。前端按任务 ID 替换预览内容，优先显示 `task.result`。工作线程结束本次执行时清理预览，包含挂起等待子任务的情形。网关返回普通 JSON 或任务快速结束时可能没有中间文本。工具进度从 `events` 中的 `kind='tool'` 读取，子任务按 `parentId` 关联。预览不作为工具授权或持久化结果。
+- `snapshot.live` 映射任务 ID 到当前累计的可见输出。前端按任务 ID 替换预览内容，优先显示 `task.result`。工作线程结束本次执行时清理预览，包含挂起等待子任务的情形。任务快速结束或 Chat Completions、Claude Messages 返回普通 JSON 时可能没有中间文本。Responses 直连要求供应商支持 [Codex 原生流式事件](内置Codex助手.md)。工具进度从 `events` 中的 `kind='tool'` 读取，子任务按 `parentId` 关联。预览不作为工具授权或持久化结果。
 - 「全局设置」中的发送快捷键和新助手默认管理授权保存在 WebView 本地存储 `thousandponds.preferences.v1`。初始值为 `ctrlToSend=false` 和 `defaultDelegation=true`。这两项偏好无独立 IPC。供应商、登录和更新仍经各自的请求处理。
 - `fetch_models` 仅在用户点击时发起 GET 请求，成功返回去重后的模型 ID。新建时 `id: null`，编辑时传已有供应商 ID。仅当协议和标准化后的端点都不变时，才可传空密钥复用该供应商的凭证。保存前由后端检查默认模型在列表中、所有在用模型仍可选。快照不含密钥和凭证引用。
 - `save_provider` 返回供应商 ID。创建助手省略供应商或模型时使用相应默认值。创建或首次绑定模型时，界面按全局偏好预选管理授权并显式传入 `allowDelegation`，用户可取消。兼容旧调用方，`create_assistant` 缺少此字段时宿主仍按 `false` 处理。未配置供应商可先创建未绑定助手。更改全局默认值不影响已有绑定。`bind_provider` 在同水系内按供应商、模型和授权复用活动版本。更换地址、协议或密钥时轮换受影响的服务版本。

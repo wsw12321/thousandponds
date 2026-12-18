@@ -10,6 +10,109 @@ use std::{
 const KEY: &str = "synthetic-discovery-key";
 
 #[test]
+fn codex_reconstructs_the_persisted_responses_endpoint_once() {
+    use thousandponds_core::{Provider, Store};
+    use uuid::Uuid;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("providers.sqlite3")).unwrap();
+    let key = ApiKey::new(KEY.into()).unwrap();
+    for (input, expected) in [
+        ("HTTPS://EXAMPLE.invalid:443/", "https://example.invalid/v1"),
+        ("https://example.invalid/v1/", "https://example.invalid/v1"),
+        (
+            "https://example.invalid/responses/",
+            "https://example.invalid",
+        ),
+        (
+            "https://example.invalid/v1/responses",
+            "https://example.invalid/v1",
+        ),
+        (
+            "https://example.invalid/custom/infer/",
+            "https://example.invalid/custom/infer",
+        ),
+        (
+            "https://example.invalid:8443/p%20x/v1/responses/",
+            "https://example.invalid:8443/p%20x/v1",
+        ),
+    ] {
+        let (url, models) = endpoints(Openai, input).unwrap();
+        assert_eq!(models, format!("{expected}/models"));
+        let provider = Provider {
+            id: Uuid::new_v4().to_string(),
+            name: "Fixture".into(),
+            protocol: Openai,
+            url,
+            models: vec!["model".into()],
+            custom_models: vec![],
+            default_model: "model".into(),
+            is_default: true,
+        };
+        store
+            .save_provider(&provider, &Uuid::new_v4().to_string(), None, true)
+            .unwrap();
+        let owner = store
+            .create_with_provider(None, "助手", false, None, None, true)
+            .unwrap();
+        let bound = store
+            .runtime_service(owner.service_id.as_deref().unwrap())
+            .unwrap();
+        let service = bound.service;
+        assert_eq!(service.url, provider.url);
+        key.check_destination(&service.url, &service.model).unwrap();
+        let base = codex_base_url(&service.url).unwrap();
+        assert_eq!(base, expected);
+        assert_eq!(format!("{base}/responses"), service.url);
+        assert_eq!(
+            store.runtime_provider(&provider.id).unwrap().provider.url,
+            service.url
+        );
+    }
+}
+
+#[test]
+fn codex_retains_explicit_legacy_bases_and_only_removes_the_endpoint_suffix() {
+    for base in [
+        "https://example.invalid/v1",
+        "https://example.invalid:8443/tenant/v1",
+        "https://[::1]:8443/fleet/tenant%2D1/v1",
+    ] {
+        for suffix in ["", "/", "/responses", "/responses/"] {
+            assert_eq!(codex_base_url(&format!("{base}{suffix}")).unwrap(), base);
+        }
+    }
+    assert_eq!(
+        codex_base_url("https://example.invalid/responses/").unwrap(),
+        "https://example.invalid"
+    );
+}
+
+#[test]
+fn codex_rejects_unknown_legacy_routes_and_conflicting_or_unsafe_endpoints() {
+    for url in [
+        "https://example.invalid/",
+        "https://example.invalid/custom/infer",
+        "https://example.invalid/v1/models",
+        "https://example.invalid/v1/messages",
+        "https://example.invalid/v1/chat/completions/",
+        "https://example.invalid/v1/responses/responses/",
+        "https://example.invalid/v1/messages/responses",
+        "https://example.invalid/v1/chat/completions/responses/",
+        "https://example.invalid/v1/models/responses",
+        "https://example.invalid/v1//responses",
+        "https://example.invalid/gateway/../responses",
+        "https://example.invalid/responses/v1/",
+        "https://example.invalid/v1/responses?key=hidden",
+        "https://example.invalid/v1/responses#hidden",
+        "https://user:hidden@example.invalid/responses",
+        "http://example.invalid/v1/responses",
+    ] {
+        assert!(!codex_base_url(url).unwrap_err().contains("hidden"));
+    }
+}
+
+#[test]
 fn derives_same_origin_model_and_inference_endpoints() {
     for (protocol, suffix) in [
         (Openai, "/responses"),
@@ -47,6 +150,8 @@ fn rejects_unsafe_and_mismatched_urls_before_dispatch() {
         "https://example.invalid/#bad",
         "https://user:pass@example.invalid",
         "https://example.invalid/messages",
+        "https://example.invalid/v1/responses/responses",
+        "https://example.invalid/v1/messages/responses/",
         "https://example.invalid/v1/chat/completions/",
         "https://example.invalid/v1/models",
         &format!("https://example.invalid/{}", "p".repeat(2020)),

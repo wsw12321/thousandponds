@@ -24,6 +24,8 @@ npm start
 
 在「全局设置 → 供应商设置」，选择协议，填写 HTTPS 服务地址和 API Key，点击「获取模型」。可以额外输入自定义模型，但供应商不一定支持。选好默认模型和默认供应商后，新建助手会自动预选这组配置。已有助手可从「助手设置 → 设置供应商和模型」修改。详见[供应商设置与凭证](docs/v1/桌面运行说明.md#供应商设置)。
 
+**OpenAI Responses 由内置 Codex CLI 直接连接供应商**。已保存的标准配置可继续使用，无需重填密钥或再拼接 `/responses`。服务需支持 Codex 的原生流式响应。OpenAI Chat Completions 和 Claude Messages 由桌面后台转换协议。「获取模型」仍由千潭阁发起。接入自建网关前请查看[地址示例、流式要求与数据范围](docs/v1/内置Codex助手.md)。
+
 桌面安装包已包含助手引擎。源码构建时自动准备并校验[固定版本的 Codex](scripts/CODEX.md)，无需登录个人 CLI。新建助手默认授权下级管理和分派，已有授权不变。Enter 直接发送，Ctrl + Enter 或 Shift + Enter 换行。可在「全局设置」中切换发送习惯及新助手默认授权。一次任务可能触发多次付费请求。
 
 保存供应商密钥需要系统凭证库，Linux 需安装 `libsecret-tools` 并启用桌面 Secret Service。Windows 的三款 CLI 须由本人从侧栏打开。支持 CLI 单次文本任务的平台使用独立 API Key 和空目录。退出桌面后台请使用托盘菜单，独立终端需要单独结束。

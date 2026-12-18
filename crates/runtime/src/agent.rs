@@ -1,6 +1,6 @@
 //! The sole desktop agent driver. One ephemeral Codex app-server per lease.
-//! Codex requests inference and calls the dynamic tools. A local adapter holds
-//! the real credentials and rehydrates durable context at each provider call.
+//! Codex owns Responses transport. Only Chat Completions and Claude Messages
+//! need the loopback adapter to translate their provider protocols.
 use crate::{
     cli, interactive,
     responses::{self, Turn, TurnError},
@@ -8,7 +8,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, sync::mpsc, thread, time::Duration};
-use thousandponds_core::{MAX_RESULT, MAX_ROUNDS, Step};
+use thousandponds_core::{MAX_RESULT, MAX_ROUNDS, Protocol, Step};
 use tokio::{
     net::TcpListener,
     process::Command,
@@ -16,6 +16,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+mod native;
 mod relay;
 mod rpc;
 #[cfg(test)]
@@ -50,6 +51,23 @@ fn run_local(binary: &Path, job: &Job<'_>, addr: std::net::SocketAddr) -> Result
     start(binary, job, Destination::Local(addr))
 }
 
+// Each model step starts a separate line in the task's bounded live preview.
+fn display<'a>(job: &'a Job<'_>) -> impl FnMut(&str) + 'a {
+    let mut first = true;
+    move |chunk| {
+        if let Ok(mut live) = job.live.lock() {
+            let current = live.entry(job.lease.task.id.clone()).or_default();
+            if first && !current.is_empty() {
+                current.push('\n');
+            }
+            first = false;
+            if current.len() + chunk.len() <= 4 * MAX_RESULT {
+                current.push_str(chunk);
+            }
+        }
+    }
+}
+
 // Keep the blocking HTTPS adapter off the process/RPC event loop. The scoped
 // thread cannot outlive the lease or initiate another POST on its own.
 fn provider(job: &Job<'_>, target: Destination, requests: mpsc::Receiver<Request>) {
@@ -59,19 +77,10 @@ fn provider(job: &Job<'_>, target: Destination, requests: mpsc::Receiver<Request
             break;
         }
         let result = job.input().and_then(|input| {
-            let mut first = true;
+            let mut display = display(job);
             let mut on_text = |chunk: &str| {
-                if !reply.is_closed()
-                    && let Ok(mut live) = job.live.lock()
-                {
-                    let current = live.entry(job.lease.task.id.clone()).or_default();
-                    if first && !current.is_empty() {
-                        current.push('\n');
-                    }
-                    first = false;
-                    if current.len() + chunk.len() <= 4 * MAX_RESULT {
-                        current.push_str(chunk);
-                    }
+                if !reply.is_closed() {
+                    display(chunk);
                 }
             };
             job.check()?;
@@ -104,11 +113,14 @@ fn start(binary: &Path, job: &Job<'_>, target: Destination) -> Result<Option<Str
         .enable_all()
         .build()
         .map_err(|_| stopped())?;
-    let result = thread::scope(|scope| {
-        let (tx, rx) = mpsc::channel();
-        scope.spawn(move || provider(job, target, rx));
-        runtime.block_on(launch(cmd, job, tx))
-    });
+    let result = match job.bound.service.protocol {
+        Protocol::Openai => runtime.block_on(native::launch(cmd, job, target, profile.path())),
+        Protocol::OpenaiChat | Protocol::Claude => thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            scope.spawn(move || provider(job, target, rx));
+            runtime.block_on(translated(cmd, job, tx))
+        }),
+    };
     drop(runtime);
     profile.close().map_err(|_| {
         TurnError::Interrupted("无法清理 Codex 临时目录，请检查本机任务记录".into())
@@ -116,7 +128,7 @@ fn start(binary: &Path, job: &Job<'_>, target: Destination) -> Result<Option<Str
     result
 }
 
-async fn launch(
+async fn translated(
     mut cmd: std::process::Command,
     job: &Job<'_>,
     tx: mpsc::Sender<Request>,
@@ -132,12 +144,27 @@ async fn launch(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    let model = &job.bound.service.model;
     cmd.env("PONDS_TOKEN", &token)
         .env("HTTP_PROXY", &origin)
         .env("HTTPS_PROXY", &origin)
-        .env("NO_PROXY", "127.0.0.1")
-        .args(["app-server", "--stdio", "--strict-config"])
+        .env("NO_PROXY", "127.0.0.1");
+    let relay = relay::Relay {
+        listener,
+        host,
+        token,
+        tx,
+    };
+    launch(cmd, job, &format!("{origin}/v1"), Some(relay)).await
+}
+
+async fn launch(
+    mut cmd: std::process::Command,
+    job: &Job<'_>,
+    base_url: &str,
+    relay: Option<relay::Relay>,
+) -> Result<Option<String>> {
+    let model = &job.bound.service.model;
+    cmd.args(["app-server", "--stdio", "--strict-config"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -145,7 +172,7 @@ async fn launch(
         &format!("model={}", json!(model)),
         r#"model_provider="ponds""#,
         r#"model_providers.ponds.name="ThousandPonds""#,
-        &format!(r#"model_providers.ponds.base_url="{origin}/v1""#),
+        &format!("model_providers.ponds.base_url={}", json!(base_url)),
         r#"model_providers.ponds.wire_api="responses""#,
         r#"model_providers.ponds.env_key="PONDS_TOKEN""#,
         "model_providers.ponds.requires_openai_auth=false",
@@ -160,6 +187,11 @@ async fn launch(
         r#"web_search="disabled""#,
         r#"shell_environment_policy.inherit="none""#,
         "project_doc_max_bytes=0",
+        "tools.experimental_request_user_input.enabled=false",
+        "include_environment_context=false",
+        "include_permissions_instructions=false",
+        "skills.include_instructions=false",
+        "skills.bundled.enabled=false",
         "analytics.enabled=false",
         "feedback.enabled=false",
         "check_for_update_on_startup=false",
@@ -168,6 +200,14 @@ async fn launch(
     }
     for feature in [
         "shell_tool",
+        "unified_exec",
+        "code_mode",
+        "code_mode_only",
+        "multi_agent_v2",
+        "unbounded_connection_retries",
+        "use_agent_identity",
+        "sleep_tool",
+        "memories",
         "shell_snapshot",
         "shell_snapshot_v2",
         "multi_agent",
@@ -202,20 +242,20 @@ async fn launch(
         .spawn()
         .map_err(|_| missing())?;
     let mut rpc = rpc::Session::attach(&mut child)?;
-    let relay = relay::Relay {
-        listener,
-        host,
-        token,
-        tx,
-    };
     let cancelled = async {
         loop {
             sleep(Duration::from_millis(150)).await;
             job.check()?;
         }
     };
+    let drive = async {
+        match &relay {
+            Some(adapter) => drive_translated(job, &mut rpc, adapter).await,
+            None => native::drive(job, &mut rpc).await,
+        }
+    };
     let result = tokio::select! {
-        r = drive(job,&mut rpc,&relay) => r,
+        r = drive => r,
         r = cancelled => r,
     };
     // A suspended parent releases the worker and its process. Its tool call and
@@ -237,19 +277,24 @@ async fn launch(
     result
 }
 
-async fn drive(
+async fn drive_translated(
     job: &Job<'_>,
     rpc: &mut rpc::Session,
     relay: &relay::Relay,
 ) -> Result<Option<String>> {
-    timeout(Duration::from_secs(20), rpc.begin(job))
+    timeout(Duration::from_secs(20), rpc.begin(job, None))
         .await
         .map_err(|_| stopped())??;
     let mut prior = None;
     for _ in 0..=MAX_ROUNDS {
         // Neither a provider tool proposal nor a server RPC on its own can
         // cause a side effect. Both must agree on this exact call and turn.
-        let pair = async { tokio::try_join!(relay.exchange(job, prior.as_deref()), rpc.action()) };
+        let pair = async {
+            tokio::try_join!(
+                relay.exchange(job, prior.as_deref()),
+                rpc.action(|_| Ok(()))
+            )
+        };
         let (turn, event) = timeout(Duration::from_secs(85), pair)
             .await
             .map_err(|_| stopped())??;
