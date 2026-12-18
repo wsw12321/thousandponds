@@ -29,6 +29,7 @@ macro_rules! text_enum {
 }
 
 text_enum!(Protocol { Openai => "openai", OpenaiChat => "openai_chat", Claude => "claude" });
+text_enum!(CodexSource { Bundled => "bundled", Local => "local" });
 text_enum!(Backend { Responses => "responses", Codex => "codex", Claude => "claude", Opencode => "opencode" });
 text_enum!(Phase { Standard => "standard", Planning => "planning", Leaf => "leaf", Summarizing => "summarizing" });
 text_enum!(Status { Queued => "queued", Running => "running", Waiting => "waiting", Succeeded => "succeeded", Failed => "failed", Cancelled => "cancelled", Interrupted => "interrupted" });

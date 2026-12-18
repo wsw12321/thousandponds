@@ -4,6 +4,7 @@ import { connect } from './fixture'
 
 function sample(): Snapshot {
   return {
+    codexSource: 'bundled', codexProcesses: [],
     providers: [],
     assistants: [
       {
@@ -396,7 +397,7 @@ test('打开终端期间重复提交只选择一次目录，IPC 中断不回显�
   expect(calls).toHaveLength(1)
 })
 
-test('Windows 仅提供内置助手引擎，原版 CLI 由用户从侧栏打开', async ({ page }) => {
+test('Windows 不提供单次文本任务，交互式 CLI 由用户从侧栏打开', async ({ page }) => {
   const snapshot = { ...sample(), cliTextSupported: false }
   const requests: Command[] = []
   await connect(page, async (req) => {
@@ -413,4 +414,43 @@ test('Windows 仅提供内置助手引擎，原版 CLI 由用户从侧栏打开'
   await expect(dialog.getByRole('radio')).toHaveCount(5)
   await expect(dialog.getByRole('button', { name: '选择项目目录' })).toBeDisabled()
   expect(requests).toEqual([])
+})
+
+test('Codex 进程详情实时显示退出码和失败原因，不带入任务正文或当前草稿', async ({ page }) => {
+  const snapshot = sample()
+  snapshot.tasks.push({
+    id: 'text-task', rootId: 'assistant', assistantId: 'assistant', initiatorId: null, parentId: null,
+    sessionId: null, serviceId: null, backend: 'codex', prompt: '单次任务正文', status: 'running',
+    result: null, createdAt: 1000, updatedAt: 1000,
+  })
+  snapshot.codexProcesses.push({
+    id: 1, taskId: 'text-task', source: 'local', pid: 417, startedAt: 2000, endedAt: null,
+    exitCode: null, status: 'running', reason: null,
+  })
+  await connect(page, async () => ({ ok: true, snapshot }))
+  await page.locator('.tree-link').click()
+  await page.getByLabel('任务文本').fill('未发送的草稿')
+  const entry = page.getByRole('button', { name: 'Codex 进程' })
+  await expect(entry.locator('b')).toHaveText('1')
+  await entry.click()
+  const dialog = page.getByRole('dialog', { name: 'Codex 进程' })
+  const row = dialog.locator('details')
+  await expect(row.locator('summary')).toContainText('本机 Codex · 单次文本')
+  await expect(row.locator('summary')).toContainText('执行中')
+  await row.locator('summary').click()
+  await expect(row.getByText('417')).toBeVisible()
+  await expect(row).toContainText('尚未结束')
+  snapshot.tasks[0].status = 'failed'
+  snapshot.codexProcesses[0] = {
+    ...snapshot.codexProcesses[0], endedAt: 3000, status: 'failed', exitCode: 11, reason: '程序异常退出',
+  }
+  await expect(row.locator('summary')).toContainText('失败')
+  await expect(row.getByText('11', { exact: true })).toBeVisible()
+  await expect(row.getByText('程序异常退出')).toBeVisible()
+  await expect(dialog).not.toContainText('单次任务正文')
+  await expect(dialog).not.toContainText('未发送的草稿')
+  await page.keyboard.press('Escape')
+  await expect(entry.locator('b')).toHaveCount(0)
+  await expect(page.getByLabel('任务文本')).toHaveValue('未发送的草稿')
+  expect(await page.evaluate(() => localStorage.length + sessionStorage.length)).toBe(0)
 })

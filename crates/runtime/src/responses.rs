@@ -344,7 +344,7 @@ pub(crate) fn native_call(
     key: &ApiKey,
     history: &[Value],
 ) -> Result<Turn, TurnError> {
-    let invalid = || TurnError::Failed("内置 Codex 工具调用未通过校验，已停止".into());
+    let invalid = || TurnError::Failed("Codex 工具调用未通过校验，已停止".into());
     if service.protocol != Protocol::Openai
         || !service.configured
         || !arguments.is_object()

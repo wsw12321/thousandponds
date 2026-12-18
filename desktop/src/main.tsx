@@ -3,6 +3,7 @@ import mark from '../src-tauri/icons/logo.svg?no-inline'
 import { useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
+  Activity,
   ArrowUpRight,
   BookOpen,
   Check,
@@ -83,6 +84,7 @@ function Brand() {
 function Sidebar() {
   const { view, go, show, snapshot, active, offline } = useApp()
   const roots = active.filter((a) => !a.parentId)
+  const running = snapshot.codexProcesses.filter((p) => p.endedAt === null).length
   const links = [
     ['home', '水域总览', House, 0],
     ['tasks', '任务记录', ListTree, snapshot.tasks.filter(unfinished).length],
@@ -103,6 +105,11 @@ function Sidebar() {
             {count > 0 && <b>{count}</b>}
           </button>
         ))}
+        <button aria-label="Codex 进程" aria-haspopup="dialog" onClick={() => show({ name: 'processes' })}>
+          <Activity size={18} />
+          Codex 进程
+          {running > 0 && <b>{running}</b>}
+        </button>
         <button aria-haspopup="dialog" onClick={() => show({ name: 'interactive' })}>
           <SquareTerminal size={18} />
           交互式 CLI

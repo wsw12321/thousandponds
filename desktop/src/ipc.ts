@@ -1,5 +1,17 @@
 export type ID = string
 export type Cli = 'codex' | 'claude' | 'opencode'
+export type CodexSource = 'bundled' | 'local'
+export type CodexProcess = {
+  id: number
+  taskId: ID
+  source: CodexSource
+  pid: number | null
+  startedAt: number
+  endedAt: number | null
+  exitCode: number | null
+  status: 'starting' | 'running' | 'succeeded' | 'waiting' | 'failed' | 'interrupted' | 'cancelled'
+  reason: string | null
+}
 export type ConnectionMode = 'login' | 'api'
 export type UpdateChannel = 'stable' | 'preview'
 export type UpdateRequest =
@@ -72,6 +84,7 @@ export type Command =
   | { op: 'add_memory'; assistantId: ID; body: string }
   | { op: 'review_memory'; id: ID; state: 'retained' | 'retired' }
   | { op: 'delete_memory'; id: ID }
+  | { op: 'set_codex_source'; source: CodexSource }
   | { op: 'set_autostart'; enabled: boolean }
 
 export type Reply =
@@ -82,6 +95,8 @@ export type Reply =
   | { ok: false; error: string } // 可读中文。IPC 连接中断也可能 reject，不自动补发写操作
 
 export type Snapshot = {
+  codexSource: CodexSource
+  codexProcesses: CodexProcess[]
   live?: Record<ID, string>
   providers: Provider[]
   assistants: {
@@ -145,7 +160,8 @@ export type Memory = Snapshot['memories'][number]
 export type Task = Snapshot['tasks'][number]
 export type Write = Exclude<Command, { op: 'snapshot' | 'fetch_models' } | UpdateRequest>
 
-export const agentEngine = '内置 Codex 0.178.0'
+export const codexNames = { bundled: '内置 Codex', local: '本机 Codex' }
+export const agentEngine = (source: CodexSource) => codexNames[source] + ' 0.178.0'
 export const clients = {
   codex: { name: 'Codex', protocol: 'Responses' },
   claude: { name: 'Claude Code', protocol: 'Messages' },

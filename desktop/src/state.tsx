@@ -24,6 +24,7 @@ export type Modal =
   | { name: 'profile' | 'service'; id: ID }
   | { name: 'record'; owner?: ID }
   | { name: 'settings' }
+  | { name: 'processes' }
   | { name: 'interactive'; backend?: Cli }
   | {
       name: 'confirm'
@@ -57,7 +58,7 @@ function usePonds(data: Snapshot | null) {
   const [offline, setOffline] = useState('')
   const [snapshot, setSnapshot] = useState(data)
   const [preferences, setPreferences] = useState(loadPreferences)
-  const pollingMs = snapshot?.tasks.some((task) =>
+  const pollingMs = snapshot?.codexProcesses.some((p) => p.endedAt === null) || snapshot?.tasks.some((task) =>
     task.status === 'queued' || task.status === 'running' || task.status === 'waiting',
   ) ? 300 : 2500
   const lock = useRef(false)

@@ -305,7 +305,6 @@ dialog.terminal-dialog { width: min(552px,94vw) }
 dialog[aria-labelledby=settings-title] { width: min(552px,94vw); gap: 12px }
 .preferences, .updates, .update-candidate { display: flex; flex: none; flex-direction: column; gap: 10px; min-width: 0 }
 .preferences { border-bottom: 1px solid var(--line) }
-.preferences .row { margin-top: 6px }
 .preferences .check + small { margin-top: -7px }
 .preferences .rail-action { height: 46px; white-space: nowrap }
 .preferences .rail-action small { margin-left: auto }
@@ -356,3 +355,16 @@ dialog .caution { color: #8d521d }
   .provider-form { gap: 10px }
   .provider-form footer { padding-top: 12px }
 }
+
+dialog[aria-labelledby=processes-title] { width: min(552px,94vw) }
+.process-list { overflow-y: auto; min-height: 0; padding: 4px }
+.process-list details { background: #f5f9f7; border-radius: 9px }
+.process-list details + details { margin-top: 8px }
+.process-list summary {
+  display: flex; align-items: center; gap: 10px; padding: 12px; cursor: pointer; border-radius: 9px; list-style: none;
+}
+.process-list summary::-webkit-details-marker { display: none }
+.process-list summary:hover { background: var(--mist) }
+.process-list summary svg { color: var(--green) }
+.process-list details[open] summary svg { transform: rotate(90deg) }
+.process-list dl { margin: 0 14px; border: 0; border-top: 1px solid var(--line); padding: 12px 0 }
