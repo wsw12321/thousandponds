@@ -1,6 +1,6 @@
 //! Translate message-based APIs at the HTTP boundary. All protocols use the
 //! same call IDs, action checks and redacted function_call history in storage.
-use super::{ApiKey, Args, Block, INSTRUCTIONS, Item, TurnError, bounded, decode, protocol};
+use super::{ApiKey, Args, INSTRUCTIONS, Item, TurnError, bounded, decode, protocol};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use thousandponds_core::{MAX_RESULT, Protocol, Service};
@@ -62,26 +62,6 @@ pub(super) fn request(
     Ok(body)
 }
 
-fn answer(text: String) -> Item {
-    Item::Message {
-        id: None,
-        status: None,
-        role: "assistant".into(),
-        phase: None,
-        content: vec![Block::OutputText { text }],
-    }
-}
-
-fn call(call_id: String, name: String, arguments: String) -> Item {
-    Item::FunctionCall {
-        id: None,
-        status: None,
-        call_id,
-        name,
-        arguments,
-    }
-}
-
 #[derive(Deserialize)]
 struct ChatResponse {
     choices: [Choice; 1],
@@ -133,7 +113,7 @@ pub(super) fn chat_response(bytes: &[u8], key: &ApiKey) -> Result<Item, TurnErro
     }
     let mut calls = message.tool_calls.unwrap_or_default();
     match finish_reason.as_str() {
-        "stop" if calls.is_empty() => Ok(answer(message.content.ok_or_else(protocol)?)),
+        "stop" if calls.is_empty() => Ok(Item::Message(message.content.ok_or_else(protocol)?)),
         "tool_calls" if calls.len() == 1 => {
             let tool = calls.pop().ok_or_else(protocol)?;
             if tool.r#type != "function"
@@ -143,7 +123,11 @@ pub(super) fn chat_response(bytes: &[u8], key: &ApiKey) -> Result<Item, TurnErro
             {
                 return Err(protocol());
             }
-            Ok(call(tool.id, tool.function.name, tool.function.arguments))
+            Ok(Item::FunctionCall {
+                call_id: tool.id,
+                name: tool.function.name,
+                arguments: tool.function.arguments,
+            })
         }
         _ => Err(protocol()),
     }
@@ -187,12 +171,16 @@ pub(super) fn claude_response(bytes: &[u8], key: &ApiKey) -> Result<Item, TurnEr
             ClaudeBlock::Text { text: part } => text.push_str(&part),
             ClaudeBlock::ToolUse { id, name, input } => {
                 let arguments = serde_json::to_string(&input).map_err(|_| protocol())?;
-                tool = Some(call(id, name, arguments));
+                tool = Some(Item::FunctionCall {
+                    call_id: id,
+                    name,
+                    arguments,
+                });
             }
         }
     }
     match (reply.stop_reason.as_str(), tool) {
-        ("end_turn", None) => Ok(answer(text)),
+        ("end_turn", None) => Ok(Item::Message(text)),
         // A text preamble is optional. Only the validated tool call is replayed.
         ("tool_use", Some(call)) if text.is_empty() || bounded(&text, MAX_RESULT, key) => Ok(call),
         _ => Err(protocol()),

@@ -30,24 +30,44 @@ fn input() -> Vec<Value> {
     vec![json!({"role":"user","content":"整理笔记"})]
 }
 
-fn message(text: &str) -> Value {
-    json!({"type":"message","role":"assistant","status":"completed",
-           "content":[{"type":"output_text","text":text}]})
+// The worker's isolated in-process fixture only emits one synthetic text or
+// tool item. This format is deliberately unavailable to a production agent.
+pub(super) fn worker_item(bytes: &[u8]) -> Result<Item, TurnError> {
+    let reply: Value = decode(bytes)?;
+    let [item] = reply["output"].as_array().ok_or_else(protocol)?.as_slice() else {
+        return Err(protocol());
+    };
+    if reply["status"] != "completed" || !reply["error"].is_null() {
+        return Err(protocol());
+    }
+    let string = |v: &Value| v.as_str().map(str::to_owned).ok_or_else(protocol);
+    match item["type"].as_str() {
+        Some("message")
+            if item["role"] == "assistant" && item["content"][0]["type"] == "output_text" =>
+        {
+            Ok(Item::Message(string(&item["content"][0]["text"])?))
+        }
+        Some("function_call") => Ok(Item::FunctionCall {
+            call_id: string(&item["call_id"])?,
+            name: string(&item["name"])?,
+            arguments: string(&item["arguments"])?,
+        }),
+        _ => Err(protocol()),
+    }
 }
 
-fn call(name: &str, args: &str) -> Value {
-    json!({"type":"function_call","name":name,"arguments":args,
-        "id":"fc_item","call_id":"call_7","status":"completed"})
-}
-
-fn response(output: Value) -> String {
-    json!({"status":"completed","output":output}).to_string()
+fn chat_service() -> Service {
+    Service {
+        protocol: Protocol::OpenaiChat,
+        url: "https://api.example.invalid/v1/chat/completions".into(),
+        ..service()
+    }
 }
 
 // Exercise the real transport, including auth headers, request path and limits.
 // The mock never logs request details, even when a check fails.
 fn gateway(status: &str, body: &str) -> (SocketAddr, JoinHandle<Value>) {
-    provider_gateway(Protocol::Openai, status, body)
+    provider_gateway(Protocol::OpenaiChat, status, body)
 }
 
 fn provider_gateway(kind: Protocol, status: &str, body: &str) -> (SocketAddr, JoinHandle<Value>) {
@@ -75,7 +95,7 @@ fn gateway_reply(
         let mut request_line = String::new();
         reader.read_line(&mut request_line).unwrap();
         let path = match kind {
-            Protocol::Openai => "/custom/responses",
+            Protocol::Openai => panic!("Responses must not use the translator"),
             Protocol::Claude => "/v1/messages",
             Protocol::OpenaiChat => "/v1/chat/completions",
         };
@@ -119,71 +139,119 @@ fn gateway_reply(
 }
 
 #[test]
-fn stateless_round_trip_preserves_only_replayable_items_and_exact_call_id() {
-    let mut history = input();
-    let first = response(json!([
-        {"type":"reasoning","id":"rs_1","encrypted_content":"ciphertext","summary":[],"extra":"drop"},
-        {"type":"message","role":"assistant","phase":"commentary",
-            "content":[{"type":"output_text","text":"正在整理"}]},
-        call("create_child",r#"{"name":"笔记"}"#)
-    ]));
-    let (addr, server) = gateway("200 OK", &first);
+fn native_tools_preserve_one_durable_call_and_reject_replayed_ids() {
+    let args = json!({"name":"笔记"});
+    let verify = |history: &[Value]| {
+        native_call("create_child", "call_7", &args, &service(), &key(), history)
+    };
     let Turn::Call {
         output,
         call_id,
         action,
-    } = turn_local(&service(), &key(), &history, addr).unwrap()
+    } = verify(&input()).unwrap()
     else {
         panic!()
     };
     assert!(matches!(action, Action::CreateChild{name} if name=="笔记"));
     assert_eq!(call_id, "call_7");
     assert_eq!(
-        output[0],
-        json!({"type":"reasoning","id":"rs_1","encrypted_content":"ciphertext","summary":[]})
+        output,
+        vec![json!({"type":"function_call", "call_id":"call_7",
+        "name":"create_child","arguments":args.to_string()})]
     );
-    assert_eq!(output[1]["phase"], "commentary");
-    assert_eq!(output[2]["call_id"], call_id);
-    let request = server.join().unwrap();
-    assert_eq!(request["model"], "fixture");
-    assert_eq!(request["input"], json!(history));
-    for flag in ["stream", "store", "parallel_tool_calls"] {
-        assert_eq!(request[flag], false);
+    assert!(verify(&output).is_err());
+    assert!(
+        verify(&[json!({"type":"function_call_output","call_id":"call_7","output":"ok"})]).is_err()
+    );
+}
+
+#[test]
+fn native_calls_reject_unknown_tools_invalid_arguments_and_key_echoes() {
+    let invoke = |name: &str, id: &str, args: Value, service: &Service| {
+        native_call(name, id, &args, service, &key(), &input())
+    };
+    let mut s = service();
+    for id in ["", "id with spaces", "bad\nid", &"a".repeat(257), KEY] {
+        assert!(invoke("list_children", id, json!({}), &s).is_err());
     }
-    let tools = request["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 8);
-    for tool in tools {
-        assert_eq!(tool["type"], "function");
-        assert_eq!(tool["strict"], true);
-        let params = &tool["parameters"];
-        assert_eq!(params["additionalProperties"], false);
-        assert_eq!(
-            params["required"].as_array().unwrap().len(),
-            params["properties"].as_object().unwrap().len()
+    for (name, args) in [
+        ("shell", json!({})),
+        ("list_children", json!({"root":true})),
+        ("create_child", json!(["助手"])),
+        ("create_child", json!({"name":KEY})),
+        ("suggest_memory", json!({"body":format!("秘密 {KEY}")})),
+        (
+            "delegate",
+            json!({"assistant_id":"unknown","prompt":"test"}),
+        ),
+        (
+            "delegate_batch",
+            json!({"tasks":[{"assistant_id":Uuid::new_v4().to_string(),"prompt":KEY}]}),
+        ),
+        ("search_memory", json!({"query":"茶".repeat(129)})),
+    ] {
+        assert!(
+            matches!(invoke(name,"call",args,&s),Err(TurnError::Failed(msg)) if !msg.contains(KEY))
         );
     }
-    history.extend(output);
-    history.push(json!({"type":"function_call_output","call_id":call_id,"output":"ok"}));
-    let (next, server) = gateway("200 OK", &response(json!([message("完成")])));
-    assert!(matches!(turn_local(&service(),&key(),&history,next), Ok(Turn::Final(s)) if s=="完成"));
-    assert_eq!(server.join().unwrap()["input"], json!(history));
-    assert!(parse_response(first.as_bytes(), &service(), &key(), &history).is_err());
+    s.allow_delegation = false;
+    assert!(invoke("list_children", "id", json!({}), &s).is_err());
+    assert!(matches!(
+        invoke("search_memory", "id", json!({"query":"茶"}), &s),
+        Ok(Turn::Call {
+            action: Action::SearchMemory { .. },
+            ..
+        })
+    ));
+    s.configured = false;
+    assert!(invoke("search_memory", "id", json!({"query":"茶"}), &s).is_err());
+    assert!(invoke("list_children", "id", json!({}), &chat_service()).is_err());
+}
+
+#[test]
+fn responses_cannot_use_the_translation_gateway() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let svc = Service {
+        url: format!("https://{addr}/v1/responses"),
+        ..service()
+    };
+    assert!(agent_turn_local(&svc, &key(), &input(), &mut |_| panic!(), addr).is_err());
+    assert!(agent_turn(&svc, &key(), &input(), &mut |_| panic!()).is_err());
+    assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
 }
 
 #[test]
 fn capabilities_and_tool_arguments_are_checked_locally() {
     let key = key();
     let id = Uuid::new_v4().to_string();
+    let limited = Service {
+        allow_delegation: false,
+        ..service()
+    };
     for (name, args) in [
         ("create_child", json!({"name":"整理"})),
         ("list_children", json!({})),
         ("delete_child", json!({"assistant_id":id})),
         ("delegate", json!({"assistant_id":id,"prompt":"归类"})),
+        (
+            "delegate_batch",
+            json!({"tasks":[{"assistant_id":id,"prompt":"归类"}]}),
+        ),
         ("task_status", json!({"task_id":id})),
         ("suggest_memory", json!({"body":"保留此偏好"})),
         ("search_memory", json!({"query":"茶"})),
     ] {
         assert!(parse_action(name, &args.to_string(), true, &key).is_ok());
+        assert!(matches!(
+            native_call(name, "call", &args, &service(), &key, &input()),
+            Ok(Turn::Call { .. })
+        ));
+        assert_eq!(
+            native_call(name, "call", &args, &limited, &key, &input()).is_ok(),
+            name.ends_with("_memory")
+        );
         assert_eq!(
             parse_action(name, &args.to_string(), false, &key).is_ok(),
             name.ends_with("_memory")
@@ -206,52 +274,6 @@ fn capabilities_and_tool_arguments_are_checked_locally() {
     }
     let too_long = json!({"query":"茶".repeat(129)}).to_string();
     assert!(parse_action("search_memory", &too_long, true, &key).is_err());
-    let limited = Service {
-        allow_delegation: false,
-        ..service()
-    };
-    let (addr, server) = gateway("200 OK", &response(json!([call("list_children", "{}")])));
-    assert!(turn_local(&limited, &key, &input(), addr).is_err());
-    let request = server.join().unwrap();
-    assert_eq!(request["tools"].as_array().unwrap().len(), 2);
-}
-
-#[test]
-fn reject_mixed_partial_malformed_or_secret_outputs_before_executing_anything() {
-    let c = call("list_children", "{}");
-    let split_secret = json!({"type":"message","role":"assistant","content":[
-        {"type":"output_text","text":"fake-"},{"type":"output_text","text":"secret-only"}]});
-    let mut bad_id = c.clone();
-    bad_id["call_id"] = json!("bad\nid");
-    let mut incomplete = c.clone();
-    incomplete["status"] = json!("in_progress");
-    for output in [
-        json!([]),
-        json!([c, c]),
-        json!([c, message("ok")]),
-        json!([message("ok"), c]),
-        json!([c,{"type":"web_search_call"}]),
-        json!([{"type":"unknown"},c]),
-        json!([bad_id]),
-        json!([incomplete]),
-        json!([message(KEY)]),
-        json!([split_secret]),
-        json!([message(&"a".repeat(65_537))]),
-        json!([message("")]),
-        json!([{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"no"}]}]),
-        json!([{"type":"reasoning","encrypted_content":KEY},c]),
-    ] {
-        assert!(
-            matches!(parse_response(response(output).as_bytes(),&service(),&key(),&[]),Err(TurnError::Failed(e)) if !e.contains(KEY))
-        );
-    }
-    for bad in [
-        json!({"status":"failed","output":[c]}),
-        json!({"status":"completed","output":[c],"error":{"message":KEY}}),
-        json!({"status":"incomplete","output":[message("part")]}),
-    ] {
-        assert!(parse_response(bad.to_string().as_bytes(), &service(), &key(), &[]).is_err());
-    }
 }
 
 #[test]
@@ -269,7 +291,7 @@ fn errors_do_not_echo_secrets_or_follow_redirects() {
         (&redirect, "重定向"),
     ] {
         let (addr, server) = gateway(status, KEY);
-        assert!(matches!(turn_local(&service(),&key(),&input(),addr),
+        assert!(matches!(turn_local(&chat_service(),&key(),&input(),addr),
             Err(TurnError::Failed(e)) if e.contains(reason) && !e.contains(KEY)));
         server.join().unwrap();
     }
@@ -280,19 +302,19 @@ fn errors_do_not_echo_secrets_or_follow_redirects() {
 fn limits_and_uncertain_transport_are_distinguished() {
     let (addr, server) = gateway("200 OK", &"x".repeat(MAX_RESPONSE + 1));
     assert!(
-        matches!(turn_local(&service(),&key(),&input(),addr),Err(TurnError::Failed(e)) if e.contains("限制"))
+        matches!(turn_local(&chat_service(),&key(),&input(),addr),Err(TurnError::Failed(e)) if e.contains("限制"))
     );
     server.join().unwrap();
-    let (addr, server) = gateway("200 OK", r#"{"status":"completed","output":["#);
+    let (addr, server) = gateway("200 OK", r#"{"choices":["#);
     assert!(matches!(
-        turn_local(&service(), &key(), &input(), addr),
+        turn_local(&chat_service(), &key(), &input(), addr),
         Err(TurnError::Interrupted(_))
     ));
     server.join().unwrap();
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
     assert!(matches!(
         turn_local_with_timeout(
-            &service(),
+            &chat_service(),
             &key(),
             &input(),
             silent.local_addr().unwrap(),
@@ -303,19 +325,19 @@ fn limits_and_uncertain_transport_are_distinguished() {
     let absent = TcpListener::bind("127.0.0.1:0").unwrap();
     absent.set_nonblocking(true).unwrap();
     let addr = absent.local_addr().unwrap();
-    let oversized = [json!("a".repeat(MAX_REQUEST))];
+    let oversized = [json!({"role":"user","content":"a".repeat(MAX_REQUEST)})];
     let leaked = [json!({"content":KEY})];
     assert!(
-        matches!(turn_local(&service(),&key(),&oversized,addr),Err(TurnError::Failed(e)) if e.contains("限制"))
+        matches!(turn_local(&chat_service(),&key(),&oversized,addr),Err(TurnError::Failed(e)) if e.contains("限制"))
     );
     assert!(
-        matches!(turn_local(&service(),&key(),&leaked,addr),Err(TurnError::Failed(e)) if !e.contains(KEY))
+        matches!(turn_local(&chat_service(),&key(),&leaked,addr),Err(TurnError::Failed(e)) if !e.contains(KEY))
     );
     let insecure = Service {
         url: format!("http://{addr}/"),
-        ..service()
+        ..chat_service()
     };
-    assert!(turn(&insecure, &key(), &input()).is_err());
+    assert!(agent_turn(&insecure, &key(), &input(), &mut |_| panic!()).is_err());
     assert!(matches!(absent.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
 }
 
@@ -481,6 +503,13 @@ fn message_protocols_reject_unauthorized_duplicate_and_incomplete_actions() {
                 claude("max_tokens", json!([c])),
                 claude("end_turn", json!([c])),
                 claude("end_turn", json!([{"type":"text","text":KEY}])),
+                claude(
+                    "end_turn",
+                    json!([
+                        {"type":"text","text":"fake-"}, {"type":"text","text":"secret-only"}
+                    ]),
+                ),
+                claude("end_turn", json!([{"type":"text","text":"   "}])),
             ],
         ),
         (
@@ -492,6 +521,8 @@ fn message_protocols_reject_unauthorized_duplicate_and_incomplete_actions() {
                 chat("length", Some("partial"), json!([f])),
                 chat("stop", Some("ok"), json!([f])),
                 chat("stop", Some(KEY), Value::Null),
+                chat("stop", Some(""), Value::Null),
+                chat("stop", Some(&"a".repeat(MAX_RESULT + 1)), Value::Null),
             ],
         ),
     ] {
@@ -529,9 +560,15 @@ fn batch_schema_and_authorization_are_identical_on_both_sides() {
     for (tool, spec) in available(true).zip(tools) {
         assert_eq!(tool.name, spec["name"]);
         assert_eq!(spec["type"], "function");
+        let chat = tool.schema(Protocol::OpenaiChat);
+        assert_eq!(chat["function"]["strict"], true);
+        let params = &spec["inputSchema"];
+        assert_eq!(params, &chat["function"]["parameters"]);
+        assert_eq!(params, &tool.schema(Protocol::Claude)["input_schema"]);
+        assert_eq!(params["additionalProperties"], false);
         assert_eq!(
-            spec["inputSchema"],
-            tool.schema(Protocol::Openai)["parameters"]
+            params["required"].as_array().unwrap().len(),
+            params["properties"].as_object().unwrap().len()
         );
     }
     let id = Uuid::new_v4().to_string();
@@ -557,69 +594,27 @@ fn batch_schema_and_authorization_are_identical_on_both_sides() {
 }
 
 #[test]
-fn agent_streams_only_visible_text_and_requires_the_complete_tool() {
-    let mut preamble = message("查看下级");
-    preamble["phase"] = json!("commentary");
-    let action = call("list_children", "{}");
-    let frames = [
-        json!({"type":"response.reasoning_summary_text.delta","delta":"private"}),
-        json!({"type":"response.output_text.delta","delta":"查看"}),
-        json!({"type":"response.output_text.delta","delta":"下级"}),
-        json!({"type":"response.output_item.done","item":preamble}),
-        json!({"type":"response.function_call_arguments.delta","delta":"{}"}),
-        json!({"type":"response.output_item.done","item":action}),
-        json!({"type":"response.completed","response":{"status":"completed","output":[preamble,action]}}),
-    ];
-    let wire = |events: &[Value]| {
-        events
-            .iter()
-            .map(|v| format!(": ping\r\ndata: {v}\r\n\r\n"))
-            .collect::<String>()
-    };
-    let test_service = Service {
-        model: "third-party/token-model".into(),
-        ..service()
-    };
-    let (addr, server) = gateway_reply(
-        Protocol::Openai,
-        "200 OK",
-        "text/event-stream; charset=utf-8",
-        &wire(&frames),
-    );
-    let mut shown = Vec::new();
-    let result = agent_turn_local(
-        &test_service,
-        &key(),
-        &input(),
-        &mut |s| shown.push(s.to_owned()),
-        addr,
-    );
-    assert_eq!(shown, ["查看", "下级"]);
-    assert!(matches!(
-        result,
-        Ok(Turn::Call {
-            action: Action::ListChildren,
-            ..
-        })
-    ));
-    let request = server.join().unwrap();
-    assert_eq!(request["stream"], true);
-    assert_eq!(request["model"], test_service.model);
-    assert_eq!(request["store"], false);
-    assert_eq!(request["include"], json!(["reasoning.encrypted_content"]));
-    let read = |frames: &[Value]| {
-        stream::read(
-            wire(frames).as_bytes(),
-            &test_service,
-            &key(),
-            &input(),
-            &mut |_| {},
-        )
-    };
-    assert!(matches!(read(&frames[..6]), Err(TurnError::Interrupted(_))));
-    let mut changed = frames;
-    changed[6]["response"]["output"][1] = call("create_child", r#"{"name":"A"}"#);
-    assert!(read(&changed).is_err());
+fn preview_only_flushes_a_partial_key_prefix_on_success() {
+    let key = key();
+    for complete in [false, true] {
+        let mut chunks = Vec::new();
+        let mut show = |part: &str| chunks.push(part.to_owned());
+        let mut preview = Preview::new(&key, &mut show);
+        preview.push("查看fa").unwrap();
+        preview.push("ke-").unwrap();
+        preview.push("资料fake-").unwrap();
+        if complete {
+            preview.finish();
+            assert_eq!(chunks, ["查看", "fake-资料", "fake-"]);
+        } else {
+            drop(preview);
+            assert_eq!(chunks, ["查看", "fake-资料"]);
+        }
+    }
+    let mut discard = |_: &str| {};
+    let mut preview = Preview::new(&key, &mut discard);
+    assert!(preview.push("\0").is_err());
+    assert!(preview.push(&"a".repeat(MAX_RESULT + 1)).is_err());
 }
 
 #[test]
@@ -627,29 +622,33 @@ fn agent_stream_rejects_cross_event_key_echoes_and_truncated_frames() {
     for split in 1..KEY.len() {
         let mut wire = String::new();
         for part in ["安全", &KEY[..split], &KEY[split..]] {
-            let frame = json!({"type":"response.output_text.delta","delta":part});
+            let frame = json!({"choices":[{"delta":{"content":part}}]});
             wire.push_str(&format!("data: {frame}\n\n"));
         }
         let mut shown = String::new();
-        let result = stream::read(wire.as_bytes(), &service(), &key(), &input(), &mut |s| {
-            shown.push_str(s)
-        });
+        let result = stream::read(
+            wire.as_bytes(),
+            &chat_service(),
+            &key(),
+            &input(),
+            &mut |s| shown.push_str(s),
+        );
         assert!(matches!(result, Err(TurnError::Failed(_))));
         assert_eq!(shown, "安全");
     }
-    let end = json!({"type":"response.completed","response":{"status":"completed","output":[call("list_children","{}")]}});
+    let end = json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]});
     for raw in [
-        format!("data: {end}\n"),
-        "data: {\"type\":\"response.failed\"}\n\n".into(),
+        format!("data: {end}\n\ndata: [DONE]\n"),
+        "data: {\"error\":{\"message\":\"failed\"}}\n\n".into(),
         format!("data: {}\n\n", "x".repeat(MAX_RESPONSE + 1)),
     ] {
         assert!(
             stream::read(
                 raw.as_bytes(),
-                &service(),
+                &chat_service(),
                 &key(),
                 &input(),
-                &mut |_| panic!()
+                &mut |_| {}
             )
             .is_err()
         );

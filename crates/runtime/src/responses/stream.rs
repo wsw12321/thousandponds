@@ -3,10 +3,9 @@
 mod messages;
 
 use super::{
-    ApiKey, Block, Item, MAX_RESPONSE, MAX_RESULT, Protocol, Response, Service, Turn, TurnError,
-    Value, decode, interrupted, parse_items, parse_response, protocol,
+    ApiKey, MAX_RESPONSE, MAX_RESULT, Service, Turn, TurnError, Value, interrupted, parse_response,
+    protocol,
 };
-use serde::Deserialize;
 use std::io::{BufRead, BufReader, Read};
 use zeroize::Zeroizing;
 
@@ -48,38 +47,50 @@ fn events(input: impl Read) -> impl Iterator<Item = Result<String, TurnError>> {
 
 // A secret may span multiple events. Hold back only a possible prefix, not
 // the entire key length, so even a short reply is visible immediately.
-struct Preview<'a> {
+pub(crate) struct Preview<'a> {
     key: &'a str,
-    text: Zeroizing<String>,
-    shown: usize,
+    pending: Zeroizing<String>,
     chars: usize,
     on_text: &'a mut dyn FnMut(&str),
 }
 
-impl Preview<'_> {
-    fn push(&mut self, part: &str) -> Result<(), TurnError> {
+impl<'a> Preview<'a> {
+    pub(crate) fn new(key: &'a ApiKey, on_text: &'a mut dyn FnMut(&str)) -> Self {
+        Self {
+            key: key.expose(),
+            pending: Zeroizing::new(String::new()),
+            chars: 0,
+            on_text,
+        }
+    }
+
+    pub(crate) fn push(&mut self, part: &str) -> Result<(), TurnError> {
         self.chars += part.chars().count();
         if self.chars > MAX_RESULT || part.contains('\0') {
             return Err(protocol());
         }
-        self.text.push_str(part);
-        let pending = &self.text[self.shown..];
-        if pending.contains(self.key) {
+        self.pending.push_str(part);
+        if self.pending.contains(self.key) {
+            self.pending.clear();
             return Err(protocol());
         }
         // API keys are ASCII, so any matching suffix starts on a UTF-8 boundary.
-        let hold = (1..=pending.len().min(self.key.len() - 1))
+        let hold = (1..=self.pending.len().min(self.key.len() - 1))
             .rev()
-            .find(|&n| pending.ends_with(&self.key[..n]))
+            .find(|&n| self.pending.ends_with(&self.key[..n]))
             .unwrap_or(0);
-        self.emit(self.text.len() - hold);
+        let emit = self.pending.len() - hold;
+        if emit > 0 {
+            (self.on_text)(&self.pending[..emit]);
+            self.pending.drain(..emit);
+        }
         Ok(())
     }
 
-    fn emit(&mut self, end: usize) {
-        if self.shown < end {
-            (self.on_text)(&self.text[self.shown..end]);
-            self.shown = end;
+    /// Only flush a held key prefix after successful terminal validation.
+    pub(crate) fn finish(self) {
+        if !self.pending.is_empty() {
+            (self.on_text)(&self.pending);
         }
     }
 }
@@ -91,94 +102,15 @@ pub(super) fn read(
     history: &[Value],
     on_text: &mut dyn FnMut(&str),
 ) -> Result<Turn, TurnError> {
-    let mut preview = Preview {
-        key: key.expose(),
-        text: Zeroizing::new(String::new()),
-        shown: 0,
-        chars: 0,
-        on_text,
-    };
+    let mut preview = Preview::new(key, on_text);
     let mut events = events(input);
-    let turn = match service.protocol {
-        Protocol::Openai => {
-            let items = responses(&mut events, &mut preview)?;
-            parse_items(items, service, key, history)?
-        }
-        kind => {
-            let bytes = messages::read(kind, &mut events, &mut |part| preview.push(part))?;
-            if bytes.len() > MAX_RESPONSE {
-                return Err(protocol());
-            }
-            parse_response(&bytes, service, key, history)?
-        }
-    };
-    preview.emit(preview.text.len());
-    Ok(turn)
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type")]
-enum Event {
-    #[serde(rename = "response.output_text.delta")]
-    Text { delta: String },
-    #[serde(rename = "response.output_item.done")]
-    ItemDone { item: Item },
-    #[serde(rename = "response.completed")]
-    Completed { response: Response },
-    #[serde(
-        rename = "response.created",
-        alias = "response.queued",
-        alias = "response.in_progress",
-        alias = "response.output_item.added",
-        alias = "response.content_part.added",
-        alias = "response.content_part.done",
-        alias = "response.output_text.done",
-        alias = "response.output_text.annotation.added",
-        alias = "response.function_call_arguments.delta",
-        alias = "response.function_call_arguments.done",
-        alias = "response.reasoning_summary_part.added",
-        alias = "response.reasoning_summary_part.done",
-        alias = "response.reasoning_summary_text.delta",
-        alias = "response.reasoning_summary_text.done",
-        alias = "response.reasoning_text.delta",
-        alias = "response.reasoning_text.done",
-        alias = "ping"
-    )]
-    Metadata,
-}
-
-fn responses(
-    events: &mut impl Iterator<Item = Result<String, TurnError>>,
-    preview: &mut Preview<'_>,
-) -> Result<Vec<Item>, TurnError> {
-    let mut done = Vec::new();
-    for data in events {
-        match decode::<Event>(data?.as_bytes())? {
-            Event::Text { delta } => preview.push(&delta)?,
-            Event::ItemDone { item } => done.push(item),
-            Event::Metadata => (),
-            Event::Completed { response } => {
-                let output = response.completed()?;
-                if !done.is_empty() && done != output {
-                    return Err(protocol());
-                }
-                let mut visible = String::new();
-                for item in &output {
-                    if let Item::Message { content, .. } = item {
-                        for Block::OutputText { text } in content {
-                            visible.push_str(text);
-                        }
-                    }
-                }
-                // A gateway may send completed items without text deltas.
-                // Never allow the terminal frame to substitute different text.
-                let rest = visible
-                    .strip_prefix(preview.text.as_str())
-                    .ok_or_else(protocol)?;
-                preview.push(rest)?;
-                return Ok(output);
-            }
-        }
+    let bytes = messages::read(service.protocol, &mut events, &mut |part| {
+        preview.push(part)
+    })?;
+    if bytes.len() > MAX_RESPONSE {
+        return Err(protocol());
     }
-    Err(interrupted())
+    let turn = parse_response(&bytes, service, key, history)?;
+    preview.finish();
+    Ok(turn)
 }

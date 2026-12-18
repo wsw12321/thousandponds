@@ -2,6 +2,9 @@
 //! cargo test -p thousandponds-runtime --lib agent::tests:: -- --ignored
 //! Only the provider socket is replaced. The app-server, credential checks,
 //! protocol translators, tool handlers, leases and SQLite records are real.
+mod native;
+use native::End;
+
 use super::run_local;
 use crate::{
     credentials::ApiKey,
@@ -29,18 +32,35 @@ const RESULT: &str = "已完成分工和汇总";
 const DEADLINE: Duration = Duration::from_secs(15);
 
 fn prepare(protocol: Protocol, allow: bool) -> (tempfile::TempDir, Store, Lease) {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("agent.sqlite3")).unwrap();
+    prepare_model(protocol, allow, MODEL)
+}
+
+fn prepare_model(
+    protocol: Protocol,
+    allow: bool,
+    model: &str,
+) -> (tempfile::TempDir, Store, Lease) {
     let (url, _) =
         discovery::endpoints(protocol, "https://gateway.example.invalid/custom/v1").unwrap();
+    prepare_stored(protocol, allow, model, url)
+}
+
+fn prepare_stored(
+    protocol: Protocol,
+    allow: bool,
+    model: &str,
+    url: String,
+) -> (tempfile::TempDir, Store, Lease) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("agent.sqlite3")).unwrap();
     let provider = Provider {
         id: Uuid::new_v4().to_string(),
         name: "Fixture".into(),
         protocol,
         url,
         models: vec![],
-        custom_models: vec![MODEL.into()],
-        default_model: MODEL.into(),
+        custom_models: vec![model.into()],
+        default_model: model.into(),
         is_default: true,
     };
     store
@@ -55,6 +75,7 @@ fn prepare(protocol: Protocol, allow: bool) -> (tempfile::TempDir, Store, Lease)
 }
 
 struct Gateway {
+    model: String,
     protocol: Protocol,
     listener: TcpListener,
     live: Live,
@@ -62,6 +83,10 @@ struct Gateway {
 
 impl Gateway {
     fn next(&self) -> (TcpStream, Value) {
+        self.next_at("/custom/v1")
+    }
+
+    fn next_at(&self, base: &str) -> (TcpStream, Value) {
         let start = Instant::now();
         let socket = loop {
             match self.listener.accept() {
@@ -82,7 +107,7 @@ impl Gateway {
         };
         let mut first = String::new();
         reader.read_line(&mut first).unwrap();
-        assert_eq!(first, format!("POST /custom/v1/{suffix} HTTP/1.1\r\n"));
+        assert_eq!(first, format!("POST {base}/{suffix} HTTP/1.1\r\n"));
         let mut length = 0;
         let mut credentials = Vec::new();
         for line in reader.by_ref().lines() {
@@ -108,12 +133,17 @@ impl Gateway {
         let mut bytes = vec![0; length];
         reader.read_exact(&mut bytes).unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["model"], MODEL);
+        assert_eq!(body["model"], self.model);
         assert_eq!(body["stream"], true);
         let raw = body.to_string();
         assert!(raw.contains(PROMPT));
         assert!(!raw.contains(KEY));
         assert!(!raw.contains("skill-creator"));
+        assert!(!raw.contains("thousandponds-tui-"));
+        assert!(!raw.contains("<environment_context>"));
+        if self.protocol == Protocol::Openai {
+            native::assert_request(&body);
+        }
         (socket, body)
     }
 }
@@ -138,6 +168,7 @@ fn run_with_binary(
     let key = ApiKey::new(KEY.into()).unwrap();
     let bound = store.context(lease).unwrap().service;
     let gateway = Gateway {
+        model: bound.service.model.clone(),
         protocol: bound.service.protocol,
         listener: TcpListener::bind("127.0.0.1:0").unwrap(),
         live: Live::default(),
@@ -156,7 +187,29 @@ fn run_with_binary(
             run_local(binary, &job, gateway.listener.local_addr().unwrap())
         });
         script(&gateway);
+        // Reject an unexpected retry immediately instead of leaving a paid
+        // replay connected until the provider timeout.
+        while !agent.is_finished() {
+            assert_eq!(
+                gateway.listener.accept().unwrap_err().kind(),
+                ErrorKind::WouldBlock
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         let result = agent.join().unwrap();
+        assert!(
+            gateway
+                .live
+                .lock()
+                .unwrap()
+                .values()
+                .all(|s| !s.contains(KEY))
+        );
+        assert!(
+            !serde_json::to_string(&store.snapshot().unwrap())
+                .unwrap()
+                .contains(KEY)
+        );
         assert_eq!(
             gateway.listener.accept().unwrap_err().kind(),
             ErrorKind::WouldBlock
@@ -171,26 +224,6 @@ fn json_reply(mut socket: TcpStream, reply: Value) {
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{reply}"
     )
     .unwrap();
-}
-
-fn sse_reply(mut socket: TcpStream, item: Value, before_end: impl FnOnce()) {
-    write!(
-        socket,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut event = |data: Value| write!(socket, "data: {data}\n\n").unwrap();
-    event(json!({"type":"response.created","response":{"status":"in_progress","output":[]}}));
-    if item["type"] == "message" {
-        event(json!({"type":"response.output_text.delta","delta":RESULT}));
-    }
-    before_end();
-    event(json!({"type":"response.output_item.done","output_index":0,"item":item}));
-    event(json!({"type":"response.completed","response":{"status":"completed","output":[item]}}));
-}
-
-fn answer() -> Value {
-    json!({"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":RESULT}]})
 }
 
 #[test]
@@ -224,6 +257,21 @@ fn missing_or_unpinned_binary_never_falls_back_to_a_provider() {
 
 #[test]
 #[ignore = "requires the packaged Codex executable"]
+fn stored_base_and_full_endpoint_make_the_same_single_responses_request() {
+    for path in ["/v1", "/v1/responses", "/v1/responses/"] {
+        let url = format!("https://gateway.example.invalid{path}");
+        let (_dir, store, lease) = prepare_stored(Protocol::Openai, false, MODEL, url.clone());
+        let result = run(&store, &lease, |gateway| {
+            let (socket, _) = gateway.next_at("/v1");
+            native::text(socket, RESULT);
+        });
+        assert_eq!(result, Ok(Some(RESULT.into())));
+        assert_eq!(store.context(&lease).unwrap().service.service.url, url);
+    }
+}
+
+#[test]
+#[ignore = "requires the packaged Codex executable"]
 fn custom_providers_drive_a_real_tool_and_follow_up() {
     for protocol in [Protocol::Openai, Protocol::OpenaiChat, Protocol::Claude] {
         let (_dir, store, lease) = prepare(protocol, true);
@@ -233,12 +281,7 @@ fn custom_providers_drive_a_real_tool_and_follow_up() {
             assert!(tools.contains("create_child") && tools.contains("delegate_batch"));
             let args = json!({"name":"审核助手"});
             match protocol {
-                Protocol::Openai => sse_reply(
-                    socket,
-                    json!({"type":"function_call","call_id":"call_1",
-                    "name":"create_child","arguments":args.to_string(),"status":"completed"}),
-                    || {},
-                ),
+                Protocol::Openai => native::call(socket, MODEL, "call_1", "create_child", args),
                 Protocol::OpenaiChat => json_reply(
                     socket,
                     json!({"choices":[{
@@ -261,26 +304,41 @@ fn custom_providers_drive_a_real_tool_and_follow_up() {
                 .find(|a| a.name == "审核助手")
                 .unwrap();
             assert_eq!(child.creator_id.as_ref(), Some(&lease.task.assistant_id));
-            let history = second.get("input").unwrap_or(&second["messages"]);
-            let output = history.as_array().unwrap().last().unwrap().to_string();
-            assert!(output.contains("call_1") && output.contains(&child.id));
+            if protocol == Protocol::Openai {
+                assert!(native::output(&second, "call_1").contains(&child.id));
+            } else {
+                let output = second["messages"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .to_string();
+                assert!(output.contains("call_1") && output.contains(&child.id));
+            }
             match protocol {
-                Protocol::Openai => sse_reply(socket, answer(), || {
-                    let start = Instant::now();
-                    while !gateway
-                        .live
-                        .lock()
-                        .unwrap()
-                        .get(&lease.task.id)
-                        .is_some_and(|s| s.contains(RESULT))
-                    {
-                        assert!(
-                            start.elapsed() < Duration::from_secs(3),
-                            "no text before completion"
-                        );
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                }),
+                Protocol::Openai => native::split_text(
+                    socket,
+                    MODEL,
+                    "已完成分工",
+                    "和汇总",
+                    || {
+                        let start = Instant::now();
+                        while !gateway
+                            .live
+                            .lock()
+                            .unwrap()
+                            .get(&lease.task.id)
+                            .is_some_and(|s| s.contains("已完成分工"))
+                        {
+                            assert!(
+                                start.elapsed() < Duration::from_secs(5),
+                                "no live text before the second delta"
+                            );
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    },
+                    End::Normal,
+                ),
                 Protocol::OpenaiChat => json_reply(
                     socket,
                     json!({"choices":[{"finish_reason":"stop",
@@ -296,6 +354,109 @@ fn custom_providers_drive_a_real_tool_and_follow_up() {
         assert_eq!(outcome, Ok(Some(RESULT.to_owned())));
         assert_eq!(store.context(&lease).unwrap().round, 1);
     }
+}
+
+#[test]
+#[ignore = "requires the packaged Codex executable"]
+fn astra_gets_scoped_memory_and_dynamic_tools_but_cannot_delegate_to_another_root() {
+    const ASTRA: &str = "gpt-6.3-astra";
+    const NOTE: &str = "安排下级协作并汇总时核对紫藤工作表";
+    const PRIVATE: &str = "安排下级协作并汇总时核对其他水系的记录";
+    let (_dir, store, lease) = prepare_model(Protocol::Openai, true, ASTRA);
+    let other = store
+        .create_with_provider(None, "另一个源泉", false, None, None, true)
+        .unwrap();
+    store.add_memory(&lease.task.assistant_id, NOTE).unwrap();
+    store.add_memory(&other.id, PRIVATE).unwrap();
+    let result =
+        run(&store, &lease, |gateway| {
+            let (socket, request) = gateway.next();
+            let items = request["input"].as_array().unwrap();
+            assert!(native::has_tool(&request, "delegate"));
+            assert!(items.iter().any(|item| {
+                item["role"] == "user" && item["content"].to_string().contains(NOTE)
+            }));
+            assert!(!request.to_string().contains(PRIVATE));
+            native::call(
+                socket,
+                ASTRA,
+                "outside",
+                "delegate",
+                json!({"assistant_id":other.id,"prompt":"不得执行"}),
+            );
+            let (socket, next) = gateway.next();
+            let output: Value = serde_json::from_str(native::output(&next, "outside")).unwrap();
+            assert!(output["error"].is_string());
+            assert!(!next.to_string().contains(PRIVATE));
+            native::split_text(socket, ASTRA, "无权分派", "", || {}, End::Normal);
+        });
+    assert_eq!(result, Ok(Some("无权分派".into())));
+    assert_eq!(store.snapshot().unwrap().tasks.len(), 1);
+}
+
+#[test]
+#[ignore = "requires the packaged Codex executable"]
+fn withdrawing_a_memory_stops_the_native_thread_before_another_request() {
+    let (_dir, store, lease) = prepare(Protocol::Openai, true);
+    let note = store
+        .add_memory(&lease.task.assistant_id, "安排下级协作并汇总时核对工作表")
+        .unwrap();
+    let result = run(&store, &lease, |gateway| {
+        let (socket, request) = gateway.next();
+        assert!(request["input"].to_string().contains(&note.body));
+        store.delete_memory(&note.id).unwrap();
+        native::call(socket, MODEL, "inspect", "list_children", json!({}));
+    });
+    assert!(matches!(result, Err(TurnError::Interrupted(_))));
+}
+
+#[test]
+#[ignore = "requires the packaged Codex executable"]
+fn completed_output_can_be_missing_empty_or_rewritten_after_item_done() {
+    for end in [End::MissingOutput, End::EmptyOutput, End::DifferentOutput] {
+        let (_dir, store, lease) = prepare(Protocol::Openai, false);
+        let result = run(&store, &lease, |gateway| {
+            let (socket, _) = gateway.next();
+            native::split_text(socket, MODEL, RESULT, "", || {}, end);
+        });
+        assert_eq!(result, Ok(Some(RESULT.into())));
+    }
+}
+
+#[test]
+#[ignore = "requires the packaged Codex executable"]
+fn disconnect_after_item_done_is_interrupted_without_retry() {
+    let (_dir, store, lease) = prepare(Protocol::Openai, false);
+    let result = run(&store, &lease, |gateway| {
+        let (socket, _) = gateway.next();
+        native::split_text(socket, MODEL, RESULT, "", || {}, End::Disconnected);
+    });
+    assert!(matches!(result, Err(TurnError::Interrupted(_))));
+}
+
+#[test]
+#[ignore = "requires the packaged Codex executable"]
+fn split_credential_echo_is_rejected_even_in_a_successful_response() {
+    let (_dir, store, lease) = prepare(Protocol::Openai, false);
+    let result = run(&store, &lease, |gateway| {
+        let (socket, _) = gateway.next();
+        let (first, last) = KEY.split_at(KEY.len() / 2);
+        native::split_text(socket, MODEL, first, last, || {}, End::Normal);
+    });
+    assert!(matches!(result, Err(TurnError::Failed(e)) if !e.contains(KEY)));
+}
+
+#[test]
+#[ignore = "requires the packaged Codex executable"]
+fn credential_in_dynamic_tool_arguments_is_rejected_before_any_effect() {
+    let (_dir, store, lease) = prepare(Protocol::Openai, true);
+    let result = run(&store, &lease, |gateway| {
+        let (socket, _) = gateway.next();
+        native::call(socket, MODEL, "echo", "create_child", json!({"name":KEY}));
+    });
+    assert!(matches!(result, Err(TurnError::Failed(e)) if !e.contains(KEY)));
+    assert_eq!(store.snapshot().unwrap().assistants.len(), 1);
+    assert_eq!(store.context(&lease).unwrap().round, 0);
 }
 
 #[test]
@@ -320,10 +481,12 @@ fn suspended_batch_resumes_once_with_both_results_in_order() {
         .collect();
     let result = run(&store, &parent, |gateway| {
         let (socket, _) = gateway.next();
-        json_reply(
+        native::call(
             socket,
-            json!({"status":"completed","output":[{"type":"function_call",
-            "name":"delegate_batch","arguments":json!({"tasks":tasks}).to_string(),"call_id":"batch"}]}),
+            MODEL,
+            "batch",
+            "delegate_batch",
+            json!({"tasks":tasks}),
         );
     });
     assert_eq!(result, Ok(None));
@@ -336,12 +499,10 @@ fn suspended_batch_resumes_once_with_both_results_in_order() {
     assert_eq!(resumed.task.id, parent.task.id);
     let result = run(&store, &resumed, |gateway| {
         let (socket, request) = gateway.next();
-        let last = request["input"].as_array().unwrap().last().unwrap();
-        assert_eq!(last["call_id"], "batch");
-        let output: Value = serde_json::from_str(last["output"].as_str().unwrap()).unwrap();
+        let output: Value = serde_json::from_str(native::output(&request, "batch")).unwrap();
         assert_eq!(output["tasks"][0]["result"], "子任务完成");
         assert_eq!(output["tasks"][1]["result"], "子任务失败");
-        json_reply(socket, json!({"status":"completed","output":[answer()]}));
+        native::text(socket, RESULT);
     });
     assert_eq!(result, Ok(Some(RESULT.to_owned())));
 }
@@ -353,10 +514,12 @@ fn cancellation_blocks_a_late_tool() {
     let result = run(&store, &lease, |gateway| {
         let (socket, _) = gateway.next();
         store.cancel(&lease.task.id).unwrap();
-        json_reply(
+        native::call(
             socket,
-            json!({"status":"completed","output":[{"type":"function_call",
-            "name":"create_child","arguments":"{\"name\":\"迟到\"}","call_id":"late"}]}),
+            MODEL,
+            "late",
+            "create_child",
+            json!({"name":"迟到"}),
         );
     });
     assert!(result.is_err());
@@ -429,6 +592,7 @@ fn desktop_parallel_delegation_and_queued_follow_up() {
     }
 
     let gateway = Gateway {
+        model: MODEL.into(),
         protocol: Protocol::Openai,
         listener: TcpListener::bind("127.0.0.1:0").unwrap(),
         live: Live::default(),
@@ -470,24 +634,30 @@ fn desktop_parallel_delegation_and_queued_follow_up() {
         )
     };
     let task = submit(PROMPT, &Value::Null);
-    let call = |socket, id: &str, name: &str, args: Value| {
-        json_reply(
-            socket,
-            json!({"status":"completed","output":[{
-        "type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}]}),
-        )
-    };
     let (socket, _) = gateway.next();
     let queued = submit("接着复核", &snapshot()["tasks"][0]["sessionId"]);
-    call(socket, "new-a", "create_child", json!({"name":"调研"}));
+    native::call(
+        socket,
+        MODEL,
+        "new-a",
+        "create_child",
+        json!({"name":"调研"}),
+    );
     let (socket, _) = gateway.next();
-    call(socket, "new-b", "create_child", json!({"name":"审核"}));
+    native::call(
+        socket,
+        MODEL,
+        "new-b",
+        "create_child",
+        json!({"name":"审核"}),
+    );
     let (socket, _) = gateway.next();
     let state = snapshot();
     let participants = &state["assistants"];
     assert_eq!(participants.as_array().unwrap().len(), 3);
-    call(
+    native::call(
         socket,
+        MODEL,
         "team",
         "delegate_batch",
         json!({"tasks":[
@@ -499,26 +669,33 @@ fn desktop_parallel_delegation_and_queued_follow_up() {
     // Neither child gets an answer until BOTH have actually reached the wire.
     let (a, first) = gateway.next();
     let (b, second) = gateway.next();
-    assert_ne!(first["input"], second["input"]);
+    let prompts = [format!("{PROMPT} 甲"), format!("{PROMPT} 乙")];
+    for prompt in &prompts {
+        assert_ne!(
+            native::has_message(&first, "user", prompt),
+            native::has_message(&second, "user", prompt)
+        );
+    }
     let state = snapshot();
     assert_eq!(state["tasks"][0]["status"], "waiting");
     assert_eq!(state["tasks"][1]["status"], "queued");
-    for (socket, part) in [(b, "乙方回执"), (a, "甲方回执")] {
-        let mut item = answer();
-        item["content"][0]["text"] = json!(part);
-        json_reply(socket, json!({"status":"completed","output":[item]}));
+    for (socket, request) in [(b, &second), (a, &first)] {
+        let part = if native::has_message(request, "user", &prompts[0]) {
+            "甲方回执"
+        } else {
+            "乙方回执"
+        };
+        native::text(socket, part);
     }
     let (socket, joined) = gateway.next();
-    let input = joined["input"].as_array().unwrap().last().unwrap();
-    assert_eq!(input["call_id"], "team");
-    for part in ["甲方回执", "乙方回执"] {
-        assert!(input["output"].as_str().unwrap().contains(part));
-    }
-    json_reply(socket, json!({"status":"completed","output":[answer()]}));
+    let output: Value = serde_json::from_str(native::output(&joined, "team")).unwrap();
+    assert_eq!(output["tasks"][0]["result"], "甲方回执");
+    assert_eq!(output["tasks"][1]["result"], "乙方回执");
+    native::text(socket, RESULT);
     let (socket, follow_up) = gateway.next();
-    assert_eq!(follow_up["input"][1]["content"], RESULT);
-    assert_eq!(follow_up["input"][2]["content"], "接着复核");
-    json_reply(socket, json!({"status":"completed","output":[answer()]}));
+    assert!(native::has_message(&follow_up, "assistant", RESULT));
+    assert!(native::has_message(&follow_up, "user", "接着复核"));
+    native::text(socket, RESULT);
     let start = Instant::now();
     loop {
         let state = snapshot();

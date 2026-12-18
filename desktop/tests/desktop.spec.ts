@@ -396,6 +396,22 @@ for (const [tool, provider] of [
   })
 }
 
+test('Responses 基础地址保存为完整端点，重新保存无需重填密钥或追加后缀', async ({ app: p }) => {
+  await addProvider(p)
+  const service = card(p, '服务甲')
+  const endpoint = 'https://example.invalid/v1/responses'
+  await expect(service.getByText(endpoint, { exact: true })).toBeVisible()
+  await service.getByRole('button', { name: '编辑' }).click()
+  await expect(modal(p)).toContainText('内置 Codex 直连')
+  await expect(modal(p).getByLabel('服务 URL')).toHaveValue(endpoint)
+  await expect(modal(p).getByLabel('API Key')).toHaveValue('')
+  await btn(p, '保存供应商').click()
+  await expect(modal(p)).toHaveCount(0)
+  await expect(service.getByText(endpoint, { exact: true })).toBeVisible()
+  await create(p, '兼容性测试')
+  await send(p, '检查原凭证')
+})
+
 test('最小窗口下拒绝无效密钥与端点，清空输入后原服务仍可用', async ({ app: p }) => {
   await p.setViewportSize({ width: 880, height: 620 })
   await addProvider(p)

@@ -19,6 +19,7 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 const INVALID: &str = "供应商返回的模型列表无效，请检查协议和地址，或手动添加自定义模型";
 const NETWORK: &str = "获取模型列表失败，请检查网络、证书和供应商地址";
 const LIMIT: &str = "模型列表过大，请手动添加需要的自定义模型";
+const KNOWN_ENDPOINTS: [&str; 4] = ["/responses", "/messages", "/chat/completions", "/models"];
 
 /// Accept an origin, an API base (including a gateway prefix), or the
 /// protocol's full inference endpoint. Keep a custom base path intact.
@@ -36,18 +37,43 @@ pub(crate) fn endpoints(protocol: Protocol, url: &str) -> Result<(String, String
         format!("{base}/v1")
     } else if path.ends_with(suffix) {
         base[..base.len() - suffix.len()].to_owned()
-    } else if ["/responses", "/messages", "/chat/completions", "/models"]
-        .iter()
-        .any(|known| path.ends_with(known))
-    {
+    } else if KNOWN_ENDPOINTS.iter().any(|known| path.ends_with(known)) {
         return Err("请求端点与协议不匹配，请填写 API 基础地址或相应的完整请求端点".into());
     } else {
         base.to_owned()
     };
-    Ok((
-        validate_url(&format!("{base}{suffix}"))?,
-        validate_url(&format!("{base}/models"))?,
-    ))
+    let endpoint = validate_url(&format!("{base}{suffix}"))?;
+    if protocol == Protocol::Openai {
+        // Reject ambiguous routes before saving a provider or fetching its models.
+        codex_base_url(&endpoint)?;
+    }
+    Ok((endpoint, validate_url(&format!("{base}/models"))?))
+}
+
+/// Codex appends /responses to base_url. Never infer a new route from an
+/// arbitrary legacy HTTPS endpoint. Credentials stay bound to the stored URL.
+pub(crate) fn codex_base_url(endpoint: &str) -> Result<String, String> {
+    const BAD_PATH: &str = "请重新配置 OpenAI Responses 供应商，使用以 /v1 结尾的基础地址或以 /responses 结尾的完整端点";
+    if validate_url(endpoint)? != endpoint {
+        return Err(BAD_PATH.into());
+    }
+    let url = Url::parse(endpoint).map_err(|_| BAD_PATH)?;
+    let path = url.path().trim_end_matches('/');
+    let prefix = path
+        .strip_suffix("/responses")
+        .or_else(|| path.strip_suffix("/v1"))
+        .ok_or(BAD_PATH)?;
+    if path.contains("//")
+        || KNOWN_ENDPOINTS
+            .iter()
+            .any(|suffix| prefix.ends_with(suffix))
+    {
+        return Err(BAD_PATH.into());
+    }
+    let full = endpoint.trim_end_matches('/');
+    let base = full.strip_suffix("/responses").unwrap_or(full);
+    validate_url(&format!("{base}/responses"))?;
+    Ok(base.to_owned())
 }
 
 #[derive(Deserialize)]
