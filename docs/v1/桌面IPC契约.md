@@ -9,7 +9,7 @@ type UpdateChannel = 'stable' | 'preview'
 type UpdateStatus = {
   currentVersion: string
   channel: UpdateChannel
-  availability: 'ready' | 'unconfigured' | 'unsupported' | 'not_installed'
+  availability: 'ready' | 'unconfigured' | 'unsupported' | 'not_installed' | 'linux_manual' | 'appimage_unavailable'
   phase: 'idle' | 'checking' | 'available' | 'current' | 'ahead' | 'downloading' | 'installing' | 'failed'
   candidate: { version: string, notes: string, size: number } | null
   downloaded: number
@@ -55,7 +55,8 @@ type Snapshot = {
 }
 ```
 
-- [软件更新](桌面更新.md)由主进程单独处理。自动读取 update_status 只获取进程内状态。检查、切换、下载并安装、打开固定发布页都需用户操作。通道切换清除旧候选。安装须匹配已经验签的候选。网络或校验失败会返回 phase 为 failed 的状态，非法请求返回 ok 为 false 的错误。成功交给 NSIS 后进程退出，界面不得依赖成功回执或自动补发。主窗口没有 updater 或 opener 插件权限。
+- [软件更新](桌面更新.md)由主进程单独处理。自动读取 `update_status` 只获取进程内状态。检查、切换、下载并安装、打开固定发布页都需用户操作。通道切换清除旧候选。安装须匹配已经验签的候选。网络或校验失败会返回 `phase: 'failed'`，非法请求返回 `ok: false`。成功交给 Windows NSIS 或重启 Linux AppImage 后，原进程不再应答。界面不得依赖成功回执或自动补发。主窗口没有 updater 或 opener 插件权限。
+- 仅 `availability: 'ready'` 允许检查和安装。Linux 的 `linux_manual` 表示安装方式或架构不支持，提示使用原包管理器或手动升级。`appimage_unavailable` 表示无法确认 AppImage 的运行方式、路径或权限安全。两种情况都保留发布页入口，禁止显示“已是最新版本”。WebView 不接收或指定安装路径、更新地址、公钥或启动参数。
 - Windows 主窗口仅允许 WebView2 内置文档 `http://tauri.localhost/` 或其 `index.html`。Windows 原生后端返回 `cliTextSupported: false` 并拒绝 `submit_cli`，不会因此查找程序或创建任务。
 - [交互式 CLI](交互式CLI使用与验收.md)仅由本人点击启动。本次选择或更改工具、模式后均需确认。主进程仅接收上列四个字段。选目录由 Rust 调用原生对话框，WebView 不获得文件系统、终端或对话框插件权限。返回 `{ok:true,id:null}` 只表示启动请求已提交。取消或失败返回非敏感提示，不自动重试。目录、服务、密钥、模型、开发内容和结果不经此 IPC，也不产生数据库事件。
 - 初始化、写后及窗口恢复刷新 snapshot。可见时串行轮询，防止旧结果覆盖新状态。时间戳 Unix 毫秒。数组顺序、字段意义见[核心接口契约](核心接口契约.md)。已删除助手保留历史身份。历史会话不可跨助手或版本继续。

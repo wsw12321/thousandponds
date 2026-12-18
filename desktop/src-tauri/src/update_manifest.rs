@@ -10,8 +10,42 @@ const INVALID: &str = "更新清单格式无效。";
 const SIGNATURE: &str = "更新签名校验失败。";
 const KEY: &str = "更新签名公钥无效。";
 
+pub(super) const DOWNLOAD: &str = "https://github.com/wsw12321/thousandponds/releases/download";
+pub(super) const MAX_APPIMAGE_SIZE: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Platform {
+    Nsis,
+    AppImage,
+}
+
+// Neither the response nor IPC gets to choose a target. Other OSes compile
+// this module only in tests, where both sets of signed vectors are exercised.
+pub(super) const CURRENT: Platform = if cfg!(target_os = "linux") {
+    Platform::AppImage
+} else {
+    Platform::Nsis
+};
+
+impl Platform {
+    pub(super) fn target(self) -> &'static str {
+        match self {
+            Self::Nsis => "windows-x86_64-nsis",
+            Self::AppImage => "linux-x86_64-appimage",
+        }
+    }
+
+    pub(super) fn feed(self) -> &'static str {
+        match self {
+            Self::Nsis => "windows-x86_64.json",
+            Self::AppImage => "linux-x86_64.json",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Manifest {
+    platform: Platform,
     pub(super) version: String,
     pub(super) notes: String,
     pub(super) size: u64,
@@ -38,10 +72,13 @@ struct Payload {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Platforms {
+enum Platforms {
+    // Externally tagged enum: require exactly one key, including when a key
+    // is repeated in the signed JSON. A map would silently drop duplicates.
     #[serde(rename = "windows-x86_64-nsis")]
-    nsis: Asset,
+    Nsis(Asset),
+    #[serde(rename = "linux-x86_64-appimage")]
+    AppImage(Asset),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -109,7 +146,7 @@ fn check_version_comment(signature: &Signature, version: &str) -> Result<(), Str
     Ok(())
 }
 
-fn valid_version(version: &str, channel: &str) -> bool {
+pub(super) fn valid_version(version: &str, channel: &str) -> bool {
     let Ok(v) = Version::parse(version) else {
         return false;
     };
@@ -137,7 +174,17 @@ fn valid_notes(notes: &str) -> bool {
         })
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) fn parse(bytes: &[u8], channel: &str, key: &str) -> Result<Manifest, String> {
+    parse_for(CURRENT, bytes, channel, key)
+}
+
+fn parse_for(
+    platform: Platform,
+    bytes: &[u8],
+    channel: &str,
+    key: &str,
+) -> Result<Manifest, String> {
     if bytes.len() > 64 * 1024 {
         return Err(INVALID.into());
     }
@@ -150,21 +197,31 @@ pub(super) fn parse(bytes: &[u8], channel: &str, key: &str) -> Result<Manifest, 
         .map_err(|_| SIGNATURE)?;
     let (payload, raw) = strict_json::<Payload>(&signed)?;
     check_version_comment(&signature, &payload.version)?;
-    validate_payload(payload, raw, channel)
+    validate_payload(platform, payload, raw, channel)
 }
 
-fn validate_payload(payload: Payload, raw: Value, channel: &str) -> Result<Manifest, String> {
+fn validate_payload(
+    platform: Platform,
+    payload: Payload,
+    raw: Value,
+    channel: &str,
+) -> Result<Manifest, String> {
     let version = payload.version;
     if payload.channel != channel || !valid_version(&version, channel) {
         return Err("更新清单的通道或版本无效。".into());
     }
-    let asset = payload.platforms.nsis;
-    let url = format!(
-        "https://github.com/wsw12321/thousandponds/releases/download/v{version}/ThousandPonds_{version}_x64-setup.exe"
-    );
+    let (asset, suffix, range) = match (platform, payload.platforms) {
+        (Platform::Nsis, Platforms::Nsis(asset)) => (asset, "x64-setup.exe", 2..=128 * 1024 * 1024),
+        (Platform::AppImage, Platforms::AppImage(asset)) => {
+            (asset, "amd64.AppImage", 64..=MAX_APPIMAGE_SIZE)
+        }
+        _ => return Err("此渠道的更新清单不适用于当前平台，请打开发布页。".into()),
+    };
+    let filename = format!("ThousandPonds_{version}_{suffix}");
+    let url = format!("{DOWNLOAD}/v{version}/{filename}");
     if !valid_notes(&payload.notes)
         || asset.url != url
-        || !(2..=128 * 1024 * 1024).contains(&asset.size)
+        || !range.contains(&asset.size)
         || asset.sha256.len() != 64
         || !asset
             .sha256
@@ -174,8 +231,19 @@ fn validate_payload(payload: Payload, raw: Value, channel: &str) -> Result<Manif
         return Err(INVALID.into());
     }
     // The outer signature covers this claim. Verify the installer itself after download.
-    check_version_comment(&decode_signature(&asset.signature)?, &version)?;
+    let signature = decode_signature(&asset.signature)?;
+    check_version_comment(&signature, &version)?;
+    if platform == Platform::AppImage
+        && !signature
+            .trusted_comment()
+            .split('\t')
+            .filter_map(|field| field.strip_prefix("file:"))
+            .eq([filename.as_str()])
+    {
+        return Err(INVALID.into());
+    }
     Ok(Manifest {
+        platform,
         version,
         notes: payload.notes,
         size: asset.size,
@@ -195,11 +263,24 @@ fn sha256(bytes: &[u8]) -> String {
     hex
 }
 
+// Type 2 AppImage magic in an ELF64 little-endian executable (or PIE)
+// for EM_X86_64. Reject archives, other architectures and raw ELF binaries.
+pub(super) fn appimage_header(bytes: &[u8]) -> bool {
+    bytes.len() >= 64
+        && bytes.starts_with(b"\x7fELF\x02\x01\x01")
+        && &bytes[8..11] == b"AI\x02"
+        && matches!(bytes[16..18], [2 | 3, 0])
+        && bytes[18..20] == [62, 0]
+        && bytes[20..24] == [1, 0, 0, 0]
+        && bytes[52..54] == [64, 0]
+}
+
 pub(super) fn verify_package(manifest: &Manifest, bytes: &[u8], key: &str) -> Result<(), String> {
-    if bytes.len() as u64 != manifest.size
-        || !bytes.starts_with(b"MZ")
-        || sha256(bytes) != manifest.sha256
-    {
+    let header = match manifest.platform {
+        Platform::Nsis => bytes.starts_with(b"MZ"),
+        Platform::AppImage => appimage_header(bytes),
+    };
+    if bytes.len() as u64 != manifest.size || !header || sha256(bytes) != manifest.sha256 {
         return Err("安装包校验失败。".into());
     }
     let signature = decode_signature(&manifest.signature)?;
@@ -227,6 +308,11 @@ pub(super) mod tests {
     const PREVIEW_PAYLOAD: &str = r#"{"version":"1.2.3-preview.1","channel":"preview","notes":"Upgrade\nNotes","platforms":{"windows-x86_64-nsis":{"url":"https://github.com/wsw12321/thousandponds/releases/download/v1.2.3-preview.1/ThousandPonds_1.2.3-preview.1_x64-setup.exe","size":22,"sha256":"feb406b479555cacd8f2ee4c9142e4b17637f56a050e941aeea71fb358febdde","signature":"dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSd0RtWTlOcVpWaVk1V3JUNnY4TUxWdzdyTWFucnhOcXRRL0MxTnIxcUd5K1NoM2JvOVA1WjU3YTE3VkxQb0p3TWRtZFlvdXZaL2N2Qmg5RGNYOVE0eEhTaFFqVmF5L1FJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTc4MTc4CWZpbGU6VGhvdXNhbmRQb25kc18xLjIuMy1wcmV2aWV3LjFfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMi4zLXByZXZpZXcuMQpGajh1OTRBYjlaN25lcGFPbUxqM1puVUN2cjBQZXlTM2dJMHduNkp2NEQ3cG00THJxd1BxWEpVZ1BoaFEyUUhhK0lUb0daS1RPMzhVQlNhMkVtN2lCdz09Cg=="}}}"#;
     const PREVIEW_SIGNATURE: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSd0RtWTlOcVpWaWR0ZmpjU1dHWXc0OXljWGlhRjB0Tkozb2dmcjY5T3FVMFhLNDhpVTZBQWpibFVuNU8zUkE3M0gvOXFIM0xjaDRPNWwxRTB1SG4yVGNmRkJvSnA1ZndnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTc4MTc5CWZpbGU6cGF5bG9hZC5qc29uCXZlcnNpb246MS4yLjMtcHJldmlldy4xCkdUL0JNZTY2Y01tUnVIQU1uaVJkWDZZU1hFQTNwdC82Y2pIK21mc2Vkei8xZGwxY1R5UjJhYlgxRmVpZitnbUk2RXA5NGd6aURBZmlGejVtd2lIR0RnPT0K";
 
+    // The Linux test payload signs only a synthetic ELF header, with no code.
+    const APPIMAGE_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDREQzVBOUIzRkRFMkQwQjYKUldTMjBPTDlzNm5GVGNoTkhCNmxYSWNqUDNvUDlBLzVCcEVKU3FSK1hlTVNlcER3bnJtNW9HTU8K";
+    const APPIMAGE_PAYLOAD: &str = r#"{"version":"1.2.3-preview.1","channel":"preview","notes":"Upgrade\nNotes","platforms":{"linux-x86_64-appimage":{"url":"https://github.com/wsw12321/thousandponds/releases/download/v1.2.3-preview.1/ThousandPonds_1.2.3-preview.1_amd64.AppImage","size":64,"sha256":"ce8dfabefce9d8797ff382fae611279844286ce2350978293996d87f2d0dfd73","signature":"dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTMjBPTDlzNm5GVFR2KzVLVWZrSE9sR3JCM3hrVXllQ0luU1BNRCs1emVIZVJUdzZHK1pGaERqZTRWK202YlV5cEp4WS91MnppODNDdDBTOCs5VzBsV3BRVXVZK1VsK3dZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTgwNjYzCWZpbGU6VGhvdXNhbmRQb25kc18xLjIuMy1wcmV2aWV3LjFfYW1kNjQuQXBwSW1hZ2UJdmVyc2lvbjoxLjIuMy1wcmV2aWV3LjEKWm81OWdNMGVhK2xOdXEzYzIwRDRWVU9RaWY2K1NKWXFnTUhFUlBLelUvd1ZGYStLbUhuektZeU5tUml4VGMybFYwRHNrUTY3SVJsQ2MwTUd1OTJIQ3c9PQo="}}}"#;
+    const APPIMAGE_SIGNATURE: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTMjBPTDlzNm5GVGQyQ2QvTDJKeVg5ZG1uTENjQmdRUGxxRGdLcklVanEreGxCeTlLT0Nwckw1b0srbVFGdW1zdkRGY3RUYnhTd21XbFdQaVhNYVNVMGQvM0k2NUU4SGd3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTgwNjYzCWZpbGU6cGF5bG9hZC5qc29uCXZlcnNpb246MS4yLjMtcHJldmlldy4xCmhyQ1E3TjJwbmNXcjlHL0IxNU8vOW11WFl2WWM3QXB5eU1vTmdlR3FIVHZtdlpSSlJqai9LRTRvT0RaemVXVWhzeFpsVDNuYUZBaDc5L1JJcGxTbENRPT0K";
+
     fn envelope(payload: &str, signature: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "manifest": STANDARD.encode(payload),
@@ -235,14 +321,77 @@ pub(super) mod tests {
         .unwrap()
     }
 
-    #[cfg(windows)]
+    fn parse_windows(bytes: &[u8], channel: &str, key: &str) -> Result<Manifest, String> {
+        parse_for(Platform::Nsis, bytes, channel, key)
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn offer() -> Manifest {
-        parse(
-            &envelope(PREVIEW_PAYLOAD, PREVIEW_SIGNATURE),
-            "preview",
-            PREVIEW_KEY,
-        )
-        .unwrap()
+        let (payload, signature, key) = match CURRENT {
+            Platform::Nsis => (PREVIEW_PAYLOAD, PREVIEW_SIGNATURE, PREVIEW_KEY),
+            Platform::AppImage => (APPIMAGE_PAYLOAD, APPIMAGE_SIGNATURE, APPIMAGE_KEY),
+        };
+        parse(&envelope(payload, signature), "preview", key).unwrap()
+    }
+
+    #[test]
+    fn appimage_signatures_require_the_right_target_channel_and_package() {
+        let signed = envelope(APPIMAGE_PAYLOAD, APPIMAGE_SIGNATURE);
+        let manifest = parse_for(Platform::AppImage, &signed, "preview", APPIMAGE_KEY).unwrap();
+        let mut header = [0u8; 64];
+        header[..11].copy_from_slice(b"\x7fELF\x02\x01\x01\x00AI\x02");
+        header[16..21].copy_from_slice(&[3, 0, 62, 0, 1]);
+        header[52] = 64;
+        verify_package(&manifest, &header, APPIMAGE_KEY).unwrap();
+        assert_eq!(
+            manifest.raw["platforms"][Platform::AppImage.target()]["url"],
+            manifest.url
+        );
+        assert!(parse_windows(&signed, "preview", APPIMAGE_KEY).is_err());
+        assert!(
+            parse_for(
+                Platform::AppImage,
+                &envelope(PREVIEW_PAYLOAD, PREVIEW_SIGNATURE),
+                "preview",
+                PREVIEW_KEY
+            )
+            .is_err()
+        );
+        assert!(parse_for(Platform::AppImage, &signed, "stable", APPIMAGE_KEY).is_err());
+        assert!(parse_for(Platform::AppImage, &signed, "preview", STABLE_KEY).is_err());
+        assert!(verify_package(&manifest, &header, STABLE_KEY).is_err());
+        assert!(!appimage_header(&header[..63]));
+        for offset in [0, 4, 5, 8, 10, 18, 52] {
+            let mut other = header;
+            other[offset] ^= 1;
+            assert!(!appimage_header(&other));
+        }
+        header[63] ^= 1;
+        assert!(verify_package(&manifest, &header, APPIMAGE_KEY).is_err());
+    }
+
+    #[test]
+    fn appimage_asset_is_unique_and_cannot_be_a_different_release_or_archive() {
+        for invalid in [
+            APPIMAGE_PAYLOAD.replace("amd64.AppImage", "arm64.AppImage"),
+            APPIMAGE_PAYLOAD.replace(".AppImage", ".AppImage.tar.gz"),
+            APPIMAGE_PAYLOAD.replace(".AppImage", ".AppImage?x"),
+            APPIMAGE_PAYLOAD.replace("/v1.2.3-", "/v1.2.4-"),
+            APPIMAGE_PAYLOAD.replace(r#""size":64"#, r#""size":63"#),
+            APPIMAGE_PAYLOAD.replace(r#""size":64"#, r#""size":268435457"#),
+        ] {
+            let (payload, raw) = strict_json::<Payload>(invalid.as_bytes()).unwrap();
+            assert!(validate_payload(Platform::AppImage, payload, raw, "preview").is_err());
+        }
+        for extra in [APPIMAGE_PAYLOAD, PREVIEW_PAYLOAD] {
+            let (_, fields) = extra.split_once(r#""platforms":{"#).unwrap();
+            let duplicate = format!(
+                "{},{}",
+                APPIMAGE_PAYLOAD.strip_suffix("}}").unwrap(),
+                fields
+            );
+            assert!(strict_json::<Payload>(duplicate.as_bytes()).is_err());
+        }
     }
 
     #[test]
@@ -264,7 +413,7 @@ pub(super) mod tests {
                 "1.2.3-preview.1",
             ),
         ] {
-            let manifest = parse(&envelope(payload, signature), channel, key).unwrap();
+            let manifest = parse_windows(&envelope(payload, signature), channel, key).unwrap();
             assert_eq!(manifest.version, version);
             assert_eq!(manifest.notes, "Upgrade\nNotes");
             assert_eq!(
@@ -273,7 +422,7 @@ pub(super) mod tests {
             );
             assert_eq!(
                 manifest.url,
-                manifest.raw["platforms"]["windows-x86_64-nsis"]["url"]
+                manifest.raw["platforms"][Platform::Nsis.target()]["url"]
             );
             verify_package(&manifest, PACKAGE, key).unwrap();
         }
@@ -299,9 +448,9 @@ pub(super) mod tests {
         bytes[10..].fill(0);
         assert!(validate_keys(&encode_key(&bytes), PREVIEW_KEY).is_err());
         let signed = envelope(STABLE_PAYLOAD, STABLE_SIGNATURE);
-        assert!(parse(&signed, "preview", STABLE_KEY).is_err());
+        assert!(parse_windows(&signed, "preview", STABLE_KEY).is_err());
         assert!(
-            parse(&signed, "stable", PREVIEW_KEY)
+            parse_windows(&signed, "stable", PREVIEW_KEY)
                 .unwrap_err()
                 .contains("签名")
         );
@@ -311,14 +460,17 @@ pub(super) mod tests {
     fn signed_wrong_platform_and_signed_version_mismatches_are_rejected() {
         let wrong_platform = STABLE_PAYLOAD.replace("windows-x86_64-nsis", "windows-x86_64-msi");
         let signed = envelope(&wrong_platform, OTHER_PLATFORM_SIGNATURE);
-        assert_eq!(parse(&signed, "stable", STABLE_KEY).unwrap_err(), INVALID);
+        assert_eq!(
+            parse_windows(&signed, "stable", STABLE_KEY).unwrap_err(),
+            INVALID
+        );
         let signed = envelope(STABLE_PAYLOAD, OTHER_VERSION_SIGNATURE);
         assert!(
-            parse(&signed, "stable", STABLE_KEY)
+            parse_windows(&signed, "stable", STABLE_KEY)
                 .unwrap_err()
                 .contains("版本")
         );
-        let mut manifest = parse(
+        let mut manifest = parse_windows(
             &envelope(STABLE_PAYLOAD, STABLE_SIGNATURE),
             "stable",
             STABLE_KEY,
@@ -350,9 +502,12 @@ pub(super) mod tests {
             ),
             envelope(STABLE_PAYLOAD, &tampered_signature(STABLE_SIGNATURE)),
         ] {
-            assert_eq!(parse(&signed, "stable", STABLE_KEY).unwrap_err(), SIGNATURE);
+            assert_eq!(
+                parse_windows(&signed, "stable", STABLE_KEY).unwrap_err(),
+                SIGNATURE
+            );
         }
-        let mut manifest = parse(
+        let mut manifest = parse_windows(
             &envelope(STABLE_PAYLOAD, STABLE_SIGNATURE),
             "stable",
             STABLE_KEY,
@@ -367,7 +522,7 @@ pub(super) mod tests {
 
     #[test]
     fn installer_requires_length_header_digest_and_signature() {
-        let mut manifest = parse(
+        let mut manifest = parse_windows(
             &envelope(STABLE_PAYLOAD, STABLE_SIGNATURE),
             "stable",
             STABLE_KEY,
@@ -395,7 +550,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn only_windows_versions_and_matching_channels() {
+    fn only_supported_versions_and_matching_channels() {
         assert!(valid_version("65535.65535.65535", "stable"));
         assert!(valid_version("0.0.0-preview.65535", "preview"));
         for v in [
@@ -449,7 +604,7 @@ pub(super) mod tests {
             assert!(strict_json::<Payload>(invalid.as_bytes()).is_err());
         }
         assert!(strict_json::<Envelope>(br#"["manifest","signature"]"#).is_err());
-        assert!(parse(&vec![b' '; 65537], "stable", STABLE_KEY).is_err());
+        assert!(parse_windows(&vec![b' '; 65537], "stable", STABLE_KEY).is_err());
         for invalid in [
             STABLE_PAYLOAD.replace("github.com", "github.com.invalid"),
             STABLE_PAYLOAD.replace("https://", "http://"),
@@ -460,7 +615,7 @@ pub(super) mod tests {
             STABLE_PAYLOAD.replace(r#""sha256":""#, r#""sha256":"Z"#),
         ] {
             let (payload, raw) = strict_json::<Payload>(invalid.as_bytes()).unwrap();
-            assert!(validate_payload(payload, raw, "stable").is_err());
+            assert!(validate_payload(Platform::Nsis, payload, raw, "stable").is_err());
         }
     }
 }

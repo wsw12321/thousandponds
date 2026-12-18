@@ -59,11 +59,14 @@ for (const [availability, hint] of [
   ['unconfigured', '此版本尚未配置更新签名。'],
   ['unsupported', '当前系统暂不支持应用内更新'],
   ['not_installed', '请先从发布页安装 Windows x64 版'],
+  ['linux_manual', '请通过原包管理器（如 APT、DNF 或 Flatpak）更新'],
+  ['appimage_unavailable', '请在自己的非共享可写目录直接运行官方 x86_64 版，保留原文件名或改为 ThousandPonds.AppImage'],
 ] as const) {
   test(availability + ' 只提供手动发布页入口', async ({ page }) => {
     const update = { ...initial, availability }
     const s = await settings(page, async () => ({ ok: true, update }))
     await expect(s.dialog).toContainText(hint)
+    await expect(s.dialog).not.toContainText('已是当前渠道的最新版本')
     await expect(s.check).toBeDisabled()
     await expect(s.install).toHaveCount(0)
     await expect(s.dialog.getByRole('button', { name: '开启登录时启动' })).toBeEnabled()
@@ -90,6 +93,7 @@ test('手动检查、纯文本说明、切换渠道使旧授权失效，拒绝�
   await expect(s.dialog).toContainText('可用版本 1.1.0')
   await expect(s.dialog).toContainText('2.0 MiB')
   await expect(s.dialog).toContainText(candidate.notes)
+  await expect(s.dialog).toContainText('安装后千潭阁将自动重启')
   await expect(s.dialog.locator('img,a')).toHaveCount(0)
   await expect(s.install).toBeDisabled()
   await s.confirm.check()

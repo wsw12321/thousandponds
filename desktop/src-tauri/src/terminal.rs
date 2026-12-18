@@ -66,8 +66,8 @@ pub(super) fn run_helper(mut args: Vec<OsString>) -> Option<i32> {
         return Some(2);
     }
     // The independent console may outlive the tray app that launched it.
-    #[cfg(windows)]
-    let Ok(_session) = super::update_windows::shared() else {
+    #[cfg(any(windows, target_os = "linux"))]
+    let Ok(_session) = super::update_platform::shared() else {
         return Some(2);
     };
     Some(interactive::terminal_main(args))
@@ -101,8 +101,8 @@ pub(super) fn open<R: Runtime>(app: &AppHandle<R>, request: Value) -> Result<(),
     let (backend, mode) = selection(request)?;
     let _guard = PICKING.try_lock().map_err(|_| "请先完成上一次目录选择。")?;
     // Cover the picker, preflight and launch until the child has actually exited.
-    #[cfg(windows)]
-    let session = super::update_windows::shared()?;
+    #[cfg(any(windows, target_os = "linux"))]
+    let session = super::update_platform::shared()?;
     // dispatch runs on a blocking worker. The plugin presents the picker on the UI thread.
     let window = app.get_webview_window("main").ok_or(FAILED)?;
     let selected = app
@@ -129,7 +129,7 @@ pub(super) fn open<R: Runtime>(app: &AppHandle<R>, request: Value) -> Result<(),
     // A successful spawn acknowledges the request, not the CLI session.
     std::thread::spawn(move || {
         let _ = child.wait();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         drop(session);
     });
     Ok(())

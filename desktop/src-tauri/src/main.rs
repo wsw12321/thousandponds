@@ -16,12 +16,16 @@ use thousandponds_runtime::app::Desktop;
 
 mod terminal;
 mod update;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod update_manifest;
-#[cfg(any(windows, test))]
-mod update_transport;
+#[cfg(target_os = "linux")]
+#[path = "update_linux.rs"]
+mod update_platform;
 #[cfg(windows)]
-mod update_windows;
+#[path = "update_windows.rs"]
+mod update_platform;
+#[cfg(any(windows, target_os = "linux", test))]
+mod update_transport;
 #[cfg(windows)]
 mod windows_login;
 
@@ -173,7 +177,7 @@ fn main() {
             activate(app)
         }))
         .plugin(tauri_plugin_dialog::init());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(not(windows))]
     let builder = builder.plugin(

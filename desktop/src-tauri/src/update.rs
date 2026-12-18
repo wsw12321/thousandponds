@@ -6,9 +6,9 @@ use std::sync::{Mutex, MutexGuard};
 use tauri::{AppHandle, Manager, Runtime};
 use thousandponds_runtime::app::Desktop;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use super::{
-    update_manifest as manifest, update_transport as transport, update_windows as windows,
+    update_manifest as manifest, update_platform as platform, update_transport as transport,
 };
 
 const RELEASES: &str = "https://github.com/wsw12321/thousandponds/releases";
@@ -51,12 +51,16 @@ enum Action {
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Availability {
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     Unsupported,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     Unconfigured,
     #[cfg(windows)]
     NotInstalled,
+    #[cfg(target_os = "linux")]
+    LinuxManual,
+    #[cfg(target_os = "linux")]
+    AppimageUnavailable,
     Ready,
 }
 
@@ -66,9 +70,9 @@ enum Phase {
     Idle,
     Checking,
     Available,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "linux", test))]
     Current,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "linux", test))]
     Ahead,
     Downloading,
     Installing,
@@ -87,6 +91,9 @@ struct Status {
     message: Option<String>,
     #[serde(skip)]
     closing: bool,
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    image: Option<std::sync::Arc<platform::Installation>>,
 }
 
 #[derive(Serialize)]
@@ -94,12 +101,12 @@ struct Offer {
     version: String,
     notes: String,
     size: u64,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[serde(skip)]
     signed: std::sync::Arc<manifest::Manifest>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn keys() -> Result<(&'static str, &'static str), String> {
     #[cfg(not(feature = "updater-fixture"))]
     let keys = (
@@ -119,7 +126,7 @@ fn keys() -> Result<(&'static str, &'static str), String> {
     Ok((stable, preview))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn key(channel: Channel) -> Result<&'static str, String> {
     let (stable, preview) = keys()?;
     Ok(match channel {
@@ -128,22 +135,23 @@ fn key(channel: Channel) -> Result<&'static str, String> {
     })
 }
 
+#[cfg(not(target_os = "linux"))]
 fn availability(_version: &str) -> Availability {
     #[cfg(windows)]
     {
         if keys().is_err() {
             Availability::Unconfigured
-        } else if !cfg!(target_arch = "x86_64") || windows::installed(_version).is_err() {
+        } else if !cfg!(target_arch = "x86_64") || platform::installed(_version).is_err() {
             Availability::NotInstalled
         } else {
             Availability::Ready
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     Availability::Unsupported
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn compare(current: &str, offered: &str) -> Result<Phase, String> {
     use semver::Version;
     use std::cmp::Ordering;
@@ -208,8 +216,23 @@ impl Controller {
             "preview" => Channel::Preview,
             _ => return Err(INVALID.into()),
         };
+        #[cfg(target_os = "linux")]
+        let (availability, image) = if !platform::is_appimage() {
+            (Availability::LinuxManual, None)
+        } else if keys().is_err() {
+            (Availability::Unconfigured, None)
+        } else {
+            match platform::Installation::detect(&current_version) {
+                Ok(image) => (Availability::Ready, Some(std::sync::Arc::new(image))),
+                Err(_) => (Availability::AppimageUnavailable, None),
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let availability = availability(&current_version);
         Ok(Self(Mutex::new(Status {
-            availability: availability(&current_version),
+            availability,
+            #[cfg(target_os = "linux")]
+            image,
             current_version,
             channel,
             phase: Phase::Idle,
@@ -298,7 +321,7 @@ impl Controller {
         Ok(self.snapshot())
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     fn run<R: Runtime>(
         &self,
         _: &AppHandle<R>,
@@ -309,7 +332,7 @@ impl Controller {
         Err(UNAVAILABLE.into())
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn run<R: Runtime>(
         &self,
         app: &AppHandle<R>,
@@ -319,7 +342,12 @@ impl Controller {
     ) -> Result<(), String> {
         use tauri_plugin_updater::UpdaterExt;
         let version = self.state().current_version.clone();
-        windows::installed(&version)?;
+        #[cfg(windows)]
+        platform::installed(&version)?;
+        #[cfg(target_os = "linux")]
+        let image = self.state().image.clone().ok_or(UNAVAILABLE)?;
+        #[cfg(target_os = "linux")]
+        image.recheck()?;
         let public = key(channel)?;
         let name = channel.name();
         if matches!(task, Operation::Check) {
@@ -351,19 +379,22 @@ impl Controller {
         if compare(&version, &signed.version)? != Phase::Available {
             return Err(INVALID.into());
         }
-        let update = app
+        let builder = app
             .updater_builder()
-            .target("windows-x86_64-nsis")
+            .target(manifest::CURRENT.target())
             .endpoints(vec![transport::endpoint(name)?])
             .map_err(|_| INVALID)?
-            .pubkey(public)
+            .pubkey(public);
+        #[cfg(windows)]
+        let builder = builder
             // Never replay argv, including --background, into an NSIS command.
             .clear_installer_args()
             .restart_after_install(false)
             .installer_args(["/R", "/ARGS"])
             // The plugin otherwise hides/destroys the tray before learning that
             // the OS failed to launch setup. Its success path exits directly.
-            .on_before_exit(|| {})
+            .on_before_exit(|| {});
+        let update = builder
             .build()
             .map_err(|_| UNAVAILABLE)?
             .restore_update(signed.raw.clone())
@@ -375,7 +406,12 @@ impl Controller {
         {
             return Err(INVALID.into());
         }
-        host.install_if_idle(|| windows::exclusive().map(drop))?;
+        host.install_if_idle(|| {
+            let _terminals = platform::exclusive()?;
+            #[cfg(target_os = "linux")]
+            image.lock()?;
+            Ok(())
+        })?;
         let bytes = transport::package(name, &signed, |n| self.state().downloaded = n)?;
         manifest::verify_package(&signed, &bytes, public)?;
         update
@@ -384,8 +420,11 @@ impl Controller {
         // Reacquire both gates after downloading. The application remains
         // usable on every error, including OS refusal to start the installer.
         host.install_if_idle(|| {
-            let _terminals = windows::exclusive()?;
-            windows::installed(&version)?;
+            let _terminals = platform::exclusive()?;
+            #[cfg(windows)]
+            platform::installed(&version)?;
+            #[cfg(target_os = "linux")]
+            let _target = image.lock()?;
             if host.update_channel()? != name {
                 return Err(INVALID.into());
             }
@@ -398,6 +437,9 @@ impl Controller {
             }
             // restore_update requires a version-bound minisign signature.
             // install rechecks exactly these bytes before handing them to NSIS.
+            #[cfg(target_os = "linux")]
+            return image.install(&bytes);
+            #[cfg(windows)]
             update
                 .install(&bytes)
                 .map_err(|_| "未能启动更新安装程序，请检查权限和可用空间。".to_owned())
@@ -446,12 +488,14 @@ mod tests {
                 version: "1.2.3-preview.1".into(),
                 notes: "Upgrade\nNotes".into(),
                 size: 12,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 signed: std::sync::Arc::new(manifest::tests::offer()),
             }),
             downloaded: 0,
             message: None,
             closing: false,
+            #[cfg(target_os = "linux")]
+            image: None,
         }
     }
 

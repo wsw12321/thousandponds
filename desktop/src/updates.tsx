@@ -68,10 +68,12 @@ export function useUpdates(open: boolean) {
   useEffect(() => {
     if (!open || !working) return
     const timer = window.setInterval(() => {
-      if (!document.hidden) void refresh()
+      // The action can finish before React commits the new state and
+      // disposes this timer. Don't issue a new poll with the next revision.
+      if (!document.hidden && (!pending || locked.current)) void refresh()
     }, 450)
     return () => window.clearInterval(timer)
-  }, [open, working, refresh])
+  }, [open, working, pending, refresh])
 
   async function run(request: Action) {
     if (locked.current || working) return
@@ -114,6 +116,10 @@ function message(status: UpdateStatus, pending: Action['op'] | null) {
       return '当前系统暂不支持应用内更新，请前往发布页查看。'
     case 'not_installed':
       return '请先从发布页安装 Windows x64 版，再使用应用内更新。'
+    case 'linux_manual':
+      return '此安装方式或架构不支持应用内更新。请通过原包管理器（如 APT、DNF 或 Flatpak）更新，或从发布页手动升级。'
+    case 'appimage_unavailable':
+      return '无法安全更新此 AppImage。请在自己的非共享可写目录直接运行官方 x86_64 版，保留原文件名或改为 ThousandPonds.AppImage。也可从发布页手动升级。'
   }
   switch (status.phase) {
     case 'checking':
@@ -255,7 +261,7 @@ function Install({
           {candidate.notes}
         </div>
       </div>
-      <small>请保存工作，等后台任务结束并关闭从千潭阁打开的终端。</small>
+      <small>请保存工作，等后台任务结束并关闭从千潭阁打开的终端。安装后千潭阁将自动重启。</small>
       <label className="check">
         <input
           type="checkbox"
