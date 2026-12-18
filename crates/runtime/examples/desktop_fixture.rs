@@ -11,12 +11,12 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use thousandponds_core::{Action, Backend, Lease, Service, Store};
+use thousandponds_core::{Action, Backend, Lease, Store};
 use thousandponds_runtime::{
     app::{Autostart, CliSubmission, Desktop},
     credentials::{ApiKey, Vault},
     responses::{Turn, TurnError},
-    worker::Runtime,
+    worker::{Job, Runtime},
 };
 use uuid::Uuid;
 use zeroize::Zeroize;
@@ -116,88 +116,95 @@ struct Fixture {
     stopping: AtomicBool,
 }
 
+#[path = "support/turns.rs"]
+mod turns;
+
 impl Runtime for Fixture {
-    fn turn(&self, _: &Service, _: &ApiKey, input: &[Value]) -> Result<Turn, TurnError> {
-        let last = input
-            .last()
-            .ok_or_else(|| TurnError::Failed("测试输入为空".into()))?;
-        let prompt = input
-            .iter()
-            .rev()
-            .find(|v| v["role"] == "user")
-            .and_then(|v| v["content"].as_str())
-            .unwrap_or_default();
+    fn agent(&self, job: &Job<'_>) -> Result<Option<String>, TurnError> {
+        turns::drive(job, |input| {
+            let last = input
+                .last()
+                .ok_or_else(|| TurnError::Failed("测试输入为空".into()))?;
+            let prompt = input
+                .iter()
+                .rev()
+                .find(|v| v["role"] == "user")
+                .and_then(|v| v["content"].as_str())
+                .unwrap_or_default();
 
-        if last["type"] == "function_call_output" {
-            let data: Value = serde_json::from_str(last["output"].as_str().unwrap_or_default())
-                .unwrap_or(Value::Null);
-            if let Some(children) = data["children"].as_array() {
-                let Some(id) = children.first().and_then(|v| v["id"].as_str()) else {
-                    return Err(TurnError::Failed("测试需要绑定同一服务的下级助手".into()));
-                };
-                let next = if prompt == "三级协作" {
-                    "二级协作"
-                } else {
-                    "末级汇报"
-                };
-                return Ok(call(
-                    "delegate",
-                    json!({"assistant_id":id,"prompt":next}),
-                    Action::Delegate {
-                        assistant_id: id.to_owned(),
-                        prompt: next.into(),
-                    },
-                ));
-            }
-            return Ok(Turn::Final("测试工具已返回结果".into()));
-        }
-
-        Ok(match prompt {
-            "三级协作" | "二级协作" => {
-                call("list_children", json!({}), Action::ListChildren)
-            }
-            "创建支流" => call(
-                "create_child",
-                json!({"name":"新支流"}),
-                Action::CreateChild {
-                    name: "新支流".into(),
-                },
-            ),
-            "建议记忆" => call(
-                "suggest_memory",
-                json!({"body":"喜欢茉莉花茶"}),
-                Action::SuggestMemory {
-                    body: "喜欢茉莉花茶".into(),
-                },
-            ),
-            "模拟中断" if !self.interrupted.fetch_xor(true, Ordering::Relaxed) => {
-                return Err(TurnError::Interrupted("模拟中断，请手动重试".into()));
-            }
-            "等待取消" => {
-                for _ in 0..100 {
-                    if self.stopping.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
+            if last["type"] == "function_call_output" {
+                let data: Value = serde_json::from_str(last["output"].as_str().unwrap_or_default())
+                    .unwrap_or(Value::Null);
+                if let Some(children) = data["children"].as_array() {
+                    let Some(id) = children.first().and_then(|v| v["id"].as_str()) else {
+                        return Err(TurnError::Failed("测试需要绑定同一服务的下级助手".into()));
+                    };
+                    let next = if prompt == "三级协作" {
+                        "二级协作"
+                    } else {
+                        "末级汇报"
+                    };
+                    return Ok(call(
+                        "delegate",
+                        json!({"assistant_id":id,"prompt":next}),
+                        Action::Delegate {
+                            assistant_id: id.to_owned(),
+                            prompt: next.into(),
+                        },
+                    ));
                 }
-                Turn::Final("已结束等待".into())
+                return Ok(Turn::Final("测试工具已返回结果".into()));
             }
-            _ => {
-                let memory = input
-                    .iter()
-                    .rev()
-                    .nth(1)
-                    .and_then(|item| serde_json::from_str::<Value>(item["content"].as_str()?).ok())
-                    .filter(|item| item["type"] == "retained_memories");
-                let retained = memory
-                    .as_ref()
-                    .and_then(|item| item["items"].as_array())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|item| item["body"].as_str())
-                    .collect::<Vec<_>>();
-                Turn::Final(format!("本地测试应答：{prompt} {}", retained.join("、")))
-            }
+
+            Ok(match prompt {
+                "三级协作" | "二级协作" => {
+                    call("list_children", json!({}), Action::ListChildren)
+                }
+                "创建支流" => call(
+                    "create_child",
+                    json!({"name":"新支流"}),
+                    Action::CreateChild {
+                        name: "新支流".into(),
+                    },
+                ),
+                "建议记忆" => call(
+                    "suggest_memory",
+                    json!({"body":"喜欢茉莉花茶"}),
+                    Action::SuggestMemory {
+                        body: "喜欢茉莉花茶".into(),
+                    },
+                ),
+                "模拟中断" if !self.interrupted.fetch_xor(true, Ordering::Relaxed) => {
+                    return Err(TurnError::Interrupted("模拟中断，请手动重试".into()));
+                }
+                "等待取消" => {
+                    for _ in 0..100 {
+                        if self.stopping.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Turn::Final("已结束等待".into())
+                }
+                _ => {
+                    let memory = input
+                        .iter()
+                        .rev()
+                        .nth(1)
+                        .and_then(|item| {
+                            serde_json::from_str::<Value>(item["content"].as_str()?).ok()
+                        })
+                        .filter(|item| item["type"] == "retained_memories");
+                    let retained = memory
+                        .as_ref()
+                        .and_then(|item| item["items"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|item| item["body"].as_str())
+                        .collect::<Vec<_>>();
+                    Turn::Final(format!("本地测试应答：{prompt} {}", retained.join("、")))
+                }
+            })
         })
     }
 

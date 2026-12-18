@@ -117,7 +117,25 @@ fn history(db: &Connection, current: &Task) -> Result<(Vec<Value>, usize)> {
             )?;
             json!({"memories":hits}).to_string()
         } else if let Some(child) = row.get::<_, Option<String>>("child_id")? {
-            report(&task(db, &child)?).to_string()
+            // Keep the v1 single-delegation shape. For a batch, resolve the
+            // immutable child results in assignment order, not completion order.
+            let members = list(
+                db,
+                "SELECT t.* FROM delegation_members m JOIN tasks t ON t.id=m.child_id
+                 WHERE m.task_id=?1 AND m.call_id=?2 AND t.parent_id=?1 ORDER BY m.position",
+                [&current.id, &call_id],
+                |r| {
+                    let child = Task::read(r)?;
+                    let mut result = report(&child);
+                    result["assistantId"] = Value::String(child.assistant_id);
+                    Ok(result)
+                },
+            )?;
+            if members.is_empty() {
+                report(&task(db, &child)?).to_string()
+            } else {
+                json!({"tasks":members}).to_string()
+            }
         } else {
             row.get("response")?
         };

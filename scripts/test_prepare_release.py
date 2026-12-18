@@ -168,6 +168,17 @@ class Preflight(unittest.TestCase):
             with self.assertRaisesRegex(release.Invalid, "Unexpected updater transport"):
                 release.check_appimage_program(rejected, VERSION, keys)
 
+    def test_bundled_program_hash_before_signing(self):
+        command = [sys.executable, "-IB", "-c", "print('codex', end='')"]
+        digest = hashlib.sha256(b"codex").hexdigest()
+        release.read_member(command, 5, digest=digest)
+        with self.assertRaisesRegex(release.Invalid, "Oversized"):
+            release.read_member(command, 4, digest=digest)
+        with self.assertRaisesRegex(release.Invalid, "incorrect"):
+            release.read_member(command, 5, digest="a" * 64)
+        with self.assertRaisesRegex(release.Invalid, "incorrect"):
+            release.read_member(command + ["unused"], 6, digest=hashlib.sha256(b"codex!").hexdigest())
+
     @unittest.skipUnless(sys.platform == "linux", "Linux staging")
     def test_finalization_cannot_replace_an_existing_empty_directory(self):
         out = self.tmp / "out"
@@ -261,6 +272,18 @@ class TemporarySigning(unittest.TestCase):
             appdir = self.root / "appdir"
             program = appdir / "usr/bin/thousandponds"
             program.parent.mkdir(parents=True)
+            agent = appdir / "usr/lib/千潭阁/codex-agent"
+            agent.mkdir(parents=True)
+            binary = appdir / "usr/libexec/thousandponds/codex-agent/codex"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"synthetic")
+            pins = json.loads(release.CODEX_PINS.read_bytes())
+            for filename in pins["notices"]:
+                shutil.copyfile(release.ROOT / "desktop/src-tauri/codex-agent" / filename, agent / filename)
+            pins["platforms"]["linux-x64"].update(size=9, sha256=hashlib.sha256(b"synthetic").hexdigest())
+            fake = self.root / "codex.json"
+            fake.write_text(json.dumps(pins))
+            self.enterContext(patch.object(release, "CODEX_PINS", fake))
             installer = self.root / f"千潭阁_{VERSION}_amd64.AppImage"
             notes = release.read_notes(VERSION, "preview")
             for fixture in (False, True):

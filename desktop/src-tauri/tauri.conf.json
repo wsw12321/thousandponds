@@ -4,8 +4,9 @@
   "identifier": "com.water555.thousandponds",
   "version": "0.1.0",
   "build": {
-    "beforeDevCommand": "npm run build",
-    "beforeBuildCommand": "npm run build",
+    "beforeDevCommand": { "script": "npm run build:desktop", "wait": true },
+    "beforeBuildCommand": "npm run build:desktop",
+    "beforeBundleCommand": "npm run agent:prepare -- --check",
     "frontendDist": "../dist"
   },
   "app": {
@@ -37,6 +38,7 @@
   },
   "bundle": {
     "active": true,
+    "resources": ["codex-agent/"],
     "targets": ["app", "dmg"],
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.png", "icons/icon.icns"]
   }

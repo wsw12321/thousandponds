@@ -145,6 +145,13 @@ fn pinned(path: &Path, size: u64, hashes: &[&str]) -> Result<fs::File> {
     Ok(file)
 }
 
+pub(crate) fn verify_agent(path: &Path) -> Result<fs::File> {
+    if !cfg!(target_arch = "x86_64") {
+        return Err(CliError::Version);
+    }
+    pinned(path, 400_628_016, &[CODEX])
+}
+
 pub(crate) fn verify_native(path: &Path, backend: Backend) -> Result<Vec<fs::File>> {
     if !cfg!(target_arch = "x86_64") || path.extension().is_none_or(|ext| ext != "exe") {
         return Err(CliError::Version);

@@ -81,11 +81,20 @@ pub(crate) fn transition(
 
 fn wake(db: &Connection, child: &Task) -> Result<()> {
     if let Some(parent) = &child.parent_id {
-        // One outstanding child per parent. Replay uses the immutable child
-        // result linked by tool_calls, so this does not duplicate its contents.
+        // A parent suspends on one call at a time. Only its last terminal child
+        // may resume it. Interrupted siblings still need an explicit retry/cancel.
+        let pending: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM unfinished WHERE parent_id=?1)",
+            [parent],
+            |row| row.get(0),
+        )?;
+        if pending {
+            return Ok(());
+        }
         let changed = db.execute(
             "UPDATE tasks SET status='queued',updated_at=?1 WHERE id=?2 AND status='waiting'
-            AND EXISTS (SELECT 1 FROM tool_calls WHERE task_id=?2 AND child_id=?3)",
+            AND (EXISTS (SELECT 1 FROM tool_calls WHERE task_id=?2 AND child_id=?3)
+              OR EXISTS (SELECT 1 FROM delegation_members WHERE task_id=?2 AND child_id=?3))",
             params![now(), parent, child.id],
         )?;
         require(changed == 1, "父任务等待状态不一致")?;
@@ -101,7 +110,7 @@ impl Store {
         session_id: Option<&str>,
         prompt: &str,
     ) -> Result<Task> {
-        self.submit_inner(assistant_id, session_id, prompt, None)
+        self.submit_inner(assistant_id, session_id, prompt, None, false)
     }
 
     /// Check the version displayed at confirmation inside the same transaction
@@ -113,7 +122,19 @@ impl Store {
         prompt: &str,
         service_id: &str,
     ) -> Result<Task> {
-        self.submit_inner(assistant_id, session_id, prompt, Some(service_id))
+        self.submit_inner(assistant_id, session_id, prompt, Some(service_id), false)
+    }
+
+    /// Queue a follow-up on the selected service version. Its context is built
+    /// when claimed, so it sees the completed answers of earlier turns.
+    pub fn submit_queued(
+        &self,
+        assistant_id: &str,
+        session_id: Option<&str>,
+        prompt: &str,
+        service_id: &str,
+    ) -> Result<Task> {
+        self.submit_inner(assistant_id, session_id, prompt, Some(service_id), true)
     }
 
     fn submit_inner(
@@ -122,6 +143,7 @@ impl Store {
         session_id: Option<&str>,
         prompt: &str,
         expected: Option<&str>,
+        allow_queue: bool,
     ) -> Result<Task> {
         self.write(|db| {
             let owner = assistant(db, assistant_id)?;
@@ -135,12 +157,14 @@ impl Store {
                     |r| r.get(0),
                 )?;
                 require(allowed, "会话与当前助手或服务不一致，请新建会话")?;
-                let busy: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM unfinished WHERE session_id=?1)",
-                    [session],
-                    |r| r.get(0),
-                )?;
-                require(!busy, "当前会话还有未结束请求")?;
+                if !allow_queue {
+                    let busy: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM unfinished WHERE session_id=?1)",
+                        [session],
+                        |r| r.get(0),
+                    )?;
+                    require(!busy, "当前会话还有未结束请求")?;
+                }
                 session.to_owned()
             } else {
                 let session = id();
@@ -173,12 +197,16 @@ impl Store {
         let global = global_limit.min(4) as i64;
         let per_root = per_root_limit.min(2) as i64;
         self.write(|db| {
-            // Rank by last dispatch, then FIFO. Waiting tasks consume no slot.
+            // FIFO within a session, even across interruption and resumption.
+            // NULL sessions (children and CLI tasks) run independently.
             let next: Option<(String, String)> = db
                 .query_row(
                     "SELECT t.id,t.root_id FROM tasks t JOIN assistants a ON a.id=t.root_id
                  WHERE t.status='queued' AND (SELECT count(*) FROM tasks WHERE status='running')<?1
                  AND (SELECT count(*) FROM tasks r WHERE r.status='running' AND r.root_id=t.root_id)<?2
+                 AND NOT EXISTS (SELECT 1 FROM tasks prev
+                    WHERE prev.session_id=t.session_id AND prev.rowid<t.rowid
+                    AND prev.status IN ('queued','running','waiting','interrupted'))
                  ORDER BY a.last_turn,t.rowid LIMIT 1",
                     [global, per_root],
                     |r| Ok((r.get(0)?, r.get(1)?)),

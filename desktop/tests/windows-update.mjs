@@ -50,7 +50,7 @@ async function exercise(page) {
   }
   if (action === 'reopened') await button(assistant).waitFor()
   const updates = page.getByRole('region', { name: '软件更新' })
-  if (!(await updates.isVisible())) await button('运行设置').click()
+  if (!(await updates.isVisible())) await button('全局设置').click()
   await updates.getByText('当前版本 ' + (action === 'reopened' ? next : previous), { exact: true }).waitFor()
   const installed = button('下载并安装')
   const preview = updates.getByRole('radio', { name: '预览版' })

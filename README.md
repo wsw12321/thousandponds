@@ -1,18 +1,18 @@
 # 千潭阁
 
-面向个人用户的多助手管理产品。用户可以建立多个助手水系，由源泉持续待命并调度下级助手。支持 OpenAI Responses、OpenAI Chat Completions、Claude Messages 协议和本机 Codex CLI、Claude Code CLI 和 OpenCode CLI。
+面向个人用户的多助手管理产品。用户可以建立多个助手水系，由源泉持续待命并调度下级助手。助手由[内置 Codex 0.178.0](docs/v1/内置Codex助手.md) 驱动，兼容 OpenAI Responses、OpenAI Chat Completions 和 Claude Messages，可连续调用工具、并行分派任务并汇总结果。
 
 ## 运行本地桌面版
 
 当前是开发版。[Windows x64 构建与实机清单](docs/v1/Windows实机清单.md)列出未签名 NSIS 安装包的生成方式、系统要求、支持的原版 CLI 和实测范围。Linux 桌面入口和离线协议见[实测记录与截图](docs/v1/验收记录.md)。macOS 系统钥匙串、签名安装、真实模型服务及 24 小时连续待命仍待实机验收。
 
-在「运行设置 → 软件更新」选择正式版或预览版，点击「检查更新」查看版本、大小和发行说明。配置签名和更新源后，Windows x64 当前用户安装版和 Linux x86_64 AppImage 可在确认后下载、安装并重启。默认构建未配置签名，旧预览包需先手动安装首个支持更新的版本。
+在「全局设置 → 软件更新」选择正式版或预览版，点击「检查更新」查看版本、大小和发行说明。配置签名和更新源后，Windows x64 当前用户安装版和 Linux x86_64 AppImage 可在确认后下载、安装并重启。默认构建未配置签名，旧预览包需先手动安装首个支持更新的版本。
 
 维护者可参阅[预览签名和升级验收](docs/v1/预览签名.md)，了解双平台构建、人工审核及正式启用前的要求。
 
 Linux 用户请在自己的非共享可写目录直接运行官方 AppImage，保留原文件名或改为 `ThousandPonds.AppImage`。通过 `.deb`、`.rpm` 或 Flatpak 安装的用户请沿用原包管理器或手动升级。macOS 仍需手动升级。详见[桌面更新与版本说明](docs/v1/桌面更新.md)。
 
-准备 Node.js 24、Rust 和 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)，从仓库根目录运行。
+准备 Node.js 24、Python 3.11 或更新版本、Rust 和 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)，从仓库根目录运行。
 
 ```sh
 cd desktop
@@ -22,9 +22,11 @@ npm start
 
 本人开发项目时，从侧栏打开[交互式 CLI](docs/v1/交互式CLI使用与验收.md)，选择 Codex、Claude Code 或 OpenCode。可保留原版登录，或在终端输入本次 API 地址、模型和密钥。独立 API 配置不注销日常账号。实际计费由提供方决定。
 
-在侧栏打开「供应商设置」，选择协议，填写 HTTPS 服务地址和 API Key，点击「获取模型」。可以额外输入自定义模型，但供应商不一定支持。选好默认模型和默认供应商后，新建助手会自动预选这组配置。已有助手可从「助手设置 → 设置供应商和模型」修改。详见[供应商设置与凭证](docs/v1/桌面运行说明.md#供应商设置)。
+在「全局设置 → 供应商设置」，选择协议，填写 HTTPS 服务地址和 API Key，点击「获取模型」。可以额外输入自定义模型，但供应商不一定支持。选好默认模型和默认供应商后，新建助手会自动预选这组配置。已有助手可从「助手设置 → 设置供应商和模型」修改。详见[供应商设置与凭证](docs/v1/桌面运行说明.md#供应商设置)。
 
-助手任务另行授权。保存供应商密钥需要系统凭证库，Linux 需安装 `libsecret-tools` 并启用桌面 Secret Service。Windows 的三款 CLI 须由本人从侧栏打开。支持 CLI 单次文本任务的平台使用独立 API Key 和空目录。退出桌面后台请使用托盘菜单，独立终端需要单独结束。
+桌面安装包已包含助手引擎。源码构建时自动准备并校验[固定版本的 Codex](scripts/CODEX.md)，无需登录个人 CLI。新建助手默认授权下级管理和分派，已有授权不变。Enter 直接发送，Ctrl + Enter 或 Shift + Enter 换行。可在「全局设置」中切换发送习惯及新助手默认授权。一次任务可能触发多次付费请求。
+
+保存供应商密钥需要系统凭证库，Linux 需安装 `libsecret-tools` 并启用桌面 Secret Service。Windows 的三款 CLI 须由本人从侧栏打开。支持 CLI 单次文本任务的平台使用独立 API Key 和空目录。退出桌面后台请使用托盘菜单，独立终端需要单独结束。
 
 [桌面运行与数据位置](docs/v1/桌面运行说明.md) · [macOS 预检与实机清单](docs/v1/macOS实机清单.md) · [离线测试](desktop/README.md) · [CLI 版本与权限](docs/v1/CLI运行约定.md) · [记忆选型](docs/v1/SQLite记忆验证.md)
 

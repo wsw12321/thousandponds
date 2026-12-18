@@ -8,7 +8,6 @@ import {
   type Cli,
   type Reply,
   type Snapshot,
-  type Task,
   type Write,
 } from './ipc'
 
@@ -27,15 +26,6 @@ export type Modal =
   | { name: 'settings' }
   | { name: 'interactive'; backend?: Cli }
   | {
-      name: 'send'
-      id: ID
-      session: ID | null
-      service: ID | null
-      backend: Task['backend']
-      prompt: string
-      sent: (id: ID) => void
-    }
-  | {
       name: 'confirm'
       title: string
       detail: string
@@ -44,6 +34,18 @@ export type Modal =
       danger?: boolean
       then?: () => void
     }
+
+// Only these two UI preferences are persisted in the WebView.
+type Preferences = { ctrlToSend: boolean; defaultDelegation: boolean }
+const preferenceKey = 'thousandponds.preferences.v1'
+function loadPreferences(): Preferences {
+  try {
+    const stored = JSON.parse(localStorage.getItem(preferenceKey) ?? '{}')
+    return { ctrlToSend: stored.ctrlToSend === true, defaultDelegation: stored.defaultDelegation !== false }
+  } catch {
+    return { ctrlToSend: false, defaultDelegation: true }
+  }
+}
 
 function usePonds(data: Snapshot | null) {
   const [view, navigate] = useState<View>({ name: 'home' })
@@ -54,8 +56,23 @@ function usePonds(data: Snapshot | null) {
   const [busy, setBusy] = useState(false)
   const [offline, setOffline] = useState('')
   const [snapshot, setSnapshot] = useState(data)
+  const [preferences, setPreferences] = useState(loadPreferences)
+  const pollingMs = snapshot?.tasks.some((task) =>
+    task.status === 'queued' || task.status === 'running' || task.status === 'waiting',
+  ) ? 300 : 2500
   const lock = useRef(false)
   const polling = useRef<Promise<void> | null>(null)
+
+  function changePreferences(change: Partial<Preferences>) {
+    const next = { ...preferences, ...change }
+    setPreferences(next)
+    try {
+      localStorage.setItem(preferenceKey, JSON.stringify(next))
+      setError('')
+    } catch {
+      setError('无法保存偏好设置，本次修改仅在当前窗口有效。')
+    }
+  }
 
   const refresh = useCallback(() => {
     if (polling.current) return polling.current
@@ -79,7 +96,7 @@ function usePonds(data: Snapshot | null) {
       if (!lock.current && !document.hidden) void refresh()
     }
     sync()
-    const timer = window.setInterval(sync, 2500)
+    const timer = window.setInterval(sync, pollingMs)
     document.addEventListener('visibilitychange', sync)
     window.addEventListener('focus', sync)
     return () => {
@@ -87,7 +104,7 @@ function usePonds(data: Snapshot | null) {
       document.removeEventListener('visibilitychange', sync)
       window.removeEventListener('focus', sync)
     }
-  }, [refresh])
+  }, [refresh, pollingMs])
 
   useEffect(() => {
     if (!notice) return
@@ -155,6 +172,8 @@ function usePonds(data: Snapshot | null) {
     view,
     modal,
     updater,
+    preferences,
+    changePreferences,
     show,
     go,
     snapshot,

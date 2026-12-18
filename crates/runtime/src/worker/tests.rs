@@ -1,4 +1,7 @@
 use super::*;
+use crate::responses::{self, Turn};
+#[path = "../../examples/support/turns.rs"]
+mod turns;
 use crate::app::{Autostart, CliSubmission, Desktop};
 use std::{net::SocketAddr, path::Path, process::Command, time::Instant};
 use uuid::Uuid;
@@ -56,13 +59,15 @@ impl CliSubmission for Isolated {
 
 struct Loopback(SocketAddr, Option<Duration>);
 impl Runtime for Loopback {
-    fn turn(&self, service: &Service, key: &ApiKey, input: &[Value]) -> Result<Turn, TurnError> {
-        match self.1 {
+    fn agent(&self, job: &Job<'_>) -> Result<Option<String>, TurnError> {
+        let service = &job.bound.service;
+        let key = job.key;
+        turns::drive(job, |input| match self.1 {
             Some(timeout) => {
                 responses::turn_local_with_timeout(service, key, input, self.0, timeout)
             }
             None => responses::turn_local(service, key, input, self.0),
-        }
+        })
     }
     fn cli(&self, _: &Store, _: &Lease) -> Result<String, TurnError> {
         unreachable!()
@@ -570,6 +575,7 @@ fn a_cli_database_row_cannot_replace_a_one_use_authorization() {
         store.clone(),
         Arc::new(Isolated),
         CliGrants::new(&runs).unwrap(),
+        dir.path().join("missing"),
     )
     .unwrap();
     store

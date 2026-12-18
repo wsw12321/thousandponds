@@ -233,14 +233,23 @@ fn cleanup_credentials(store: &Store, vault: &dyn Vault) {
 
 impl Desktop {
     /// Use a dedicated subdirectory of the system's application data directory.
-    pub fn open(dir: &Path, login: impl Autostart + 'static) -> Result<Self, String> {
+    pub fn open(
+        dir: &Path,
+        login: impl Autostart + 'static,
+        resources: &Path,
+    ) -> Result<Self, String> {
         Self::start(dir, login, Arc::new(Keychain), |store, vault| {
             #[cfg(windows)]
             let grants = CliGrants::unavailable();
             #[cfg(not(windows))]
             let grants =
                 CliGrants::new(dir.join("cli-runs")).unwrap_or_else(|_| CliGrants::unavailable());
-            let worker = Worker::start(store, vault, grants.clone())?;
+            let binary = resources.join("codex-agent").join(if cfg!(windows) {
+                "codex.exe"
+            } else {
+                "codex"
+            });
+            let worker = Worker::start(store, vault, grants.clone(), binary)?;
             Ok((worker, Box::new(grants)))
         })
     }
@@ -347,6 +356,7 @@ impl Desktop {
             Snapshot {} => {
                 let mut view = serde_json::to_value(db.snapshot().map_err(|e| e.to_string())?)
                     .map_err(|_| "无法读取本地数据。")?;
+                view["live"] = self.worker.live();
                 view["workerRunning"] = json!(self.worker.running());
                 view["autostart"] = json!(self.login.enabled());
                 view["cliTextSupported"] = json!(self.cli.supported());
@@ -436,17 +446,12 @@ impl Desktop {
                 prompt,
             } => {
                 if !authorized {
-                    return Err("发送前请确认服务和本次任务授权。".into());
+                    return Err("缺少发送授权，任务未提交。".into());
                 }
                 Some(
-                    db.submit_authorized(
-                        &assistant_id,
-                        session_id.as_deref(),
-                        &prompt,
-                        &service_id,
-                    )
-                    .map_err(|e| e.to_string())?
-                    .id,
+                    db.submit_queued(&assistant_id, session_id.as_deref(), &prompt, &service_id)
+                        .map_err(|e| e.to_string())?
+                        .id,
                 )
             }
             SubmitCli {
@@ -558,7 +563,7 @@ mod tests {
             }
         }
         let temp = tempfile::tempdir().unwrap();
-        let app = Desktop::open(&temp.path().join("local-v1"), NoLogin).unwrap();
+        let app = Desktop::open(&temp.path().join("local-v1"), NoLogin, temp.path()).unwrap();
         let reply = app.dispatch(json!({
             "op":"submit_cli", "assistantId":"owner", "backend":"claude", "model":"m",
             "prompt":"t", "apiKey":"fake-private", "authorized":true

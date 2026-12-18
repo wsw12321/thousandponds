@@ -184,6 +184,47 @@ fn immutable_services_sessions_and_revocation() {
 }
 
 #[test]
+fn queued_followups_keep_session_order_across_interruptions() {
+    let (_dir, s, a) = fixture();
+    let b = child(&s, &a, true);
+    let first = s.submit(&a, None, "第一问").unwrap();
+    let sid = first.service_id.as_deref().unwrap();
+    let session = first.session_id.as_deref();
+    assert!(s.submit_authorized(&a, session, "传统接口", sid).is_err());
+    assert!(s.submit_queued(&a, session, "版本不符", "other").is_err());
+    assert!(s.submit_queued(&b, session, "助手不符", sid).is_err());
+    let second = s.submit_queued(&a, session, "第二问", sid).unwrap();
+    let third = s.submit_queued(&a, session, "第三问", sid).unwrap();
+    let other = s.submit_queued(&a, None, "独立会话", sid).unwrap();
+    let head = claim(&s);
+    assert_eq!(head.task.id, first.id);
+    let separate = s.claim(4, 2).unwrap().unwrap();
+    assert_eq!(separate.task.id, other.id);
+    s.finish(&separate, true, "独立答案").unwrap();
+    assert!(s.claim(4, 2).unwrap().is_none());
+    s.interrupt(&head, "网络中断").unwrap();
+    assert!(s.claim(4, 2).unwrap().is_none());
+    s.retry(&first.id).unwrap();
+    let retry = claim(&s);
+    assert_eq!(retry.task.id, first.id);
+    s.finish(&retry, true, "第一答").unwrap();
+    let next = claim(&s);
+    assert_eq!(next.task.id, second.id);
+    s.cancel(&second.id).unwrap();
+    assert!(s.finish(&next, true, "已取消的答复").is_err());
+    let last = claim(&s);
+    assert_eq!(last.task.id, third.id);
+    assert_eq!(
+        s.context(&last).unwrap().history,
+        vec![
+            json!({"role":"user","content":"第一问"}),
+            json!({"role":"assistant","content":"第一答"}),
+            json!({"role":"user","content":"第三问"}),
+        ]
+    );
+}
+
+#[test]
 fn restart_never_replays_external_or_cli_calls() {
     let (dir, s, a) = fixture();
     let running = s.submit(&a, None, "正在执行").unwrap();
@@ -420,6 +461,185 @@ fn three_levels_suspend_and_wake_after_reopen() {
     let snapshot = s.snapshot().unwrap();
     assert_eq!(snapshot.tasks.len(), 4);
     assert!(snapshot.events.windows(2).all(|e| e[0].seq < e[1].seq));
+}
+
+#[test]
+fn parallel_delegation_replays_in_submission_order_before_queued_followups() {
+    let (_dir, s, a) = fixture();
+    let b = child(&s, &a, true);
+    let c = child(&s, &a, true);
+    let top = s.submit(&a, None, "并行分派").unwrap();
+    let sid = top.service_id.as_deref().unwrap();
+    let follow = s
+        .submit_queued(&a, top.session_id.as_deref(), "追问", sid)
+        .unwrap();
+    let parent = claim(&s);
+    let tasks = vec![
+        (b.clone(), "私有内容一".into()),
+        (c.clone(), "私有内容二".into()),
+    ];
+    let action = || Action::DelegateBatch {
+        tasks: tasks.clone(),
+    };
+    assert_eq!(
+        apply(&s, &parent, "batch", action()).unwrap(),
+        Step::Waiting
+    );
+    assert!(!s.active(&parent).unwrap());
+    let first = claim(&s);
+    let second = s.claim(4, 2).unwrap().unwrap();
+    assert_eq!(first.task.assistant_id, b);
+    assert_eq!(second.task.assistant_id, c);
+    s.finish(&second, false, "失败").unwrap();
+    assert!(s.claim(4, 2).unwrap().is_none());
+    assert_eq!(get(&s, &top.id).status, Status::Waiting);
+    s.finish(&first, true, "成功").unwrap();
+    let resumed = claim(&s);
+    assert_eq!(resumed.task.id, top.id);
+    assert_eq!(s.context(&resumed).unwrap().round, 1);
+    assert_eq!(
+        last(&s, &resumed),
+        json!({"tasks":[
+            {"taskId":first.task.id,"assistantId":b,"status":"succeeded","result":"成功"},
+            {"taskId":second.task.id,"assistantId":c,"status":"failed","result":"失败"},
+        ]})
+    );
+    assert!(apply(&s, &resumed, "batch", action()).is_err());
+    s.finish(&resumed, true, "合并报告").unwrap();
+    let next = claim(&s);
+    assert_eq!(next.task.id, follow.id);
+    assert_eq!(s.context(&next).unwrap().history[1]["content"], "合并报告");
+    let events = s.snapshot().unwrap().events;
+    assert_eq!(events.iter().filter(|e| e.kind == "resumed").count(), 1);
+    let encoded = json!(events).to_string();
+    assert!(encoded.contains("批量分派") && !encoded.contains("私有内容"));
+}
+
+#[test]
+fn interrupted_batch_waits_for_retry_or_cancellation_across_reopen() {
+    let (dir, s, a) = fixture();
+    let b = child(&s, &a, true);
+    let top = s.submit(&a, None, "分派").unwrap();
+    let batch = || Action::DelegateBatch {
+        tasks: vec![(b.clone(), "任务甲".into()), (b.clone(), "任务乙".into())],
+    };
+    apply(&s, &claim(&s), "first", batch()).unwrap();
+    let first = claim(&s);
+    let second = s.claim(4, 2).unwrap().unwrap();
+    drop(s);
+    let s = Store::open(dir.path().join("store.db")).unwrap();
+    assert_eq!(s.recover().unwrap(), 2);
+    s.cancel(&first.task.id).unwrap();
+    assert!(s.claim(4, 2).unwrap().is_none());
+    assert_eq!(get(&s, &top.id).status, Status::Waiting);
+    s.retry(&second.task.id).unwrap();
+    let retry = claim(&s);
+    assert!(s.finish(&second, true, "迟到").is_err());
+    s.finish(&retry, true, "完成").unwrap();
+    let resumed = claim(&s);
+    assert_eq!(last(&s, &resumed)["tasks"][0]["status"], "cancelled");
+    assert_eq!(last(&s, &resumed)["tasks"][1]["result"], "完成");
+    apply(&s, &resumed, "second", batch()).unwrap();
+    let running = claim(&s);
+    s.cancel(&top.id).unwrap();
+    assert!(s.finish(&running, true, "迟到").is_err());
+    assert!(!s.has_active_tasks().unwrap());
+    assert_eq!(get(&s, &top.id).status, Status::Cancelled);
+}
+
+#[test]
+fn concurrent_completion_and_cancellation_wake_parent_once() {
+    let (_dir, s, a) = fixture();
+    let b = child(&s, &a, true);
+    let top = s.submit(&a, None, "协作").unwrap();
+    let action = Action::DelegateBatch {
+        tasks: vec![(b.clone(), "任务甲".into()), (b.clone(), "任务乙".into())],
+    };
+    apply(&s, &claim(&s), "batch", action).unwrap();
+    let first = claim(&s);
+    let second = s.claim(4, 2).unwrap().unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let finishing = {
+        let s = s.clone();
+        let barrier = barrier.clone();
+        thread::spawn(move || {
+            barrier.wait();
+            s.finish(&first, true, "完成").unwrap();
+        })
+    };
+    barrier.wait();
+    s.cancel(&second.task.id).unwrap();
+    finishing.join().unwrap();
+    let resumed = claim(&s);
+    assert_eq!(resumed.task.id, top.id);
+    let results = last(&s, &resumed);
+    assert_eq!(results["tasks"][0]["status"], "succeeded");
+    assert_eq!(results["tasks"][1]["status"], "cancelled");
+    let events = s.snapshot().unwrap().events;
+    assert_eq!(events.iter().filter(|e| e.kind == "resumed").count(), 1);
+
+    let one = Action::DelegateBatch {
+        tasks: vec![(b, "补充".into())],
+    };
+    apply(&s, &resumed, "one", one).unwrap();
+    s.finish(&claim(&s), true, "补充答复").unwrap();
+    let next = claim(&s);
+    assert_eq!(last(&s, &next)["tasks"][0]["result"], "补充答复");
+    assert_eq!(s.context(&next).unwrap().round, 2);
+}
+
+#[test]
+fn batch_denials_roll_back_all_assignments_but_keep_the_call_result() {
+    let (_dir, s, a) = fixture();
+    let b = child(&s, &a, true);
+    let foreign = root(&s);
+    let other = child(&s, &a, true);
+    configure(&s, &other, true);
+    s.submit(&a, None, "分派").unwrap();
+    let parent = claim(&s);
+    let valid = (b.clone(), "有效".into());
+    for (i, tasks) in [
+        vec![],
+        vec![valid.clone(); MAX_BATCH_TASKS + 1],
+        vec![valid.clone(), (foreign, "跨水系".into())],
+        vec![valid.clone(), (other, "不同服务".into())],
+        vec![valid.clone(), (b.clone(), " ".into())],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let action = Action::DelegateBatch { tasks };
+        assert_eq!(
+            apply(&s, &parent, &format!("deny{i}"), action).unwrap(),
+            Step::Continue
+        );
+        assert!(last(&s, &parent)["error"].is_string());
+        assert_eq!(s.snapshot().unwrap().tasks.len(), 1);
+    }
+    // A valid batch still cannot exceed the existing 32-task tree budget.
+    for (i, count) in [8, 8, 8, 6].into_iter().enumerate() {
+        let lease = if i == 0 { parent.clone() } else { claim(&s) };
+        let action = Action::DelegateBatch {
+            tasks: vec![valid.clone(); count],
+        };
+        assert_eq!(
+            apply(&s, &lease, &format!("ok{i}"), action).unwrap(),
+            Step::Waiting
+        );
+        for _ in 0..count {
+            s.finish(&claim(&s), true, "完成").unwrap();
+        }
+    }
+    let resumed = claim(&s);
+    let too_many = Action::DelegateBatch {
+        tasks: vec![valid; 2],
+    };
+    assert_eq!(
+        apply(&s, &resumed, "overflow", too_many).unwrap(),
+        Step::Continue
+    );
+    assert!(last(&s, &resumed)["error"].as_str().unwrap().contains("32"));
+    assert_eq!(s.snapshot().unwrap().tasks.len(), 31);
 }
 
 #[test]

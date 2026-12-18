@@ -291,4 +291,4 @@ pub(crate) fn verify_native(path: &Path, backend: Backend) -> Result<()> {
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{verified_native, verify_native};
+pub(crate) use windows::{verified_native, verify_agent, verify_native};

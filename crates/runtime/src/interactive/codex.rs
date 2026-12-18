@@ -13,6 +13,11 @@ pub(super) fn configure(
 ) -> Result<(), String> {
     // The caller sets current_dir. Let Codex handle its own login and trust UI.
     let Some(api) = api else { return Ok(()) };
+    check_policy(dir)?;
+    configure_api(cmd, dir, api)
+}
+
+pub(super) fn check_policy(dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     if has_forced_preferences() {
         return Err(POLICY_ERROR.into());
@@ -23,8 +28,7 @@ pub(super) fn configure(
     }
     #[cfg(not(windows))]
     check_policy_files(Path::new("/etc/codex"))?;
-    check_project(dir)?;
-    configure_api(cmd, dir, api)
+    check_project(dir)
 }
 
 fn exists(path: &Path) -> io::Result<bool> {

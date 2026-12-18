@@ -12,6 +12,8 @@ on:
       - "scripts/*release*.py"
       - "release-notes/**"
       - "scripts/windows_cli_fixture.py"
+      - "scripts/prepare_codex.py"
+      - "scripts/codex.json"
 
 permissions:
   contents: read

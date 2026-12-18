@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
-import { AlertCircle, KeyRound, SlidersHorizontal, Trash2, X } from 'lucide-react'
-import { dateTime, describe, protocols, shortId, tools, unfinished, type Assistant, type Service } from './ipc'
+import { AlertCircle, ChevronRight, Server, SlidersHorizontal, Trash2, X } from 'lucide-react'
+import { agentEngine, dateTime, describe, protocols, shortId, unfinished, type Assistant, type Service } from './ipc'
 import { useApp, type Modal } from './state'
 import { ProviderForm, ProviderChoice, useBinding } from './providers'
 import { Interactive } from './interactive'
@@ -161,32 +161,6 @@ function ServiceInfo({ service }: { service: Service }) {
   )
 }
 
-function Secret({ label, onEdit }: { label: string; onEdit?: () => void }) {
-  return (
-    <label>
-      {label}
-      <input
-        type="password"
-        name="secret"
-        onInput={onEdit}
-        autoComplete="new-password"
-        placeholder="输入 API Key"
-        spellCheck={false}
-        autoCapitalize="none"
-        required
-      />
-    </label>
-  )
-}
-
-// The password never enters component state or an HTML form submission.
-function takeKey(form: HTMLFormElement) {
-  const input = form.elements.namedItem('secret') as HTMLInputElement
-  const value = input.value
-  input.value = ''
-  return value
-}
-
 function ServiceForm({ a }: { a: Assistant }) {
   const { snapshot, write, active, serviceOf } = useApp()
   const current = serviceOf(a)
@@ -268,108 +242,6 @@ function ServiceForm({ a }: { a: Assistant }) {
   )
 }
 
-function Send({ item }: { item: Extract<Modal, { name: 'send' }> }) {
-  const { snapshot, who, byId, write, busy } = useApp()
-  const cli = item.backend !== 'responses'
-  const provider = item.backend === 'claude' ? 'Anthropic' : 'OpenAI'
-  const service = snapshot.services.find((s) => s.id === item.service)
-  const [model, setModel] = useState('')
-  const [approved, approve] = useState(false)
-  const stale = !cli && (!service || byId.get(item.id)?.serviceId !== item.service)
-  function send(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault()
-    if (stale || !approved || busy) return
-    // One attempt consumes the confirmation, even if the response is lost.
-    approve(false)
-    const base = { assistantId: item.id, prompt: item.prompt }
-    const done = (id: string | null) => {
-      if (id) item.sent(id)
-    }
-    if (item.backend === 'responses') {
-      void write(
-        { op: 'submit', ...base, sessionId: item.session, serviceId: service!.id, authorized: true },
-        '任务已提交',
-        done,
-      )
-    } else {
-      void write(
-        {
-          op: 'submit_cli',
-          ...base,
-          backend: item.backend,
-          model: model.trim(),
-          apiKey: takeKey(e.currentTarget),
-          authorized: true,
-        },
-        '本次任务已授权',
-        done,
-      )
-    }
-  }
-  return (
-    <form onSubmit={send}>
-      <h2>{cli ? '单次文本授权' : '核对任务'}</h2>
-      <p>
-        {who(item.id)} · {!cli && service ? protocols[service.protocol] : tools[item.backend]}
-      </p>
-      <section>
-        <h3>发送文本</h3>
-        <div className="copy preview">{item.prompt}</div>
-      </section>
-      {cli ? (
-        <>
-          <label>
-            {provider} 模型
-            <input
-              required
-              spellCheck={false}
-              placeholder="模型 ID，无需服务商前缀"
-              value={model}
-              onChange={(e) => {
-                setModel(e.target.value)
-                approve(false)
-              }}
-            />
-          </label>
-          <Secret label={provider + ' 单次 API Key'} onEdit={() => approve(false)} />
-          <small>
-            <KeyRound size={14} />
-            密钥仅供本次使用。工具在空临时目录运行，会附带工具自带说明、临时目录等信息，不附带本机既有历史、项目文件、记忆或旧授权。
-          </small>
-          <p className="warning">{provider} API 可能收费，不使用订阅额度。任务文本及结果将保留在本机。</p>
-        </>
-      ) : (
-        <>
-          {service && <ServiceInfo service={service} />}
-          <small>
-            将附带本会话相关历史与该助手保留的记忆，允许检索及提出记忆建议。任务文本和结果会在本机保留。
-          </small>
-          <p className="warning">
-            {stale
-              ? '当前服务已变更，请退出后重新核对。'
-              : (service?.allowDelegation
-                  ? '已授权管理同版本下级，包括创建、删除和分派。任务树最多 32 项。'
-                  : '未授权管理下级。') + '每项最多 12 次工具动作，可能产生多次 API 费用。'}
-          </p>
-        </>
-      )}
-      <label className="check">
-        <input
-          type="checkbox"
-          disabled={busy}
-          checked={approved}
-          onChange={(e) => approve(e.target.checked)}
-        />
-        {cli ? '同意仅为本次任务授权此工具和模型' : '同意本次请求的授权范围和可能产生的费用'}
-      </label>
-      <Submit
-        disabled={!approved || stale || !snapshot.workerRunning || (cli && !model.trim())}
-        label={cli ? '授权并发送' : '确认发送'}
-      />
-    </form>
-  )
-}
-
 function RecordMemory({ owner }: { owner?: string }) {
   const { active, write, go } = useApp()
   const [id, setId] = useState(owner ?? active[0]?.id ?? '')
@@ -411,10 +283,43 @@ function RecordMemory({ owner }: { owner?: string }) {
 }
 
 function Settings() {
-  const { snapshot, write, busy, offline, updater } = useApp()
+  const { snapshot, write, busy, offline, updater, preferences, changePreferences, go } = useApp()
+  const provider = snapshot.providers.find((p) => p.isDefault)
   return (
     <>
-      <h2 id="settings-title">运行设置</h2>
+      <h2 id="settings-title">全局设置</h2>
+      <section className="preferences">
+        <label>
+          发送快捷键
+          <select
+            value={preferences.ctrlToSend ? 'ctrl' : 'enter'}
+            onChange={(e) => changePreferences({ ctrlToSend: e.target.value === 'ctrl' })}
+          >
+            <option value="enter">Enter 发送，Ctrl + Enter 或 Shift + Enter 换行</option>
+            <option value="ctrl">Ctrl + Enter 发送，Enter 或 Shift + Enter 换行</option>
+          </select>
+        </label>
+        <div className="row">
+          <h3>助手引擎</h3>
+          <small className="push">{agentEngine}</small>
+        </div>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={preferences.defaultDelegation}
+            onChange={(e) => changePreferences({ defaultDelegation: e.target.checked })}
+          />
+          新建助手时默认授权管理下级并分派任务
+        </label>
+        <small>可在创建或绑定模型时单独调整，已绑定的助手不受影响。</small>
+        <button className="rail-action" aria-label="供应商设置" onClick={() => go({ name: 'providers' })}>
+          <Server size={16} />
+          供应商设置
+          <small className="cut">{provider ? provider.name + ' · ' + provider.defaultModel : '添加供应商'}</small>
+          <ChevronRight size={16} />
+        </button>
+      </section>
+      <h3>运行设置</h3>
       <dl>
         <dt>本机后台</dt>
         <dd>{offline ? '连接已断开' : snapshot.workerRunning ? '运行中' : '已停止'}</dd>
@@ -448,8 +353,6 @@ function Body({ modal }: { modal: Modal }) {
     }
     case 'create':
       return <Create parent={modal.parent} />
-    case 'send':
-      return <Send item={modal} />
     case 'interactive':
       return <Interactive initial={modal.backend} />
     case 'settings':

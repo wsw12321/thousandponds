@@ -11,7 +11,29 @@ use serde_json::{Value, json};
 enum Reply {
     Text(Value),
     Child(String),
+    Batch(Vec<String>),
     Memories(Vec<String>),
+}
+
+// Avoid putting model-supplied names, arguments or output in the event log.
+fn label(action: &Action) -> &'static str {
+    use Action::*;
+    match action {
+        CreateChild { .. } => "创建下级助手",
+        ListChildren => "列出下级助手",
+        DeleteChild { .. } => "删除下级助手",
+        Delegate { .. } => "分派子任务",
+        DelegateBatch { .. } => "批量分派子任务",
+        TaskStatus { .. } => "查询子任务状态",
+        SuggestMemory { .. } => "提交记忆建议",
+        SearchMemory { .. } => "检索记忆",
+        Reject { .. } => "未知工具",
+    }
+}
+
+fn delegate(db: &Connection, actor: &Task, assistant_id: &str, prompt: &str) -> Result<String> {
+    let target = subordinate(db, actor, assistant_id)?;
+    Ok(enqueue(db, &target, Backend::Responses, None, Some(actor), prompt)?.id)
 }
 
 fn invoke(db: &Connection, actor: &Task, config: &Service, action: Action) -> Result<Reply> {
@@ -56,10 +78,17 @@ fn invoke(db: &Connection, actor: &Task, config: &Service, action: Action) -> Re
         Delegate {
             assistant_id,
             prompt,
-        } => {
-            let target = subordinate(db, actor, &assistant_id)?;
-            let child = enqueue(db, &target, Backend::Responses, None, Some(actor), &prompt)?;
-            return Ok(Reply::Child(child.id));
+        } => return Ok(Reply::Child(delegate(db, actor, &assistant_id, &prompt)?)),
+        DelegateBatch { tasks } => {
+            require(
+                (1..=MAX_BATCH_TASKS).contains(&tasks.len()),
+                "每批需分派 1 至 8 项任务",
+            )?;
+            let mut ids = Vec::with_capacity(tasks.len());
+            for (assistant_id, prompt) in tasks {
+                ids.push(delegate(db, actor, &assistant_id, &prompt)?);
+            }
+            return Ok(Reply::Batch(ids));
         }
         TaskStatus { task_id } => {
             let allowed: bool = db.query_row(
@@ -125,22 +154,45 @@ impl Store {
             )?;
             require(!duplicate, "本次工具调用已处理")?;
             require(count < MAX_ROUNDS as i64, "超过工具调用次数上限")?;
-            let (reply, detail) = match invoke(db, &actor, &bound.service, action) {
-                Ok(x) => (x, "已处理工具调用"),
-                Err(Error::Invalid(reason)) => (Reply::Text(json!({"error":reason})), reason),
+            let tool = label(&action);
+            // Return a domain denial to the model while undoing all effects of
+            // the call, including earlier assignments in a partially invalid batch.
+            let effects = db.savepoint()?;
+            let (reply, detail) = match invoke(&effects, &actor, &bound.service, action) {
+                Ok(x) => {
+                    effects.commit()?;
+                    (x, format!("已完成 · {tool}"))
+                }
+                Err(Error::Invalid(reason)) => {
+                    effects.finish()?; // roll back and release the savepoint
+                    (
+                        Reply::Text(json!({"error":reason})),
+                        format!("{tool}未执行 · {reason}"),
+                    )
+                }
                 Err(err) => return Err(err),
             };
-            let (response, child, ids) = match reply {
+            let (response, child, ids) = match &reply {
                 Reply::Text(value) => (Some(value.to_string()), None, None),
                 Reply::Child(id) => (None, Some(id), None),
-                Reply::Memories(ids) => (None, None, Some(serde_json::to_string(&ids)?)),
+                Reply::Batch(children) => (None, children.first(), None),
+                Reply::Memories(ids) => (None, None, Some(serde_json::to_string(ids)?)),
             };
             db.execute(
                 "INSERT INTO tool_calls(task_id,call_id,output,response,child_id,memory_ids)
                 VALUES(?1,?2,?3,?4,?5,?6)",
                 params![actor.id, call_id, output, response, child, ids],
             )?;
-            event(db, &actor.id, "tool", detail)?;
+            if let Reply::Batch(children) = &reply {
+                let mut insert = db.prepare(
+                    "INSERT INTO delegation_members(task_id,call_id,position,child_id)
+                     VALUES(?1,?2,?3,?4)",
+                )?;
+                for (position, id) in children.iter().enumerate() {
+                    insert.execute(params![actor.id, call_id, position as i64, id])?;
+                }
+            }
+            event(db, &actor.id, "tool", &detail)?;
             if child.is_some() {
                 transition(db, &actor.id, Status::Waiting, None, "等待子任务")?;
                 Ok(Step::Waiting)

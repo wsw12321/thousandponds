@@ -180,6 +180,10 @@ pub enum Action {
         assistant_id: String,
         prompt: String,
     },
+    DelegateBatch {
+        /// (assistant ID, prompt) pairs, in the requested reporting order.
+        tasks: Vec<(String, String)>,
+    },
     TaskStatus {
         task_id: String,
     },

@@ -4,7 +4,7 @@
 
 ## 从源码构建
 
-在有图形桌面的原生 x64 Windows 上，以普通用户准备 [Tauri Windows 依赖](https://v2.tauri.app/start/prerequisites/)。需要 Visual Studio 的 C++ 桌面开发工具、Windows SDK、Rustup、Node.js 24 和 [WebView2 Evergreen](https://developer.microsoft.com/microsoft-edge/webview2/)。首次构建需要联网下载依赖。命令从已检出的源码根目录在 PowerShell 7 中执行。每步检查成功后再继续。
+在有图形桌面的原生 x64 Windows 上，以普通用户准备 [Tauri Windows 依赖](https://v2.tauri.app/start/prerequisites/)。需要 Visual Studio 的 C++ 桌面开发工具、Windows SDK、Rustup、Python 3.11 或更高版本、Node.js 24 和 [WebView2 Evergreen](https://developer.microsoft.com/microsoft-edge/webview2/)。首次构建需要联网下载依赖。命令从已检出的源码根目录在 PowerShell 7 中执行。每步检查成功后再继续。
 
 ~~~powershell
 git rev-parse HEAD
@@ -24,14 +24,14 @@ Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256
 ## 首次使用
 
 1. 打开自己核对过的安装包。按[当前用户 NSIS 配置](../../desktop/src-tauri/tauri.windows.conf.json)安装，默认路径为 `%LOCALAPPDATA%\千潭阁\thousandponds.exe`。安装器提供简体中文和英文。缺少 WebView2 时由[官方引导器](https://v2.tauri.app/distribute/windows-installer/)联网补齐。离线设备需事先备好 WebView2。
-2. 从开始菜单打开千潭阁。侧栏底部「运行设置」可查看后台状态，选择「开启登录时启动」。只登记 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `千潭阁` 字符串，值为带双引号的应用路径和 `--background`。桌面只管理与当前程序匹配的值。路径与参数合计超过 260 个 UTF-16 代码单元或存在同名异值时不覆盖。任务管理器或组织策略仍可能禁止实际启动。
+2. 从开始菜单打开千潭阁。侧栏底部「全局设置」可查看后台状态，选择「开启登录时启动」。只登记 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `千潭阁` 字符串，值为带双引号的应用路径和 `--background`。桌面只管理与当前程序匹配的值。路径与参数合计超过 260 个 UTF-16 代码单元或存在同名异值时不覆盖。任务管理器或组织策略仍可能禁止实际启动。
 3. 关闭窗口后工作线程继续运行。托盘菜单「打开千潭阁」或再次启动可恢复窗口。「退出并停止待命」会结束后台。独立终端需另行退出。睡眠、注销或关机期间不承诺在线。
 4. 需要手动操作项目时，打开侧栏「交互式 CLI」，选择工具、连接方式，阅读提示并确认本次项目授权。使用系统选择器选择本人拥有的本机项目。在单独打开的控制台再次核对目录、账号或端点，按提示本人输入 `yes`。项目路径只是启动目录。原版工具能按其权限读取其他文件，项目内容、插件或命令都可能影响运行。
 5. Windows 助手任务使用已授权的供应商服务，可选择 OpenAI Responses、OpenAI Chat Completions 或 Claude Messages。一次性 CLI 文本任务依赖 Unix 专用隔离，Windows 隐藏该选项并在后端拒绝。交互入口不接收任意程序、命令或脚本，不代替用户审批，不为助手创建任务或记忆。
 
 ## 三款原版程序
 
-请从厂商可信渠道获取指定版本。参见 [Codex Windows 说明](https://developers.openai.com/codex/windows/)、[Claude Code 安装帮助](https://code.claude.com/docs/en/setup) 和 [OpenCode 安装说明](https://opencode.ai/docs/)。安装包不捆绑 CLI。只接受下面已核验的 x64 原生文件。程序从 Windows 已知文件夹查找，不依赖搜索路径、批处理、PowerShell 包装脚本或 WSL。升级后的新版本需重新核验，不能靠重命名通过。安装包和 CLI 的架构要求均不包括 ARM64 或 32 位 Windows。
+请从厂商可信渠道获取指定版本。参见 [Codex Windows 说明](https://developers.openai.com/codex/windows/)、[Claude Code 安装帮助](https://code.claude.com/docs/en/setup) 和 [OpenCode 安装说明](https://opencode.ai/docs/)。助手使用安装包附带的 [Codex 0.178.0](内置Codex助手.md)。以下安装要求仅适用于手动打开的交互式 CLI。只接受下面已核验的 x64 原生文件。程序从 Windows 已知文件夹查找，不依赖搜索路径、批处理、PowerShell 包装脚本或 WSL。升级后的新版本需重新核验，不能靠重命名通过。安装包和 CLI 的架构要求均不包括 ARM64 或 32 位 Windows。
 
 | 工具 | 支持的本机安装布局 | 独立 API 路径 |
 | --- | --- | --- |
@@ -54,7 +54,7 @@ Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256
 
 ## 升级
 
-已安装的旧预览版没有更新入口。首次升级须核对发布来源，保存工作并退出托盘和终端，再为同一用户安装具备更新功能的版本。无需先卸载或清空数据。后续可在「运行设置 → 软件更新」中主动检查。普通开发构建会明确显示未配置签名。渠道、签名、失败恢复和一次性测试见[桌面更新](桌面更新.md)。
+已安装的旧预览版没有更新入口。首次升级须核对发布来源，保存工作并退出托盘和终端，再为同一用户安装具备更新功能的版本。无需先卸载或清空数据。后续可在「全局设置 → 软件更新」中主动检查。普通开发构建会明确显示未配置签名。渠道、签名、失败恢复和一次性测试见[桌面更新](桌面更新.md)。
 
 ## 重复验证
 

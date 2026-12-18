@@ -2,11 +2,13 @@
 use crate::{
     cli::CliGrants,
     credentials::{ApiKey, Vault, service_key},
-    responses::{self, Turn, TurnError},
+    responses::TurnError,
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
+    path::PathBuf,
     sync::{
         Arc, Mutex, RwLock, RwLockReadGuard,
         atomic::{AtomicBool, Ordering},
@@ -15,7 +17,8 @@ use std::{
     time::Duration,
 };
 use thousandponds_core::{
-    Backend, Context, Lease, MAX_RESULT, MAX_ROUNDS, MemoryState, Service, Step, Store,
+    Action, Backend, Context, Lease, MAX_RESULT, MAX_ROUNDS, MemoryState, RuntimeService, Step,
+    Store,
 };
 
 const GLOBAL: usize = 4;
@@ -24,16 +27,16 @@ const IDLE: Duration = Duration::from_millis(350);
 
 /// The desktop fixture provides its own implementation. No transport is selected by IPC.
 pub trait Runtime: Send + Sync {
-    fn turn(&self, service: &Service, key: &ApiKey, input: &[Value]) -> Result<Turn, TurnError>;
+    fn agent(&self, job: &Job<'_>) -> Result<Option<String>, TurnError>;
     fn cli(&self, store: &Store, lease: &Lease) -> Result<String, TurnError>;
     fn shutdown(&self) {}
 }
 
-struct Installed(CliGrants);
+struct Installed(CliGrants, PathBuf);
 
 impl Runtime for Installed {
-    fn turn(&self, service: &Service, key: &ApiKey, input: &[Value]) -> Result<Turn, TurnError> {
-        responses::turn(service, key, input)
+    fn agent(&self, job: &Job<'_>) -> Result<Option<String>, TurnError> {
+        crate::agent::run(&self.1, job)
     }
 
     fn cli(&self, store: &Store, lease: &Lease) -> Result<String, TurnError> {
@@ -62,6 +65,7 @@ struct State {
     runtime: Arc<dyn Runtime>,
     stopping: AtomicBool,
     healthy: AtomicBool,
+    live: Live,
     // Jobs and owner mutations may run together. Installation needs both
     // exclusive access and a drained queue. An idle poll is safe to wait for.
     activity: RwLock<()>,
@@ -69,8 +73,13 @@ struct State {
 }
 
 impl Worker {
-    pub fn start(store: Store, vault: Arc<dyn Vault>, grants: CliGrants) -> Result<Self, String> {
-        Self::with_runtime(store, vault, Arc::new(Installed(grants)))
+    pub fn start(
+        store: Store,
+        vault: Arc<dyn Vault>,
+        grants: CliGrants,
+        binary: PathBuf,
+    ) -> Result<Self, String> {
+        Self::with_runtime(store, vault, Arc::new(Installed(grants, binary)))
     }
 
     pub fn with_runtime(
@@ -85,6 +94,7 @@ impl Worker {
             runtime,
             stopping: AtomicBool::new(false),
             healthy: AtomicBool::new(true),
+            live: Live::default(),
             activity: RwLock::new(()),
             polling: Mutex::new(()),
         });
@@ -97,6 +107,14 @@ impl Worker {
             state,
             dispatcher: Mutex::new(Some(dispatcher)),
         })
+    }
+
+    pub(crate) fn live(&self) -> Value {
+        self.state
+            .live
+            .lock()
+            .map(|text| json!(&*text))
+            .unwrap_or_else(|_| json!({}))
     }
 
     pub fn running(&self) -> bool {
@@ -218,6 +236,9 @@ impl State {
         let _active = self.activity.read().unwrap_or_else(|e| e.into_inner());
         let outcome = catch_unwind(AssertUnwindSafe(|| self.execute(lease)))
             .unwrap_or_else(|_| Err(TurnError::Interrupted("任务线程意外中断".into())));
+        if let Ok(mut live) = self.live.lock() {
+            live.remove(&lease.task.id);
+        }
         // A waiting parent no longer owns a lease. A cancelled task must never be revived.
         if matches!(outcome, Ok(None)) || matches!(self.store.active(lease), Ok(false)) {
             return;
@@ -261,52 +282,69 @@ impl State {
         let bound = self.store.runtime_service(service_id).map_err(storage)?;
         let key = service_key(&self.store, self.vault.as_ref(), &bound)
             .map_err(|_| TurnError::Failed("无法读取此模型服务的凭证，请检查系统凭证库".into()))?;
-        // A slot stays occupied across short tool calls but never while a child runs.
-        for _ in 0..=MAX_ROUNDS {
-            self.check(lease)?;
-            let ctx = self.store.context(lease).map_err(storage)?;
-            if ctx.service.service.id != service_id
-                || ctx.service.credential_ref != bound.credential_ref
-                || ctx.service.service.root_id != lease.task.root_id
-            {
-                return Err(TurnError::Interrupted("任务的模型配置已变更".into()));
-            }
-            let round = ctx.round;
-            if round > MAX_ROUNDS {
-                break;
-            }
-            let input = request_input(ctx, &lease.task.assistant_id);
-            self.store
-                .record(lease, "model", "正在请求模型服务")
-                .map_err(storage)?;
-            self.check(lease)?;
-            let turn = self.runtime.turn(&bound.service, &key, &input)?;
-            self.check(lease)?;
-            match turn {
-                Turn::Final(text) => return Ok(Some(text)),
-                Turn::Call {
-                    output,
-                    call_id,
-                    action,
-                } if round < MAX_ROUNDS => {
-                    // The transport parsed a single strict schema. Store rechecks scope
-                    // under its transaction and commits changes and the protocol pair together.
-                    let step =
-                        self.store
-                            .apply(lease, &output, &call_id, action)
-                            .map_err(|_| {
-                                TurnError::Interrupted(
-                                    "无法确认工具执行状态，请检查任务记录".into(),
-                                )
-                            })?;
-                    if step == Step::Waiting {
-                        return Ok(None);
-                    }
-                }
-                Turn::Call { .. } => break,
-            }
+        self.runtime.agent(&Job {
+            store: &self.store,
+            lease,
+            bound: &bound,
+            key: &key,
+            stopping: &self.stopping,
+            live: &self.live,
+        })
+    }
+}
+
+pub(crate) type Live = Mutex<HashMap<String, String>>;
+
+/// Only a leased job can issue provider requests or execute a dynamic tool.
+/// Credentials and the execution token are never accessible via desktop IPC.
+pub struct Job<'a> {
+    pub(crate) store: &'a Store,
+    pub(crate) lease: &'a Lease,
+    pub bound: &'a RuntimeService,
+    pub key: &'a ApiKey,
+    pub(crate) stopping: &'a AtomicBool,
+    pub(crate) live: &'a Live,
+}
+
+impl Job<'_> {
+    pub fn check(&self) -> Result<(), TurnError> {
+        if self.stopping.load(Ordering::Acquire)
+            || !self.store.active(self.lease).map_err(storage)?
+        {
+            return Err(TurnError::Interrupted(
+                "任务已停止，未继续请求外部服务".into(),
+            ));
         }
-        Err(TurnError::Failed("任务已达到工具调用次数上限".into()))
+        Ok(())
+    }
+
+    fn context(&self) -> Result<Context, TurnError> {
+        self.check()?;
+        let ctx = self.store.context(self.lease).map_err(storage)?;
+        if ctx.service.service.id != self.bound.service.id
+            || ctx.service.credential_ref != self.bound.credential_ref
+            || ctx.service.service.root_id != self.lease.task.root_id
+        {
+            return Err(TurnError::Interrupted("任务的模型配置已变更".into()));
+        }
+        Ok(ctx)
+    }
+
+    pub fn input(&self) -> Result<Vec<Value>, TurnError> {
+        let ctx = self.context()?;
+        self.store
+            .record(self.lease, "model", "正在请求模型服务")
+            .map_err(storage)?;
+        Ok(request_input(ctx, &self.lease.task.assistant_id))
+    }
+
+    pub fn apply(&self, output: &[Value], id: &str, action: Action) -> Result<Step, TurnError> {
+        if self.context()?.round >= MAX_ROUNDS {
+            return Err(TurnError::Failed("任务已达到工具调用次数上限".into()));
+        }
+        self.store
+            .apply(self.lease, output, id, action)
+            .map_err(|_| TurnError::Interrupted("无法确认工具执行状态，请检查任务记录".into()))
     }
 }
 

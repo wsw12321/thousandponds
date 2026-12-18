@@ -124,13 +124,39 @@ fn local_document(url: &tauri::Url) -> bool {
     matches!(url.as_str().strip_prefix(DOCUMENT), Some("" | "index.html"))
 }
 
+#[cfg(target_os = "linux")]
+fn linux_agent_dir(
+    resources: std::path::PathBuf,
+    appimage: bool,
+) -> Result<std::path::PathBuf, &'static str> {
+    // linuxdeploy rewrites ELF runpaths under usr/lib. Keep the signed-off
+    // executable in usr/libexec, alongside Tauri's usr/lib/<product> resources.
+    if appimage {
+        let usr = resources
+            .parent()
+            .and_then(std::path::Path::parent)
+            .ok_or("无法定位 AppImage 内置程序目录")?;
+        return Ok(usr.join("libexec/thousandponds"));
+    }
+    Ok(resources)
+}
+
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let data = app.path().app_local_data_dir()?.join("local-v1");
     #[cfg(not(windows))]
     let login = Login(app.handle().clone());
     #[cfg(windows)]
     let login = windows_login::Login;
-    let host = Desktop::open(&data, login)?;
+    let resources = app.path().resource_dir()?;
+    #[cfg(target_os = "linux")]
+    let resources = linux_agent_dir(
+        resources,
+        matches!(
+            tauri::utils::platform::bundle_type(),
+            Some(tauri::utils::config::BundleType::AppImage)
+        ),
+    )?;
+    let host = Desktop::open(&data, login, &resources)?;
     app.manage(update::Controller::new(
         &host,
         app.package_info().version.to_string(),
@@ -229,6 +255,20 @@ mod tests {
         webview::InvokeRequest,
     };
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agent_uses_unmodified_appimage_executable_and_local_cargo_resources() {
+        use std::path::Path;
+        let mounted = Path::new("/tmp/.mount_demo/usr/lib/千潭阁");
+        assert_eq!(
+            linux_agent_dir(mounted.into(), true).unwrap(),
+            Path::new("/tmp/.mount_demo/usr/libexec/thousandponds")
+        );
+        let local = Path::new("/workspace/target/debug");
+        assert_eq!(linux_agent_dir(local.into(), false).unwrap(), local);
+        assert!(linux_agent_dir("/".into(), true).is_err());
+    }
+
     struct NoLogin;
 
     impl Autostart for NoLogin {
@@ -310,7 +350,8 @@ mod tests {
     #[test]
     fn packaged_capability_allows_only_the_main_window_to_dispatch() {
         let data = tempfile::tempdir().unwrap();
-        let host = Arc::new(Desktop::open(&data.path().join("private"), NoLogin).unwrap());
+        let host =
+            Arc::new(Desktop::open(&data.path().join("private"), NoLogin, data.path()).unwrap());
         let builder = mock_builder()
             .manage(update::Controller::new(&host, "0.1.0".into()).unwrap())
             .manage(host.clone())

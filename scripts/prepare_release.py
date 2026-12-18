@@ -15,6 +15,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+CODEX_PINS = ROOT / "scripts/codex.json"
 CLI = ROOT / "desktop/node_modules/@tauri-apps/cli/tauri.js"
 NOTES = ROOT / "release-notes"
 MAX_NOTES = 16_384
@@ -159,17 +160,40 @@ def check_updater(app, keys, fixture_marker, local_fixture):
             "Packaged application is missing one or both channel public keys")
 
 
-def read_member(command, limit):
-    # Extract only the named member to memory, never write paths chosen by the archive.
+def read_member(command, limit, *, digest=None):
+    # Never write paths chosen by the archive. Hash large resources incrementally.
     with subprocess.Popen(command, env=tool_env(), stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         try:
+            if digest is not None:
+                actual = hashlib.sha256()
+                size = 0
+                while chunk := process.stdout.read(1024 * 1024):
+                    size += len(chunk)
+                    require(size <= limit, "Oversized Codex resource")
+                    actual.update(chunk)
+                require(process.wait(timeout=30) == 0 and actual.hexdigest() == digest,
+                        "Missing or incorrect bundled Codex program or license")
+                return
             program = process.stdout.read(limit + 1)
             require(len(program) <= limit and process.wait(timeout=30) == 0, "Invalid installer contents")
             return program
         finally:
             if process.poll() is None:
                 process.kill()
+
+
+def check_codex(command, *, windows):
+    # Re-read the actual installer, independently of the build runner's cache.
+    pins = json.loads(CODEX_PINS.read_bytes())
+    pin = pins["platforms"]["win32-x64" if windows else "linux-x64"]
+    prefix = "codex-agent\\" if windows else f"usr/lib/{PRODUCT}/codex-agent/"
+    # linuxdeploy rewrites ELF RUNPATHs under usr/lib. Keep the vendor
+    # executable in libexec so verification remains byte-identical.
+    binary = prefix + "codex.exe" if windows else "usr/libexec/thousandponds/codex-agent/codex"
+    read_member([*command, binary], pin["size"], digest=pin["sha256"])
+    for notice, digest in pins["notices"].items():
+        read_member([*command, prefix + notice], 64 * 1024, digest=digest)
 
 
 def check_installer(path, version, keys, *, local_fixture=False):
@@ -185,9 +209,10 @@ def check_installer(path, version, keys, *, local_fixture=False):
     verify_resources(path, version)
     seven = Path(os.environ["ProgramFiles"]) / "7-Zip/7z.exe"
     require(seven.is_absolute() and seven.is_file(), "Install 7-Zip under Program Files to inspect NSIS")
-    program = read_member([seven, "x", "-tnsis", "-so", "--", path, "thousandponds.exe"],
-                          2 * MAX_INSTALLER)
+    extract = [seven, "x", "-tnsis", "-so", "--", path]
+    program = read_member([*extract, "thousandponds.exe"], 2 * MAX_INSTALLER)
     check_program(program, keys, local_fixture=local_fixture)
+    check_codex(extract, windows=True)
     # GetFileVersionInfoW reads metadata without loading executable code.
     # Use a fixed filename in our new staging directory, outside the output.
     desktop = path.parent.parent / "desktop.exe"
@@ -245,9 +270,10 @@ def check_appimage(path, version, keys, *, local_fixture=False):
             "Expected the AppImage configuration with signed versions and downgrades disabled")
     tool = shutil.which("unsquashfs")
     require(tool and Path(tool).is_absolute(), "Install squashfs-tools to inspect the AppImage")
-    program = read_member([tool, "-cat", "-no-wildcards", "-offset", str(offset), path,
-                           "usr/bin/thousandponds"], MAX_APPIMAGE)
+    extract = [tool, "-cat", "-no-wildcards", "-offset", str(offset), path]
+    program = read_member([*extract, "usr/bin/thousandponds"], MAX_APPIMAGE)
     check_appimage_program(program, version, keys, local_fixture=local_fixture)
+    check_codex(extract, windows=False)
 
 
 # The pinned Tauri CLI signs only. Use Node's built-in Ed25519 verifier with

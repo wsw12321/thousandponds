@@ -9,6 +9,8 @@ on:
       - scripts/preview_common.py
       - scripts/preview_keys.json
       - scripts/prepare_release.py
+      - scripts/prepare_codex.py
+      - scripts/codex.json
       - release-notes/0.1.1-preview.1.md
       - desktop/**
       - crates/**
