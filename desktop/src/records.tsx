@@ -4,6 +4,7 @@ import {
   type Task,
   type ID,
   describe,
+  phases,
   states,
   memoryStates,
   dateTime,
@@ -176,13 +177,12 @@ function TaskBranch({ task, selected, change }: { task: Task; selected: ID; chan
 }
 
 function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
-  const { snapshot, active, who, go, show, busy } = useApp()
+  const { snapshot, who, go, show, busy } = useApp()
   const service = snapshot.services.find((s) => s.id === t.serviceId)
   const events = snapshot.events.filter((e) => e.taskId === t.id)
   let root = t
   const byId = new Map(snapshot.tasks.map((task) => [task.id, task]))
   while (root.parentId && byId.has(root.parentId)) root = byId.get(root.parentId)!
-  const canOpen = t.sessionId && active.some((a) => a.id === t.assistantId)
   const related = snapshot.tasks.some((task) => task.parentId === root.id)
   return (
     <div className="panel task-info">
@@ -226,7 +226,7 @@ function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
             取消任务
           </button>
         )}
-        {canOpen && (
+        {t.sessionId && (
           <Jump onClick={() => go({ name: 'assistant', id: t.assistantId, session: t.sessionId })}>
             打开会话
           </Jump>
@@ -236,7 +236,13 @@ function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
         <dt>执行助手</dt>
         <dd>{who(t.assistantId)}</dd>
         <dt>发起者</dt>
-        <dd>{who(t.initiatorId)}</dd>
+        <dd>{t.initiatorId && '助手 · '}{who(t.initiatorId)}</dd>
+        {t.phase !== 'standard' && (
+          <>
+            <dt>递归委派</dt>
+            <dd>{phases[t.phase]}</dd>
+          </>
+        )}
         <dt>任务编号</dt>
         <dd>{t.id}</dd>
         {t.parentId && (

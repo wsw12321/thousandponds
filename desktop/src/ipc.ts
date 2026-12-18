@@ -49,7 +49,15 @@ export type Command =
   | { op: 'delete_provider'; id: ID }
   | ({ op: 'bind_provider'; assistantId: ID } & Binding)
   | { op: 'bind_service'; assistantId: ID; serviceId: ID | null }
-  | { op: 'submit'; assistantId: ID; serviceId: ID; authorized: true; sessionId: ID | null; prompt: string }
+  | {
+      op: 'submit'
+      assistantId: ID
+      serviceId: ID
+      authorized: true
+      sessionId: ID | null
+      prompt: string
+      recursive?: boolean
+    }
   | {
       op: 'submit_cli'
       assistantId: ID
@@ -108,6 +116,7 @@ export type Snapshot = {
     sessionId: ID | null
     serviceId: ID | null
     backend: 'responses' | Cli
+    phase: 'standard' | 'planning' | 'leaf' | 'summarizing'
     prompt: string
     status: 'queued' | 'running' | 'waiting' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
     result: string | null
@@ -156,6 +165,12 @@ export const states = {
   failed: '失败',
   cancelled: '已取消',
   interrupted: '已中断',
+}
+export const phases = {
+  standard: '普通任务',
+  planning: '评估拆分',
+  leaf: '叶子执行',
+  summarizing: '协调汇总',
 }
 export const memoryStates = { pending: '待确认', retained: '已保留', retired: '已弃用' }
 export const unfinished = (task: Task) =>
