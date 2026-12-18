@@ -1,0 +1,31 @@
+name: Native preview rehearsal
+on:
+  push:
+    branches: [feat/preview-release-signing]
+    paths:
+      - .github/workflows/preview-platform.yml
+      - .github/workflows/preview-rehearsal.yml
+      - scripts/preview_build.py
+      - scripts/preview_common.py
+      - scripts/preview_keys.json
+      - scripts/prepare_release.py
+      - release-notes/0.1.1-preview.1.md
+      - desktop/**
+      - crates/**
+      - Cargo.*
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.repository == 'wsw12321/thousandponds' && github.event.repository.private == false
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows, linux]
+    uses: ./.github/workflows/preview-platform.yml
+    with:
+      version: 0.1.1-preview.1
+      platform: ${{ matrix.platform }}
+      stage: false
