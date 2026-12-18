@@ -156,10 +156,14 @@ jobs:
           def inspect(r,t,selected,files):
               check(r['tag_name']==t and r['prerelease'] and r['target_commitish']==source,t+' metadata')
               check(sorted(a['name'] for a in r['assets'])==sorted(selected),t+' assets')
+              location=t
+              if r['draft']:
+                  location=r['html_url'].rsplit('/',1)[-1]
+                  check(location==t or re.fullmatch('untagged-[a-f0-9]+',location),'temporary draft location')
               for a in r['assets']:
                   n=a['name']
                   check(a['state']=='uploaded' and a['size']==len(files[n]) and
-                        a['browser_download_url']==base+t+'/'+n,t+' '+n)
+                        a['browser_download_url']==base+location+'/'+n,t+' '+n)
                   if a.get('digest'):
                       check(a['digest']=='sha256:'+sha(files[n]),n+' remote checksum')
                   else:
