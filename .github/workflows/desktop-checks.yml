@@ -1,0 +1,73 @@
+name: Desktop checks
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/desktop-checks.yml
+      - Cargo.*
+      - crates/**
+      - desktop/**
+      - scripts/prepare_codex.py
+      - scripts/codex.json
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    if: github.repository == 'wsw12321/thousandponds' && github.event.repository.private == false
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUSTUP_TOOLCHAIN: '1.100.1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.13.17'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libwebkit2gtk-4.1-dev \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Install native Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Install locked UI dependencies
+        working-directory: desktop
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Build UI and verify pinned Codex
+        working-directory: desktop
+        run: npm run build:desktop
+      - name: Test workspace
+        run: cargo test --locked --workspace
+      - name: Build desktop executable
+        run: cargo build --locked --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Verify both Codex sources with loopback providers
+        if: runner.os == 'Linux'
+        env:
+          PONDS_CODEX_TEST_BINARY: ${{ github.workspace }}/desktop/src-tauri/codex-agent/codex
+          PONDS_TEST_CODEX: ${{ github.workspace }}/desktop/src-tauri/codex-agent/codex
+        run: |
+          cargo test --locked -p thousandponds-runtime --lib agent::tests:: -- --ignored --test-threads=1
+          cargo test --locked -p thousandponds-runtime --lib cli::tests::codex_sources_and_one_time_authorization -- --ignored --exact
+      - name: Test desktop UI against the isolated Rust fixture
+        if: runner.os == 'Linux'
+        working-directory: desktop
+        run: CHROMIUM_PATH="$(command -v google-chrome)" npm run test:ui
