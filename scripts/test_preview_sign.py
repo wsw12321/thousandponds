@@ -103,6 +103,9 @@ class Preview(unittest.TestCase):
             text = text.replace(fingerprint, hashlib.sha256(raw[10:]).hexdigest())
         script.write_text(text, encoding="utf-8")
         (script.parent / "preview_keys.json").write_bytes(release.encode(pubs))
+        second = "0.1.1-preview.2"
+        (src / "release-notes" / (second + ".md")).write_text(
+            f"# 千潭阁 {second}\n\n- 验证升级后预览渠道和助手记录仍然保留。\n", encoding="utf-8")
         env = release.tool_env()
         for args in (["init", "-q"], ["add", "."], ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                                                   "commit", "-qm", "Disposable signer fixture"]):
@@ -111,22 +114,32 @@ class Preview(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("fixture_common", script)
         policy = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(policy)
-        for target in policy.PLATFORMS:
-            receipt = policy.receipt(self.inputs / target / (target + ".bin"), target, VERSION, sha)
-            env[target.upper() + "_RECEIPT"] = release.encode(receipt).decode()
         env.update(GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="workflow_dispatch",
                    GITHUB_REPOSITORY_ID="1500988729", GITHUB_REF="refs/heads/main",
                    GITHUB_RUN_ATTEMPT="1", GITHUB_SHA=sha, PREVIEW_APPROVED="true")
         creds = {release.KEY: secret, release.PASSWORD: "local-fixture-only"}
-        for op, extra, expected in [
-                ("sign", {**creds, "GITHUB_REF": "refs/heads/other"}, 1),
-                ("sign", creds, 0), ("verify", creds, 1), ("verify", {}, 0)]:
-            cmd = [sys.executable, "-IB", "scripts/preview_sign.py", op, "--input", self.inputs,
-                   "--output", self.output, "--version", VERSION, "--tool", TOOL, "--source", sha]
-            result = subprocess.run(cmd, cwd=src, env={**env, **extra}, capture_output=True, timeout=60)
-            for sensitive in creds.values():
-                self.assertNotIn(sensitive.encode(), result.stdout + result.stderr)
-            self.assertEqual(result.returncode, expected, op)
+        for version in (VERSION, second):
+            for target in policy.PLATFORMS:
+                package = self.inputs / target / (target + ".bin")
+                with package.open("ab") as f:
+                    f.write(version.encode())
+                receipt = policy.receipt(package, target, version, sha)
+                env[target.upper() + "_RECEIPT"] = release.encode(receipt).decode()
+            for op, extra, expected in [
+                    ("sign", {**creds, "GITHUB_REF": "refs/heads/other"}, 1),
+                    ("sign", creds, 0), ("verify", creds, 1), ("verify", {}, 0)]:
+                cmd = [sys.executable, "-IB", "scripts/preview_sign.py", op, "--input", self.inputs,
+                       "--output", self.root / version, "--version", version, "--tool", TOOL, "--source", sha]
+                result = subprocess.run(cmd, cwd=src, env={**env, **extra}, capture_output=True, timeout=60)
+                for sensitive in creds.values():
+                    self.assertFalse(sensitive.encode() in result.stdout + result.stderr)
+                self.assertEqual(result.returncode, expected, op)
+        first = c.strict_json((self.root / VERSION / "SOURCE.json").read_bytes())
+        last = c.strict_json((self.root / second / "SOURCE.json").read_bytes())
+        for target in c.PLATFORMS:
+            self.assertEqual(first[target]["keys_sha256"], last[target]["keys_sha256"])
+            self.assertNotEqual(first[target]["notes_sha256"], last[target]["notes_sha256"])
+            self.assertNotEqual(first[target]["sha256"], last[target]["sha256"])
 
     @unittest.skipUnless(TOOL, "Pass --tool to exercise the real pinned signer")
     def test_temporary_keys_end_to_end(self):
