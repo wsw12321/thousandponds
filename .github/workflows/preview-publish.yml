@@ -1,0 +1,101 @@
+name: Publish a signed preview
+run-name: Publish preview from signing run ${{ inputs.signing_run_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      signing_run_id:
+        description: Numeric ID at the end of the successful Prepare a signed preview run URL
+        type: string
+        required: true
+  # A caller must itself be dispatched manually on main with the same explicit ID.
+  workflow_call:
+    inputs:
+      signing_run_id:
+        type: string
+        required: true
+
+permissions: {}
+concurrency:
+  group: publish-verified-preview
+  cancel-in-progress: false
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run_id: ${{ steps.check.outputs.run_id }}
+      version: ${{ steps.check.outputs.version }}
+      artifact_id: ${{ steps.check.outputs.artifact_id }}
+      artifact_digest: ${{ steps.check.outputs.artifact_digest }}
+    steps:
+      - name: Require an explicit first dispatch from the public repository's main branch
+        env:
+          MANUAL: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.signing_run_id == inputs.signing_run_id }}
+          TRUSTED: ${{ github.repository == 'wsw12321/thousandponds' && github.repository_id == '1500988729' && github.event.repository.private == false }}
+        run: |
+          test "$MANUAL" = true
+          test "$TRUSTED" = true
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: &checkout
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/prepare_release.py
+            /scripts/preview_common.py
+            /scripts/preview_gate.py
+            /scripts/preview_keys.json
+            /scripts/preview_sign.py
+            /scripts/preview_tool.py
+            /scripts/preview_source.py
+            /scripts/preview_download.py
+            /scripts/preview_publish.py
+            /desktop/package-lock.json
+            /release-notes/*.md
+      - name: Check the signing run, protected approval, main, notes and three artifacts
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_RUN_ID: ${{ inputs.signing_run_id }}
+        run: python3 -IB scripts/preview_source.py
+
+  publish:
+    needs: source
+    name: Verify and publish ${{ needs.source.outputs.version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: *checkout
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - name: Pin the verification tool without signing credentials
+        run: python3 -IB scripts/preview_tool.py install "$RUNNER_TEMP/verify-tool"
+      - name: Fetch only the approved archive by ID, without extracting it
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.source.outputs.run_id }}
+          artifact-ids: ${{ needs.source.outputs.artifact_id }}
+          digest-mismatch: error
+          skip-decompress: true
+          path: ${{ runner.temp }}/archive
+      - name: Verify the signed files, publish the prerelease and switch the preview channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_RUN_ID: ${{ needs.source.outputs.run_id }}
+          EXPECTED_ARTIFACT_ID: ${{ needs.source.outputs.artifact_id }}
+          EXPECTED_DIGEST: ${{ needs.source.outputs.artifact_digest }}
+        run: python3 -IB scripts/preview_publish.py

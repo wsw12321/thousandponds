@@ -50,18 +50,28 @@ def assets(version):
         yield platform, target, kind, f"ThousandPonds_{version}{suffix}", limit
 
 
+def limits(version):
+    """Exact flat archive layout for a two-platform preview."""
+    sizes = {"RELEASE_NOTES.md": release.MAX_NOTES, "SOURCE.json": 4096,
+             "SHA256SUMS": 4096, "SHA256SUMS.sig": 4096}
+    for _, target, _, filename, limit in assets(version):
+        sizes[filename] = limit
+        sizes[filename + ".sig"] = 4096
+        sizes[target + ".json"] = 64 * 1024
+    return sizes
+
+
 def checksums(folder, names):
     return "".join(f"{sha(folder / name)}  {name}\n" for name in sorted(names)).encode("ascii")
 
 
 def verify(folder, version, source, receipts):
     """Reconstruct and check all externally visible files from trusted input, never execute them."""
-    names = {"RELEASE_NOTES.md", "SOURCE.json"}
-    for _, target, _, filename, _ in assets(version):
-        names.update([filename, filename + ".sig", target + ".json"])
-    exact(folder, names | {"SHA256SUMS", "SHA256SUMS.sig"})
-    require(all(not p.is_symlink() and p.is_file() and p.stat().st_nlink == 1 for p in folder.iterdir()),
-            "Unexpected staging file type")
+    sizes = limits(version)
+    exact(folder, sizes)
+    require(all(not p.is_symlink() and p.is_file() and p.stat().st_nlink == 1
+                and 0 < p.stat().st_size <= sizes[p.name] for p in folder.iterdir()),
+            "Unexpected staging file type or size")
     notes = release.read_notes(version, "preview")
     pub = common.keys()["preview"]
     require((folder / "RELEASE_NOTES.md").read_bytes() == notes.encode()
@@ -89,6 +99,7 @@ def verify(folder, version, source, receipts):
             temp.write_bytes(payload)
             release.verify_signature(temp, version, pub, envelope["signature"])
     sums = folder / "SHA256SUMS"
+    names = sizes.keys() - {"SHA256SUMS", "SHA256SUMS.sig"}
     require(sums.read_bytes() == checksums(folder, names), "Bad checksum list")
     release.verify_signature(sums, version, pub, (folder / "SHA256SUMS.sig").read_text("ascii").strip())
 
