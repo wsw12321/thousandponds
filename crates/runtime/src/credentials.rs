@@ -1,0 +1,231 @@
+//! The host supplies a new key for each service version. Only the opaque
+//! reference enters SQLite, including when several assistants share a version.
+use crate::responses::validate_service;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+const UNAVAILABLE: &str = "系统凭证库不可用，请检查钥匙串和访问授权";
+const INVALID: &str = "服务配置与凭证不匹配，请重新配置";
+
+/// No Clone, Debug, Display or serialization: never put the key in an IPC reply.
+pub struct ApiKey {
+    secret: Zeroizing<String>,
+    destination: Option<(String, String)>,
+}
+
+impl ApiKey {
+    pub fn new(value: String) -> Result<Self, String> {
+        let value = Zeroizing::new(value);
+        if value.is_empty() || value.len() > 4096 || !value.bytes().all(|c| c.is_ascii_graphic()) {
+            return Err("请输入有效的 API Key，不含空格或换行".into());
+        }
+        Ok(Self {
+            secret: value,
+            destination: None,
+        })
+    }
+
+    pub(crate) fn expose(&self) -> &str {
+        &self.secret
+    }
+
+    pub(crate) fn check_destination(&self, url: &str, model: &str) -> Result<(), String> {
+        let canonical = validate_service(url, model)?;
+        let mismatch = self
+            .destination
+            .as_ref()
+            .is_some_and(|(saved_url, saved_model)| saved_url != url || saved_model != model);
+        if mismatch
+            || canonical != url
+            || url.contains(self.expose())
+            || model.contains(self.expose())
+        {
+            return Err(INVALID.into());
+        }
+        Ok(())
+    }
+}
+
+pub trait Vault: Send + Sync {
+    fn supported(&self) -> bool;
+    fn save(&self, url: &str, model: &str, key: ApiKey) -> Result<String, String>;
+    fn read(&self, credential_ref: &str, url: &str, model: &str) -> Result<ApiKey, String>;
+    fn delete(&self, credential_ref: &str) -> Result<(), String>;
+}
+
+pub struct Keychain;
+
+fn check_reference(reference: &str) -> Result<(), String> {
+    let id = Uuid::parse_str(reference).map_err(|_| INVALID.to_owned())?;
+    if id.get_version_num() != 4 || id.to_string() != reference {
+        return Err(INVALID.into());
+    }
+    Ok(())
+}
+
+// All three fields reject NUL. Keep the destination inside Keychain so a changed
+// SQLite URL cannot redirect a key, even if the credential reference is intact.
+fn seal(url: &str, model: &str, key: &ApiKey) -> Result<Zeroizing<Vec<u8>>, String> {
+    key.check_destination(url, model)?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(
+        url.len() + model.len() + key.expose().len() + 2,
+    ));
+    bytes.extend_from_slice(url.as_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(model.as_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(key.expose().as_bytes());
+    Ok(bytes)
+}
+
+fn unseal(bytes: &[u8], url: &str, model: &str) -> Result<ApiKey, String> {
+    let mut fields = std::str::from_utf8(bytes)
+        .map_err(|_| INVALID.to_owned())?
+        .splitn(3, '\0');
+    if fields.next() != Some(url) || fields.next() != Some(model) {
+        return Err(INVALID.into());
+    }
+    let mut key = ApiKey::new(fields.next().ok_or(INVALID)?.to_owned())?;
+    key.destination = Some((url.to_owned(), model.to_owned()));
+    key.check_destination(url, model)?;
+    Ok(key)
+}
+
+impl Vault for Keychain {
+    fn supported(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
+
+    fn save(&self, url: &str, model: &str, key: ApiKey) -> Result<String, String> {
+        let value = seal(url, model, &key)?;
+        let reference = Uuid::new_v4().to_string();
+        platform::set(&reference, &value)?;
+        Ok(reference)
+    }
+
+    fn read(&self, reference: &str, url: &str, model: &str) -> Result<ApiKey, String> {
+        check_reference(reference)?;
+        let bytes = Zeroizing::new(platform::get(reference)?);
+        unseal(&bytes, url, model)
+    }
+
+    fn delete(&self, reference: &str) -> Result<(), String> {
+        check_reference(reference)?;
+        platform::delete(reference)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::UNAVAILABLE;
+    use security_framework::passwords::{self, PasswordOptions};
+
+    const SERVICE: &str = "thousandponds.responses.v1";
+    const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+
+    pub fn set(reference: &str, value: &[u8]) -> Result<(), String> {
+        passwords::set_generic_password(SERVICE, reference, value).map_err(|_| UNAVAILABLE.into())
+    }
+
+    pub fn get(reference: &str) -> Result<Vec<u8>, String> {
+        passwords::generic_password(PasswordOptions::new_generic_password(SERVICE, reference))
+            .map_err(|_| UNAVAILABLE.into())
+    }
+
+    pub fn delete(reference: &str) -> Result<(), String> {
+        match passwords::delete_generic_password(SERVICE, reference) {
+            Ok(()) => Ok(()),
+            // A previous cleanup may have finished before SQLite was updated.
+            Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(()),
+            Err(_) => Err(UNAVAILABLE.into()),
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod platform {
+    use super::UNAVAILABLE;
+
+    pub fn set(_: &str, _: &[u8]) -> Result<(), String> {
+        Err(UNAVAILABLE.into())
+    }
+    pub fn get(_: &str) -> Result<Vec<u8>, String> {
+        Err(UNAVAILABLE.into())
+    }
+    pub fn delete(_: &str) -> Result<(), String> {
+        Err(UNAVAILABLE.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const URL: &str = "https://example.invalid/v1/responses";
+    const SECRET: &str = "fixture-private-value";
+
+    #[test]
+    fn key_is_bound_to_exact_endpoint_and_model() {
+        let key = ApiKey::new(SECRET.into()).unwrap();
+        let bytes = seal(URL, "model", &key).unwrap();
+        let scoped = unseal(&bytes, URL, "model").unwrap();
+        assert!(scoped.expose() == SECRET);
+        assert!(scoped.check_destination(URL, "other").is_err());
+        assert!(
+            scoped
+                .check_destination("https://other.invalid/", "model")
+                .is_err()
+        );
+        for (url, model) in [
+            (URL, "other"),
+            ("https://other.invalid/v1/responses", "model"),
+            ("https://example.invalid/v2/responses", "model"),
+        ] {
+            assert!(matches!(unseal(&bytes,url,model), Err(e) if !e.contains(SECRET)));
+        }
+        assert!(seal(&format!("{URL}/{SECRET}"), "model", &key).is_err());
+        assert!(seal(URL, SECRET, &key).is_err());
+        assert!(unseal(&bytes[..4], URL, "model").is_err());
+        assert!(unseal(&[255], URL, "model").is_err());
+    }
+
+    #[test]
+    fn invalid_secrets_and_references_fail_without_reflection() {
+        for s in ["", "a b", "a\rb", "a\nb", "a\0b", "密钥", &"a".repeat(4097)] {
+            assert!(ApiKey::new(s.into()).is_err());
+        }
+        assert!(check_reference(&Uuid::new_v4().to_string()).is_ok());
+        for reference in ["", "123", SECRET, "00000000-0000-0000-0000-000000000000"] {
+            assert!(matches!(check_reference(reference),Err(e) if !e.contains(SECRET)));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires permission to create and delete a synthetic Keychain entry"]
+    fn native_keychain_round_trip() {
+        struct Entry(String);
+        impl Drop for Entry {
+            fn drop(&mut self) {
+                let _ = Keychain.delete(&self.0);
+            }
+        }
+        let key = ApiKey::new(SECRET.into()).unwrap();
+        let entry = Entry(Keychain.save(URL, "fixture", key).unwrap());
+        assert!(matches!(Keychain.read(&entry.0,URL,"fixture"),Ok(k) if k.expose()==SECRET));
+        assert!(Keychain.read(&entry.0, URL, "different").is_err());
+        Keychain.delete(&entry.0).unwrap();
+        assert!(Keychain.read(&entry.0, URL, "fixture").is_err());
+        Keychain.delete(&entry.0).unwrap();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn unsupported_platform_never_uses_a_plaintext_or_mock_fallback() {
+        assert!(!Keychain.supported());
+        let key = ApiKey::new(SECRET.into()).unwrap();
+        assert_eq!(Keychain.save(URL, "model", key).unwrap_err(), UNAVAILABLE);
+        let reference = Uuid::new_v4().to_string();
+        assert!(matches!(Keychain.read(&reference,URL,"model"),Err(e) if e==UNAVAILABLE));
+        assert_eq!(Keychain.delete(&reference).unwrap_err(), UNAVAILABLE);
+    }
+}

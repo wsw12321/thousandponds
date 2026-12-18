@@ -1,0 +1,125 @@
+export type ID = string
+export type Cli = 'codex' | 'claude' | 'opencode'
+export type ConnectionMode = 'login' | 'api'
+export type Command =
+  | { op: 'snapshot' }
+  | { op: 'open_interactive'; backend: Cli; mode: ConnectionMode; authorized: true }
+  | { op: 'create_assistant'; parentId: ID | null; name: string; deletable: boolean }
+  | { op: 'set_deletable'; id: ID; deletable: boolean }
+  | { op: 'delete_assistant'; id: ID }
+  | { op: 'configure'; assistantId: ID; url: string; model: string; apiKey: string; allowDelegation: boolean }
+  | { op: 'bind_service'; assistantId: ID; serviceId: ID | null }
+  | { op: 'submit'; assistantId: ID; serviceId: ID; authorized: true; sessionId: ID | null; prompt: string }
+  | {
+      op: 'submit_cli'
+      assistantId: ID
+      backend: Cli
+      model: string
+      prompt: string
+      apiKey: string
+      authorized: true
+    }
+  | { op: 'cancel'; taskId: ID }
+  | { op: 'retry'; taskId: ID }
+  | { op: 'add_memory'; assistantId: ID; body: string }
+  | { op: 'review_memory'; id: ID; state: 'retained' | 'retired' }
+  | { op: 'delete_memory'; id: ID }
+  | { op: 'set_autostart'; enabled: boolean }
+
+export type Reply =
+  | { ok: true; snapshot: Snapshot } // 仅 snapshot
+  | { ok: true; id: ID | null } // 写操作返回新建 ID，其他 null
+  | { ok: false; error: string } // 可读中文。IPC 连接中断也可能 reject，不自动补发写操作
+
+export type Snapshot = {
+  assistants: {
+    id: ID
+    rootId: ID
+    parentId: ID | null
+    creatorId: ID | null
+    name: string
+    deletable: boolean
+    serviceId: ID | null
+    createdAt: number
+    deletedAt: number | null
+  }[]
+  services: {
+    id: ID
+    rootId: ID
+    url: string
+    model: string
+    allowDelegation: boolean
+    configured: boolean
+    createdAt: number
+  }[]
+  sessions: { id: ID; assistantId: ID; serviceId: ID; createdAt: number }[]
+  tasks: {
+    id: ID
+    rootId: ID
+    assistantId: ID
+    initiatorId: ID | null
+    parentId: ID | null
+    sessionId: ID | null
+    serviceId: ID | null
+    backend: 'responses' | Cli
+    prompt: string
+    status: 'queued' | 'running' | 'waiting' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
+    result: string | null
+    createdAt: number
+    updatedAt: number
+  }[]
+  memories: {
+    id: ID
+    assistantId: ID
+    taskId: ID | null
+    body: string
+    state: 'pending' | 'retained' | 'retired'
+    createdAt: number
+    confirmedAt: number | null
+  }[]
+  events: { seq: number; taskId: ID; assistantId: ID; kind: string; detail: string; createdAt: number }[]
+  workerRunning: boolean
+  autostart: boolean | null // null 表示不可查询
+  keychainSupported: boolean // 平台支持，锁定或授权失败在实际配置/执行时报错
+}
+
+export type Assistant = Snapshot['assistants'][number]
+export type Service = Snapshot['services'][number]
+export type Memory = Snapshot['memories'][number]
+export type Task = Snapshot['tasks'][number]
+export type Write = Exclude<Command, { op: 'snapshot' }>
+
+export const clients = {
+  codex: { name: 'Codex', protocol: 'Responses' },
+  claude: { name: 'Claude Code', protocol: 'Messages' },
+  opencode: { name: 'OpenCode', protocol: 'Chat Completions' },
+} satisfies Record<Cli, { name: string; protocol: string }>
+export const tools = {
+  responses: 'Responses',
+  codex: clients.codex.name + ' CLI',
+  claude: clients.claude.name + ' CLI',
+  opencode: clients.opencode.name + ' CLI',
+}
+export const states = {
+  queued: '排队中',
+  running: '执行中',
+  waiting: '等待下级',
+  succeeded: '已完成',
+  failed: '失败',
+  cancelled: '已取消',
+  interrupted: '已中断',
+}
+export const memoryStates = { pending: '待确认', retained: '已保留', retired: '已弃用' }
+export const unfinished = (task: Task) =>
+  ['queued', 'running', 'waiting', 'interrupted'].includes(task.status)
+export const dateTime = (ms: number) =>
+  new Intl.DateTimeFormat('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(ms)
+export const shortId = (id: ID) => id.slice(-8)
+export const describe = (a: Assistant) =>
+  `${a.name}${a.deletedAt !== null ? '（已删除）' : ''} · ${shortId(a.id)}`

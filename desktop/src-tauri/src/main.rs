@@ -1,0 +1,252 @@
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tauri::{
+    AppHandle, Manager, RunEvent, WebviewWindowBuilder, WindowEvent,
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
+    webview::NewWindowResponse,
+};
+use tauri_plugin_autostart::ManagerExt;
+use thousandponds_runtime::app::{Autostart, Desktop};
+
+mod terminal;
+
+struct Login(AppHandle);
+
+impl Autostart for Login {
+    fn enabled(&self) -> Option<bool> {
+        self.0.autolaunch().is_enabled().ok()
+    }
+
+    fn set_enabled(&self, enabled: bool) -> Result<(), String> {
+        let manager = self.0.autolaunch();
+        let result = if enabled {
+            manager.enable()
+        } else {
+            manager.disable()
+        };
+        if result.is_err() || self.enabled() != Some(enabled) {
+            return Err("无法更改登录启动，请检查系统登录项设置。".into());
+        }
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn dispatch<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    request: Value,
+    desktop: tauri::State<'_, Arc<Desktop>>,
+) -> Result<Value, ()> {
+    let host = desktop.inner().clone();
+    Ok(tauri::async_runtime::spawn_blocking(move || {
+        if request["op"] == "open_interactive" {
+            return match terminal::open(&app, request) {
+                Ok(()) => json!({"ok": true, "id": null}),
+                Err(error) => json!({"ok": false, "error": error}),
+            };
+        }
+        host.dispatch(request)
+    })
+    .await
+    .unwrap_or_else(|_| json!({"ok": false, "error": "本地服务未能完成操作，请刷新检查。"})))
+}
+
+fn show(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn local_document(url: &tauri::Url) -> bool {
+    url.scheme() == "tauri"
+        && url.host_str() == Some("localhost")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.path(), "/" | "/index.html")
+}
+
+fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let data = app.path().app_local_data_dir()?.join("local-v1");
+    let host = Desktop::open(&data, Login(app.handle().clone()))?;
+    app.manage(Arc::new(host));
+
+    let open = MenuItem::with_id(app, "open", "打开千潭阁", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出并停止待命", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &quit])?;
+    TrayIconBuilder::new()
+        .icon(app.default_window_icon().ok_or("缺少应用图标")?.clone())
+        .tooltip("千潭阁")
+        .menu(&menu)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .build(app)?;
+
+    let config = &app.config().app.windows[0];
+    WebviewWindowBuilder::from_config(app, config)?
+        .on_navigation(local_document)
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .visible(!std::env::args_os().any(|arg| arg == "--background"))
+        .build()?;
+    Ok(())
+}
+
+fn main() {
+    // Child terminals never initialize the GUI, single-instance plugin, database or worker.
+    if let Some(status) = terminal::run_helper(std::env::args_os().skip(1).collect()) {
+        std::process::exit(status);
+    }
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .app_name("com.water555.thousandponds")
+                .arg("--background")
+                .build(),
+        )
+        .invoke_handler(tauri::generate_handler![dispatch])
+        .setup(setup)
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .build(tauri::generate_context!())
+        .unwrap_or_else(|err| {
+            eprintln!("千潭阁启动失败，{err}");
+            std::process::exit(1);
+        });
+
+    app.run(|handle, event| match event {
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => show(handle),
+        RunEvent::Exit => {
+            if let Some(host) = handle.try_state::<Arc<Desktop>>() {
+                host.shutdown();
+            }
+        }
+        _ => {}
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tauri::{
+        ipc::{CallbackFn, InvokeBody},
+        test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder},
+        webview::InvokeRequest,
+    };
+
+    struct NoLogin;
+
+    impl Autostart for NoLogin {
+        fn enabled(&self) -> Option<bool> {
+            None
+        }
+        fn set_enabled(&self, _: bool) -> Result<(), String> {
+            Err("测试不更改登录项".into())
+        }
+    }
+
+    #[test]
+    fn allow_only_packaged_main_document() {
+        assert!(local_document(&"tauri://localhost/".parse().unwrap()));
+        for url in [
+            "https://example.org",
+            "http://127.0.0.1:1420/",
+            "tauri://localhost:1234/",
+            "tauri://localhost.example.org/",
+            "tauri://localhost/other.html",
+            "file:///tmp/local.html",
+            "data:text/html,hello",
+        ] {
+            assert!(!local_document(&url.parse().unwrap()), "{url}");
+        }
+    }
+
+    fn invoke(
+        view: &tauri::WebviewWindow<MockRuntime>,
+        url: &str,
+        cmd: &str,
+        request: Value,
+    ) -> Result<Value, Value> {
+        get_ipc_response(
+            view,
+            InvokeRequest {
+                cmd: cmd.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: url.parse().unwrap(),
+                body: InvokeBody::Json(json!({"request": request})),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.into(),
+            },
+        )
+        .map(|body| body.deserialize().unwrap())
+    }
+
+    #[test]
+    fn packaged_capability_allows_only_the_main_window_to_dispatch() {
+        let data = tempfile::tempdir().unwrap();
+        let host = Arc::new(Desktop::open(&data.path().join("private"), NoLogin).unwrap());
+        let app = mock_builder()
+            .manage(host.clone())
+            .plugin(tauri_plugin_dialog::init())
+            .plugin(
+                tauri_plugin_autostart::Builder::new()
+                    .app_name("com.water555.test")
+                    .build(),
+            )
+            .invoke_handler(tauri::generate_handler![dispatch])
+            .build(tauri::generate_context!())
+            .unwrap();
+        let window = |label| {
+            WebviewWindowBuilder::new(&app, label, Default::default())
+                .data_directory(data.path().join("webview"))
+                .build()
+                .unwrap()
+        };
+        let main = window("main");
+        let other = window("other");
+        let create =
+            json!({"op":"create_assistant","name":"源泉","parentId":null,"deletable":false});
+        let local = "tauri://localhost/";
+        assert!(invoke(&other, local, "dispatch", create.clone()).is_err());
+        assert!(invoke(&main, "https://example.org/", "dispatch", create.clone()).is_err());
+        assert!(invoke(&main, local, "plugin:autostart|is_enabled", Value::Null).is_err());
+        let denied = invoke(&main, local, "plugin:dialog|open", Value::Null).unwrap_err();
+        assert!(denied.to_string().contains("not allowed"), "{denied}");
+        let unauthorized =
+            json!({"op":"open_interactive","backend":"codex","mode":"api","authorized":false});
+        assert!(invoke(&other, local, "dispatch", unauthorized.clone()).is_err());
+        assert!(
+            invoke(
+                &main,
+                "https://example.org/",
+                "dispatch",
+                unauthorized.clone()
+            )
+            .is_err()
+        );
+        let refused = invoke(&main, local, "dispatch", unauthorized).unwrap();
+        assert_eq!(refused["ok"], false);
+        assert!(refused["error"].is_string());
+        let saved = invoke(&main, local, "dispatch", create).unwrap();
+        assert_eq!(saved["ok"], true);
+        let response = invoke(&main, local, "dispatch", json!({"op":"snapshot"})).unwrap();
+        let snapshot = &response["snapshot"];
+        assert_eq!(snapshot["assistants"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["assistants"][0]["id"], saved["id"]);
+        assert_eq!(snapshot["workerRunning"], true);
+        host.shutdown();
+    }
+}

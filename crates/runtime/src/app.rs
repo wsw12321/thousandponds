@@ -1,0 +1,449 @@
+//! Owner-only desktop operations. Assistant tool calls never enter this module.
+
+use std::{
+    fs::{self, File},
+    path::Path,
+    sync::Arc,
+};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use thousandponds_core::{Backend, MemoryState, Store};
+use zeroize::Zeroize;
+
+use crate::{
+    cli::{self, CliGrants},
+    credentials::{ApiKey, Keychain, Vault},
+    responses::validate_service,
+    worker::{Runtime, Worker},
+};
+
+const INVALID: &str = "操作或输入无效，请检查后重试。";
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "op",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum Request {
+    Snapshot {},
+    CreateAssistant {
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        parent_id: Option<String>,
+        name: String,
+        deletable: bool,
+    },
+    SetDeletable {
+        id: String,
+        deletable: bool,
+    },
+    DeleteAssistant {
+        id: String,
+    },
+    Configure {
+        assistant_id: String,
+        url: String,
+        model: String,
+        api_key: String,
+        allow_delegation: bool,
+    },
+    BindService {
+        assistant_id: String,
+        // An omitted ID must never accidentally unbind a service.
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        service_id: Option<String>,
+    },
+    Submit {
+        assistant_id: String,
+        service_id: String,
+        authorized: bool,
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        session_id: Option<String>,
+        prompt: String,
+    },
+    SubmitCli {
+        assistant_id: String,
+        backend: Backend,
+        model: String,
+        prompt: String,
+        api_key: String,
+        authorized: bool,
+    },
+    Cancel {
+        task_id: String,
+    },
+    Retry {
+        task_id: String,
+    },
+    AddMemory {
+        assistant_id: String,
+        body: String,
+    },
+    ReviewMemory {
+        id: String,
+        state: MemoryState,
+    },
+    DeleteMemory {
+        id: String,
+    },
+    SetAutostart {
+        enabled: bool,
+    },
+}
+
+pub trait Autostart: Send + Sync {
+    fn enabled(&self) -> Option<bool>;
+    fn set_enabled(&self, enabled: bool) -> Result<(), String>;
+}
+
+/// The native host and the isolated UI test process share the same owner checks.
+pub trait CliSubmission: Send + Sync {
+    fn submit(
+        &self,
+        store: &Store,
+        assistant: &str,
+        backend: Backend,
+        model: &str,
+        prompt: &str,
+        key: String,
+    ) -> Result<String, String>;
+    fn revoke(&self, task: &str);
+}
+
+impl CliSubmission for CliGrants {
+    fn submit(
+        &self,
+        store: &Store,
+        assistant: &str,
+        backend: Backend,
+        model: &str,
+        prompt: &str,
+        key: String,
+    ) -> Result<String, String> {
+        CliGrants::submit(self, store, assistant, backend, model, prompt, key)
+            .map(|task| task.id)
+            .map_err(|e| e.message().into())
+    }
+
+    fn revoke(&self, task: &str) {
+        CliGrants::revoke(self, task);
+    }
+}
+
+pub struct Desktop {
+    worker: Worker,
+    store: Store,
+    vault: Arc<dyn Vault>,
+    login: Box<dyn Autostart>,
+    cli: Box<dyn CliSubmission>,
+    // Keep the lock until all workers and CLI grants have been dropped.
+    _lock: File,
+}
+
+fn lock_directory(dir: &Path) -> Result<File, String> {
+    const STORAGE: &str = "无法打开应用的私有数据目录。";
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(|_| STORAGE)?;
+    let info = dir.symlink_metadata().map_err(|_| STORAGE)?;
+    if !info.is_dir() {
+        return Err(STORAGE.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if info.permissions().mode() & 0o077 != 0 {
+            return Err("本地数据目录允许其他用户访问，请检查目录权限。".into());
+        }
+    }
+    let mut options = File::options();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let lock = options.open(dir.join("worker.lock")).map_err(|_| STORAGE)?;
+    lock.try_lock()
+        .map_err(|_| "无法独占数据目录，请检查是否已有实例在运行。")?;
+    Ok(lock)
+}
+
+fn cleanup_credentials(store: &Store, vault: &dyn Vault) {
+    // Unbound versions cannot be bound again. A failed cleanup keeps its durable
+    // reference for the next startup, without rolling back the new binding.
+    if let Ok(stale) = store.unbound_credentials() {
+        for reference in stale {
+            if vault.delete(&reference).is_ok() {
+                let _ = store.forget_credential(&reference);
+            }
+        }
+    }
+}
+
+impl Desktop {
+    /// Use a dedicated subdirectory of the system's application data directory.
+    pub fn open(dir: &Path, login: impl Autostart + 'static) -> Result<Self, String> {
+        Self::start(dir, login, Arc::new(Keychain), |store, vault| {
+            let grants =
+                CliGrants::new(dir.join("cli-runs")).unwrap_or_else(|_| CliGrants::unavailable());
+            let worker = Worker::start(store, vault, grants.clone())?;
+            Ok((worker, Box::new(grants)))
+        })
+    }
+
+    pub fn with_runtime(
+        dir: &Path,
+        login: impl Autostart + 'static,
+        vault: Arc<dyn Vault>,
+        runtime: Arc<dyn Runtime>,
+        cli: impl CliSubmission + 'static,
+    ) -> Result<Self, String> {
+        Self::start(dir, login, vault, |store, vault| {
+            Ok((Worker::with_runtime(store, vault, runtime)?, Box::new(cli)))
+        })
+    }
+
+    fn start(
+        dir: &Path,
+        login: impl Autostart + 'static,
+        vault: Arc<dyn Vault>,
+        spawn: impl FnOnce(Store, Arc<dyn Vault>) -> Result<(Worker, Box<dyn CliSubmission>), String>,
+    ) -> Result<Self, String> {
+        let lock = lock_directory(dir)?;
+        let store = Store::open(dir.join("thousandponds.sqlite3")).map_err(|e| e.to_string())?;
+        cleanup_credentials(&store, vault.as_ref());
+        let (worker, cli) = spawn(store.clone(), vault.clone())?;
+        Ok(Self {
+            worker,
+            store,
+            vault,
+            cli,
+            login: Box::new(login),
+            _lock: lock,
+        })
+    }
+
+    pub fn shutdown(&self) {
+        self.worker.stop();
+    }
+
+    pub fn dispatch(&self, request: Value) -> Value {
+        // Serde errors can contain submitted values, including secrets.
+        let reply = serde_json::from_value(request)
+            .map_err(|_| INVALID.to_owned())
+            .and_then(|request| self.execute(request));
+        reply.unwrap_or_else(|error| json!({"ok": false, "error": error}))
+    }
+
+    fn configure(
+        &self,
+        assistant: &str,
+        url: &str,
+        model: &str,
+        api_key: String,
+        delegation: bool,
+    ) -> Result<String, String> {
+        let key = ApiKey::new(api_key)?;
+        if model.contains(key.expose()) || url.contains(key.expose()) {
+            return Err("地址和模型名称不能包含凭证。".into());
+        }
+        let url = validate_service(url, model)?;
+        let reference = self.vault.save(&url, model, key)?;
+        let service = self
+            .store
+            .configure(assistant, &url, model, &reference, delegation)
+            .map_err(|e| {
+                if self.vault.delete(&reference).is_err() {
+                    return "配置未保存，清理新凭证失败，请检查系统钥匙串。".to_owned();
+                }
+                e.to_string()
+            })?;
+        cleanup_credentials(&self.store, self.vault.as_ref());
+        Ok(service.id)
+    }
+
+    fn execute(&self, request: Request) -> Result<Value, String> {
+        use Request::*;
+        let db = &self.store;
+        let id = match request {
+            Snapshot {} => {
+                let mut view = serde_json::to_value(db.snapshot().map_err(|e| e.to_string())?)
+                    .map_err(|_| "无法读取本地数据。")?;
+                view["workerRunning"] = json!(self.worker.running());
+                view["autostart"] = json!(self.login.enabled());
+                view["keychainSupported"] = json!(self.vault.supported());
+                return Ok(json!({"ok": true, "snapshot": view}));
+            }
+            CreateAssistant {
+                parent_id,
+                name,
+                deletable,
+            } => Some(
+                db.create_assistant(parent_id.as_deref(), &name, deletable)
+                    .map_err(|e| e.to_string())?
+                    .id,
+            ),
+            SetDeletable { id, deletable } => {
+                db.set_deletable(&id, deletable)
+                    .map_err(|e| e.to_string())?;
+                None
+            }
+            DeleteAssistant { id } => {
+                db.delete_assistant(&id).map_err(|e| e.to_string())?;
+                cleanup_credentials(db, self.vault.as_ref());
+                None
+            }
+            Configure {
+                assistant_id,
+                url,
+                model,
+                api_key,
+                allow_delegation,
+            } => Some(self.configure(&assistant_id, &url, &model, api_key, allow_delegation)?),
+            BindService {
+                assistant_id,
+                service_id,
+            } => {
+                db.bind_service(&assistant_id, service_id.as_deref())
+                    .map_err(|e| e.to_string())?;
+                cleanup_credentials(db, self.vault.as_ref());
+                None
+            }
+            Submit {
+                assistant_id,
+                service_id,
+                authorized,
+                session_id,
+                prompt,
+            } => {
+                if !authorized {
+                    return Err("发送前请确认服务和本次任务授权。".into());
+                }
+                Some(
+                    db.submit_authorized(
+                        &assistant_id,
+                        session_id.as_deref(),
+                        &prompt,
+                        &service_id,
+                    )
+                    .map_err(|e| e.to_string())?
+                    .id,
+                )
+            }
+            SubmitCli {
+                assistant_id,
+                backend,
+                model,
+                prompt,
+                mut api_key,
+                authorized,
+            } => {
+                if !authorized
+                    || backend == Backend::Responses
+                    || !cli::valid_model(&model)
+                    || api_key.trim().is_empty()
+                    || prompt.contains(&api_key)
+                    || model.contains(&api_key)
+                {
+                    api_key.zeroize();
+                    return Err("请检查工具、模型、输入和单次授权。".into());
+                }
+                Some(
+                    self.cli
+                        .submit(db, &assistant_id, backend, &model, &prompt, api_key)?,
+                )
+            }
+            Cancel { task_id } => {
+                db.cancel(&task_id).map_err(|e| e.to_string())?;
+                self.cli.revoke(&task_id);
+                None
+            }
+            Retry { task_id } => {
+                db.retry(&task_id).map_err(|e| e.to_string())?;
+                None
+            }
+            AddMemory { assistant_id, body } => Some(
+                db.add_memory(&assistant_id, &body)
+                    .map_err(|e| e.to_string())?
+                    .id,
+            ),
+            ReviewMemory { id, state } => {
+                if state == MemoryState::Pending {
+                    return Err(INVALID.into());
+                }
+                db.review_memory(&id, state).map_err(|e| e.to_string())?;
+                None
+            }
+            DeleteMemory { id } => {
+                db.delete_memory(&id).map_err(|e| e.to_string())?;
+                None
+            }
+            SetAutostart { enabled } => {
+                self.login.set_enabled(enabled)?;
+                None
+            }
+        };
+        Ok(json!({"ok": true, "id": id}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_require_explicit_nullable_fields_and_reject_extra_authority() {
+        for invalid in [
+            json!({"op":"snapshot","actor":"assistant"}),
+            json!({"op":"bind_service","assistantId":"x"}),
+            json!({"op":"create_assistant","name":"A","deletable":true}),
+            json!({"op":"delete_assistant","id":"x","actorId":"y"}),
+            json!({"op":"submit_cli","assistantId":"x","backend":"claude","model":"m",
+                   "prompt":"t","apiKey":"fixture","authorized":true,"args":["--extra"]}),
+            json!({"op":"read_credential"}),
+        ] {
+            assert!(serde_json::from_value::<Request>(invalid).is_err());
+        }
+        assert!(
+            serde_json::from_value::<Request>(
+                json!({"op":"bind_service","assistantId":"x","serviceId":null})
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn lock_lasts_for_the_entire_owner_lifetime() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("owner");
+        let lock = lock_directory(&dir).unwrap();
+        assert!(lock_directory(&dir).is_err());
+        drop(lock);
+        assert!(lock_directory(&dir).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuse_linked_and_shared_storage() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("shared");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(lock_directory(&dir).is_err());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = temp.path().join("link");
+        symlink(&dir, &link).unwrap();
+        assert!(lock_directory(&link).is_err());
+        symlink(temp.path().join("elsewhere"), dir.join("worker.lock")).unwrap();
+        assert!(lock_directory(&dir).is_err());
+    }
+}
