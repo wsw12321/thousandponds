@@ -1,0 +1,48 @@
+name: Release notes preflight
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/release-preflight.yml"
+      - "release-notes/**"
+      - "scripts/prepare_release.py"
+      - "scripts/test_prepare_release.py"
+  push:
+    branches: [feat/desktop-updater, main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  notes:
+    if: github.repository == 'wsw12321/thousandponds' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test validation without signing credentials or CLI
+        run: python3 -IB scripts/test_prepare_release.py Preflight
+      - name: Check every versioned note and require the exact file for a version tag
+        run: |
+          python3 -IB - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          templates = {"stable.template.md", "preview.template.md"}
+          versions = {p.stem for p in Path("release-notes").glob("*.md") if p.name not in templates}
+          if not versions:
+              raise SystemExit("Missing release notes")
+          if os.environ["GITHUB_REF_TYPE"] == "tag":
+              tag = os.environ["GITHUB_REF_NAME"]
+              if not tag.startswith("v") or tag[1:] not in versions:
+                  raise SystemExit("Missing exact notes for the requested tag")
+          for version in sorted(versions):
+              channel = "preview" if "-preview." in version else "stable"
+              subprocess.run([sys.executable, "-IB", "scripts/prepare_release.py",
+                              "--check-notes", "--version", version, "--channel", channel], check=True)
+          PY
