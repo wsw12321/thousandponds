@@ -17,8 +17,8 @@ use std::{
     time::Duration,
 };
 use thousandponds_core::{
-    Action, Backend, Context, Lease, MAX_RESULT, MAX_ROUNDS, MemoryState, RuntimeService, Step,
-    Store,
+    Action, Backend, CodexSource, Context, Lease, MAX_RESULT, MAX_ROUNDS, MemoryState,
+    RuntimeService, Step, Store,
 };
 
 const GLOBAL: usize = 4;
@@ -283,6 +283,7 @@ impl State {
         let key = service_key(&self.store, self.vault.as_ref(), &bound)
             .map_err(|_| TurnError::Failed("无法读取此模型服务的凭证，请检查系统凭证库".into()))?;
         self.runtime.agent(&Job {
+            source: self.store.codex_source().map_err(storage)?,
             store: &self.store,
             lease,
             bound: &bound,
@@ -298,6 +299,7 @@ pub(crate) type Live = Mutex<HashMap<String, String>>;
 /// Only a leased job can issue provider requests or execute a dynamic tool.
 /// Credentials and the execution token are never accessible via desktop IPC.
 pub struct Job<'a> {
+    pub(crate) source: CodexSource,
     pub(crate) store: &'a Store,
     pub(crate) lease: &'a Lease,
     pub bound: &'a RuntimeService,

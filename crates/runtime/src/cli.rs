@@ -10,7 +10,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use thousandponds_core::{Backend, Lease, Store, Task};
+use thousandponds_core::{Backend, CodexSource, Lease, Store, Task};
 use zeroize::Zeroizing;
 
 mod command;
@@ -26,6 +26,7 @@ type Result<T> = std::result::Result<T, CliError>;
 pub enum CliError {
     Invalid,
     Missing,
+    Bundled,
     Version,
     Sandbox,
     Denied,
@@ -44,6 +45,7 @@ impl CliError {
     pub fn message(&self) -> &'static str {
         match self {
             Self::Invalid => "请检查工具、模型名称、任务文本和本次专用密钥",
+            Self::Bundled => "内置 Codex 0.178.0 缺失或校验失败，请重新安装千潭阁",
             Self::Missing => "未找到本机 CLI 原生程序，请检查安装及路径",
             Self::Version => "CLI 版本、签名或平台未通过兼容性校验",
             Self::Sandbox => "工作目录、沙箱依赖或受管策略不满足隔离要求",
@@ -89,6 +91,7 @@ struct Grant {
     model: String,
     key: Zeroizing<String>,
     executable: PathBuf,
+    source: Option<CodexSource>,
     expires: Instant,
 }
 
@@ -97,6 +100,7 @@ struct State {
     pending: Mutex<HashMap<String, Grant>>,
     stopped: AtomicBool,
     root: Option<PathBuf>,
+    bundled: PathBuf,
     #[cfg(test)]
     fixture: Option<tests::Fixture>,
 }
@@ -114,7 +118,7 @@ impl CliGrants {
     }
 
     /// Use only the application's private run directory after the singleton lock is held.
-    pub fn new(workspace: impl AsRef<Path>) -> Result<Self> {
+    pub fn new(workspace: impl AsRef<Path>, bundled: PathBuf) -> Result<Self> {
         let path = workspace.as_ref();
         let clean = || -> std::io::Result<()> {
             fs::create_dir_all(path)?;
@@ -142,6 +146,7 @@ impl CliGrants {
         };
         clean().map_err(|_| CliError::Cleanup)?;
         Ok(Self(Arc::new(State {
+            bundled,
             root: Some(path.canonicalize().map_err(|_| CliError::Sandbox)?),
             ..State::default()
         })))
@@ -175,7 +180,18 @@ impl CliGrants {
         {
             return Err(CliError::Invalid);
         }
-        let executable = command::discover(backend, &self.0)?;
+        // Bind the chosen source and executable to this exact authorization.
+        // Changing the preference later must not redirect a queued CLI grant.
+        let source = (backend == Backend::Codex)
+            .then(|| store.codex_source().map_err(|_| CliError::Denied))
+            .transpose()?;
+        let executable = match source {
+            Some(CodexSource::Bundled) => {
+                verify_bundled(&self.0.bundled)?;
+                self.0.bundled.clone()
+            }
+            _ => command::discover(backend, &self.0)?,
+        };
         let mut pending = self.0.pending.lock().map_err(|_| CliError::Denied)?;
         if self.0.stopped.load(Ordering::Acquire) {
             return Err(CliError::Denied);
@@ -197,6 +213,7 @@ impl CliGrants {
                 model: model.into(),
                 key,
                 executable,
+                source,
                 expires: Instant::now() + Duration::from_secs(300),
             },
         );
@@ -242,7 +259,11 @@ impl CliGrants {
         {
             return Err(CliError::Denied);
         }
-        command::verify(&grant.executable, grant.backend)?;
+        if grant.source == Some(CodexSource::Bundled) {
+            verify_bundled(&grant.executable)?;
+        } else {
+            command::verify(&grant.executable, grant.backend)?;
+        }
         let mut builder = tempfile::Builder::new();
         builder.prefix("run-").rand_bytes(24);
         let temp = match &self.0.root {
@@ -278,6 +299,23 @@ impl CliGrants {
     }
 }
 
+// Windows keeps read-only handles across CreateProcess. The bundle contains
+// only the reviewed main executable, not the local terminal's companion tools.
+pub(crate) fn verify_bundled(path: &Path) -> Result<Vec<fs::File>> {
+    if !path.is_absolute() || !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Err(CliError::Bundled);
+    }
+    #[cfg(unix)]
+    {
+        verify_native(path, Backend::Codex).map_err(|_| CliError::Bundled)?;
+        Ok(vec![])
+    }
+    #[cfg(windows)]
+    windows::verify_agent(path)
+        .map(|file| vec![file])
+        .map_err(|_| CliError::Bundled)
+}
+
 #[cfg(unix)]
 pub(crate) fn verified_native(backend: Backend) -> Result<PathBuf> {
     command::discover(backend, &State::default())
@@ -291,4 +329,4 @@ pub(crate) fn verify_native(path: &Path, backend: Backend) -> Result<()> {
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{verified_native, verify_agent, verify_native};
+pub(crate) use windows::{verified_native, verify_native};

@@ -574,7 +574,7 @@ fn a_cli_database_row_cannot_replace_a_one_use_authorization() {
     let worker = Worker::start(
         store.clone(),
         Arc::new(Isolated),
-        CliGrants::new(&runs).unwrap(),
+        CliGrants::new(&runs, dir.path().join("missing")).unwrap(),
         dir.path().join("missing"),
     )
     .unwrap();
@@ -599,4 +599,25 @@ fn a_cli_database_row_cannot_replace_a_one_use_authorization() {
     worker.stop();
     assert!(!worker.running());
     assert_eq!(std::fs::read_dir(runs).unwrap().count(), 0);
+}
+
+#[test]
+fn codex_source_is_owner_only_persistent_and_rejects_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Gateway::new();
+    let app = desktop(dir.path(), api.addr);
+    assert_eq!(snapshot(&app)["codexSource"], "bundled");
+    for req in [
+        json!({"op":"set_codex_source","source":"some/program"}),
+        json!({"op":"set_codex_source","source":"local","args":[]}),
+    ] {
+        assert_eq!(app.dispatch(req)["ok"], false);
+    }
+    assert_eq!(snapshot(&app)["codexSource"], "bundled");
+    send(&app, json!({"op":"set_codex_source","source":"local"}));
+    drop(app);
+    let app = desktop(dir.path(), api.addr);
+    assert_eq!(snapshot(&app)["codexSource"], "local");
+    send(&app, json!({"op":"set_codex_source","source":"bundled"}));
+    assert_eq!(snapshot(&app)["codexSource"], "bundled");
 }

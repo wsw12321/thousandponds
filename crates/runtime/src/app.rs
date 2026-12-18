@@ -6,7 +6,7 @@ use std::{fs::File, path::Path, sync::Arc};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use thousandponds_core::{Backend, MemoryState, Protocol, Store};
+use thousandponds_core::{Backend, CodexSource, MemoryState, Protocol, Store};
 use zeroize::Zeroize;
 
 mod providers;
@@ -30,6 +30,9 @@ const INVALID: &str = "操作或输入无效，请检查后重试。";
 )]
 enum Request {
     Snapshot {},
+    SetCodexSource {
+        source: CodexSource,
+    },
     CreateAssistant {
         #[serde(deserialize_with = "Deserialize::deserialize")]
         parent_id: Option<String>,
@@ -239,16 +242,16 @@ impl Desktop {
         resources: &Path,
     ) -> Result<Self, String> {
         Self::start(dir, login, Arc::new(Keychain), |store, vault| {
-            #[cfg(windows)]
-            let grants = CliGrants::unavailable();
-            #[cfg(not(windows))]
-            let grants =
-                CliGrants::new(dir.join("cli-runs")).unwrap_or_else(|_| CliGrants::unavailable());
             let binary = resources.join("codex-agent").join(if cfg!(windows) {
                 "codex.exe"
             } else {
                 "codex"
             });
+            #[cfg(windows)]
+            let grants = CliGrants::unavailable();
+            #[cfg(not(windows))]
+            let grants = CliGrants::new(dir.join("cli-runs"), binary.clone())
+                .unwrap_or_else(|_| CliGrants::unavailable());
             let worker = Worker::start(store, vault, grants.clone(), binary)?;
             Ok((worker, Box::new(grants)))
         })
@@ -357,11 +360,16 @@ impl Desktop {
                 let mut view = serde_json::to_value(db.snapshot().map_err(|e| e.to_string())?)
                     .map_err(|_| "无法读取本地数据。")?;
                 view["live"] = self.worker.live();
+                view["codexSource"] = json!(db.codex_source().map_err(|e| e.to_string())?);
                 view["workerRunning"] = json!(self.worker.running());
                 view["autostart"] = json!(self.login.enabled());
                 view["cliTextSupported"] = json!(self.cli.supported());
                 view["keychainSupported"] = json!(self.vault.supported());
                 return Ok(json!({"ok": true, "snapshot": view}));
+            }
+            SetCodexSource { source } => {
+                db.set_codex_source(source).map_err(|e| e.to_string())?;
+                None
             }
             FetchModels {
                 id,

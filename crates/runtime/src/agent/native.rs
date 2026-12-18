@@ -60,7 +60,7 @@ fn configure_model(cmd: &mut Command, profile: &Path, model: &str) -> Result<()>
 }
 
 fn sensitive() -> TurnError {
-    TurnError::Failed("消息含有凭证或内容超出限制，已停止内置 Codex 任务".into())
+    TurnError::Failed("消息含有凭证或内容超出限制，已停止Codex 任务".into())
 }
 
 fn input(job: &Job<'_>) -> Result<Vec<Value>> {
