@@ -1,10 +1,8 @@
 //! Owner-only desktop operations. Assistant tool calls never enter this module.
 
-use std::{
-    fs::{self, File},
-    path::Path,
-    sync::Arc,
-};
+#[cfg(not(windows))]
+use std::fs;
+use std::{fs::File, path::Path, sync::Arc};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -100,6 +98,9 @@ pub trait Autostart: Send + Sync {
 
 /// The native host and the isolated UI test process share the same owner checks.
 pub trait CliSubmission: Send + Sync {
+    fn supported(&self) -> bool {
+        true
+    }
     fn submit(
         &self,
         store: &Store,
@@ -113,6 +114,10 @@ pub trait CliSubmission: Send + Sync {
 }
 
 impl CliSubmission for CliGrants {
+    fn supported(&self) -> bool {
+        !cfg!(windows)
+    }
+
     fn submit(
         &self,
         store: &Store,
@@ -144,14 +149,19 @@ pub struct Desktop {
 
 fn lock_directory(dir: &Path) -> Result<File, String> {
     const STORAGE: &str = "无法打开应用的私有数据目录。";
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
+    crate::windows_storage::ensure_private(dir)?;
+    #[cfg(not(windows))]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(dir).map_err(|_| STORAGE)?;
     }
-    builder.create(dir).map_err(|_| STORAGE)?;
     let info = dir.symlink_metadata().map_err(|_| STORAGE)?;
     if !info.is_dir() {
         return Err(STORAGE.into());
@@ -170,9 +180,16 @@ fn lock_directory(dir: &Path) -> Result<File, String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let lock = options.open(dir.join("worker.lock")).map_err(|_| STORAGE)?;
     lock.try_lock()
         .map_err(|_| "无法独占数据目录，请检查是否已有实例在运行。")?;
+    #[cfg(windows)]
+    crate::windows_storage::check_files(dir, &lock)?;
     Ok(lock)
 }
 
@@ -192,6 +209,9 @@ impl Desktop {
     /// Use a dedicated subdirectory of the system's application data directory.
     pub fn open(dir: &Path, login: impl Autostart + 'static) -> Result<Self, String> {
         Self::start(dir, login, Arc::new(Keychain), |store, vault| {
+            #[cfg(windows)]
+            let grants = CliGrants::unavailable();
+            #[cfg(not(windows))]
             let grants =
                 CliGrants::new(dir.join("cli-runs")).unwrap_or_else(|_| CliGrants::unavailable());
             let worker = Worker::start(store, vault, grants.clone())?;
@@ -262,7 +282,7 @@ impl Desktop {
             .configure(assistant, &url, model, &reference, delegation)
             .map_err(|e| {
                 if self.vault.delete(&reference).is_err() {
-                    return "配置未保存，清理新凭证失败，请检查系统钥匙串。".to_owned();
+                    return "配置未保存，清理新凭证失败，请检查系统凭证库。".to_owned();
                 }
                 e.to_string()
             })?;
@@ -279,6 +299,7 @@ impl Desktop {
                     .map_err(|_| "无法读取本地数据。")?;
                 view["workerRunning"] = json!(self.worker.running());
                 view["autostart"] = json!(self.login.enabled());
+                view["cliTextSupported"] = json!(self.cli.supported());
                 view["keychainSupported"] = json!(self.vault.supported());
                 return Ok(json!({"ok": true, "snapshot": view}));
             }
@@ -346,6 +367,10 @@ impl Desktop {
                 mut api_key,
                 authorized,
             } => {
+                if !self.cli.supported() {
+                    api_key.zeroize();
+                    return Err("此平台不支持 CLI 单次文本任务，请使用交互式 CLI。".into());
+                }
                 if !authorized
                     || backend == Backend::Responses
                     || !cli::valid_model(&model)
@@ -428,6 +453,33 @@ mod tests {
         assert!(lock_directory(&dir).is_err());
         drop(lock);
         assert!(lock_directory(&dir).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_windows_rejects_background_cli_even_with_forged_consent() {
+        struct NoLogin;
+        impl Autostart for NoLogin {
+            fn enabled(&self) -> Option<bool> {
+                None
+            }
+            fn set_enabled(&self, _: bool) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let app = Desktop::open(&temp.path().join("local-v1"), NoLogin).unwrap();
+        let reply = app.dispatch(json!({
+            "op":"submit_cli", "assistantId":"owner", "backend":"claude", "model":"m",
+            "prompt":"t", "apiKey":"fake-private", "authorized":true
+        }));
+        assert_eq!(reply["ok"], false);
+        assert!(reply["error"].as_str().unwrap().contains("交互式 CLI"));
+        assert!(!reply.to_string().contains("fake-private"));
+        let snapshot = app.dispatch(json!({"op":"snapshot"}));
+        assert_eq!(snapshot["snapshot"]["cliTextSupported"], false);
+        assert_eq!(snapshot["snapshot"]["tasks"], json!([]));
+        app.shutdown();
     }
 
     #[cfg(unix)]
