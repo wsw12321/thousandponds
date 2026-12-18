@@ -416,7 +416,16 @@ mod tests {
                 job.finish().unwrap();
             }
             drop(job);
-            assert!(!child.wait().unwrap().success());
+            // Closing the last job handle can report exit code zero. Check
+            // termination before the sleeper could exit on its own instead.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while child.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < deadline, "job member is still alive");
+                thread::sleep(Duration::from_millis(20));
+            }
+            if orderly {
+                assert_eq!(child.wait().unwrap().code(), Some(1));
+            }
         }
     }
 }

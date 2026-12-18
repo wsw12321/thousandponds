@@ -46,7 +46,6 @@ jobs:
         run: npm run tauri build -- --bundles nsis -- --locked
       - name: Check installation and use the installed desktop entry point
         id: smoke
-        continue-on-error: true
         run: |
           $packages = @(Get-ChildItem target/release/bundle/nsis/*-setup.exe)
           if ($packages.Count -ne 1) { throw 'Expected one NSIS installer' }
@@ -54,6 +53,7 @@ jobs:
           Get-FileHash -LiteralPath $installer.FullName | Format-List
           ./scripts/windows_smoke.ps1 -Installer $installer.FullName -ConfirmDisposable
       - name: Exercise Windows runtime and isolated mock upstreams
+        if: always() && !cancelled() && steps.smoke.outcome != 'skipped'
         run: cargo test --release --workspace --locked
       - name: Check a disposable Windows credential
         if: always() && !cancelled() && steps.smoke.outcome != 'skipped'
@@ -67,6 +67,3 @@ jobs:
           python -IB scripts/windows_cli_fixture.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --release --locked -p thousandponds-runtime --lib interactive::windows_environment::installed_cli_preflight -- --ignored --exact --nocapture
-      - name: Require desktop smoke success
-        if: steps.smoke.outcome == 'failure'
-        run: throw 'Installed desktop smoke failed'

@@ -1,5 +1,4 @@
 #requires -Version 7.2
-using namespace System.Windows.Automation
 
 # Only for a disposable, clean x64 Windows desktop with Node 24. The test leaves
 # the synthetic data directory in place to verify normal uninstall behavior.
@@ -14,7 +13,41 @@ $ErrorActionPreference = 'Stop'
 if (!$ConfirmDisposable -or !$IsWindows -or ![Environment]::Is64BitProcess) {
     throw 'Use -ConfirmDisposable only on a fresh disposable Windows x64 desktop.'
 }
-Add-Type -AssemblyName UIAutomationTypes, UIAutomationClient
+Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+
+public static class AppWindow {
+    delegate bool Callback(IntPtr hwnd, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumWindows(Callback fn, IntPtr data);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)] static extern int GetWindowTextW(IntPtr hwnd, StringBuilder title, int count);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+
+    // Includes hidden windows and excludes the single-instance message sink.
+    public static IntPtr Find(int process, string title) {
+        IntPtr match = IntPtr.Zero;
+        EnumWindows((hwnd, _) => {
+            uint id;
+            GetWindowThreadProcessId(hwnd, out id);
+            if (id != process) return true;
+            var text = new StringBuilder(256);
+            GetWindowTextW(hwnd, text, text.Capacity);
+            if (!text.ToString().StartsWith(title, StringComparison.Ordinal)) return true;
+            match = hwnd;
+            return false;
+        }, IntPtr.Zero);
+        return match;
+    }
+
+    public static bool Close(int process, string title, IntPtr hwnd) {
+        return hwnd != IntPtr.Zero && Find(process, title) == hwnd
+            && PostMessageW(hwnd, 0x0010, IntPtr.Zero, IntPtr.Zero);
+    }
+}
+'@
 $setup = Get-Item -LiteralPath $Installer
 if ($setup.Name -notlike '*-setup.exe' -or $setup.PSIsContainer) {
     throw 'Expected the x64 NSIS setup executable from this build.'
@@ -57,44 +90,9 @@ function Wait-Check([string] $what, [scriptblock] $test, [int] $seconds = 30) {
     throw "Timed out waiting for $what"
 }
 
-function Get-VisibleWindow {
-    # The single-instance plugin also has a WS_VISIBLE zero-size event window.
-    # Process.MainWindowHandle can pick it instead of the actual WebView host.
-    $condition = [PropertyCondition]::new([AutomationElement]::ProcessIdProperty, [int]$app.Id)
-    $windows = [AutomationElement]::RootElement.FindAll([TreeScope]::Children, $condition)
-    foreach ($window in $windows) {
-        if ($window.Current.Name -like "$product*" -and !$window.Current.IsOffscreen -and
-            $window.Current.BoundingRectangle.Width -gt 0) { return $window }
-    }
-}
-
-function Wait-Button([string] $name) {
-    $match = [AndCondition]::new(
-        [PropertyCondition]::new([AutomationElement]::ControlTypeProperty, [ControlType]::Button),
-        [PropertyCondition]::new([AutomationElement]::NameProperty, $name)
-    )
-    Wait-Check "visible application button $name" {
-        try {
-            # Scope every action to this exact process window, never the desktop.
-            $window = Get-VisibleWindow
-            if (!$window) { return }
-            $button = $window.FindFirst([TreeScope]::Descendants, $match)
-            if (!$button) { return }
-            if (!$button.Current.IsOffscreen) { return $button }
-            $scroll = $null
-            if ($button.TryGetCurrentPattern([ScrollItemPattern]::Pattern, [ref]$scroll)) {
-                $scroll.ScrollIntoView()
-            }
-        } catch [ElementNotAvailableException] {
-            # The WebView may replace its document between queries.
-        }
-    }
-}
-
-function Invoke-Button([string] $name) {
-    $button = Wait-Button $name
-    if (!$button.Current.IsEnabled) { throw "Button disabled unexpectedly $name" }
-    $button.GetCurrentPattern([InvokePattern]::Pattern).Invoke()
+function Test-WebView([string]$action) {
+    node "$PSScriptRoot/../desktop/tests/windows-webview.mjs" $port $action
+    if ($LASTEXITCODE) { throw "Installed WebView2 failed $action" }
 }
 
 function Show-ExistingWindow {
@@ -104,7 +102,9 @@ function Show-ExistingWindow {
         throw 'Second instance did not hand off to the primary process.'
     }
     if ($second.ExitCode -ne 0) { throw 'Second instance failed.' }
-    $null = Wait-Button '交互式 CLI'
+    $null = Wait-Check 'same main window visible' {
+        [AppWindow]::Find($app.Id, $product) -eq $hwnd -and [AppWindow]::IsWindowVisible($hwnd)
+    }
 }
 
 function Invoke-Setup([string] $program) {
@@ -124,39 +124,51 @@ try {
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
     $start.UseShellExecute = $false
     $start.ArgumentList.Add('--background')
-    # Enable the WebView2 accessibility tree even without a screen reader.
-    $start.Environment['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = '--force-renderer-accessibility'
+    # Microsoft WebView2 test interface, only in this empty disposable profile.
+    # Use a free loopback port and pass the flag to this child only.
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    $port = $listener.LocalEndpoint.Port
+    $listener.Stop()
+    $start.Environment['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = "--remote-debugging-address=127.0.0.1 --remote-debugging-port=$port"
     $app = [Diagnostics.Process]::Start($start)
     $null = Wait-Check 'SQLite startup' { Test-Path -LiteralPath $db -PathType Leaf }
-    Start-Sleep -Seconds 2
+    $hwnd = Wait-Check 'primary hidden window created' {
+        $handle = [AppWindow]::Find($app.Id, $product)
+        if ($handle -ne [IntPtr]::Zero) { return $handle }
+    }
+    Write-Host 'PASS  SQLite startup and creation of main window'
+    $null = Wait-Check 'installed WebView2 startup' {
+        try {
+            $tabs = Invoke-RestMethod -Uri "http://127.0.0.1:$port/json/list" -NoProxy -TimeoutSec 2
+            $tabs | Where-Object { $_.url -in @('http://tauri.localhost/', 'http://tauri.localhost/index.html') }
+        } catch { return }
+    }
     $app.Refresh()
-    if ($app.HasExited -or (Get-VisibleWindow)) {
+    if ($app.HasExited -or [AppWindow]::IsWindowVisible($hwnd)) {
         throw 'Background startup must stay alive without a visible window.'
     }
 
     Show-ExistingWindow
-    Invoke-Button '交互式 CLI'
-    if ((Wait-Button '选择项目目录').Current.IsEnabled) { throw 'Missing user approval gate.' }
-    Invoke-Button '取消'
+    Test-WebView consent
     Write-Host 'PASS  Background startup, foreground handoff, WebView2, React, IPC and CLI consent gate'
 
     foreach ($enabled in @($true, $false, $true)) {
-        Invoke-Button '运行设置'
-        if ($enabled) { Invoke-Button '开启登录时启动' } else { Invoke-Button '关闭登录时启动' }
+        if ($enabled) { Test-WebView enable } else { Test-WebView disable }
         $null = Wait-Check 'current-user startup setting' {
             $value = Get-StartupCommand HKEY_CURRENT_USER
             if ($enabled) { $value -eq ('"' + $exe + '" --background') } else { $null -eq $value }
         }
         if ($null -ne (Get-StartupCommand HKEY_LOCAL_MACHINE)) { throw 'Unexpected machine startup entry.' }
-        $null = Wait-Button '交互式 CLI'
     }
     Write-Host 'PASS  Per-user login setting enabled, disabled and re-enabled'
 
-    (Get-VisibleWindow).GetCurrentPattern([WindowPattern]::Pattern).Close()
+    if (![AppWindow]::Close($app.Id, $product, $hwnd)) { throw 'Cannot close the test window' }
     $null = Wait-Check 'window hidden while worker stays alive' {
-        !(Get-VisibleWindow)
+        ![AppWindow]::IsWindowVisible($hwnd)
     }
     Show-ExistingWindow
+    Test-WebView restored
     Write-Host 'PASS  Close-to-background and single-instance restore'
 
     # Read only the fresh application database. No credential or task contents.
