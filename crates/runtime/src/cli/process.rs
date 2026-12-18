@@ -208,6 +208,7 @@ pub(super) async fn invoke(
     root: &Path,
     prompt: &str,
     active: &dyn Fn() -> bool,
+    attempt: Option<&super::Attempt<'_>>,
 ) -> Result<String> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -227,6 +228,9 @@ pub(super) async fn invoke(
     }
     let mut child = cmd.spawn().map_err(|_| Process)?;
     let pid = child.id().ok_or(Process)? as i32;
+    if let Some(run) = attempt {
+        run.spawned(child.id());
+    }
     let service = std::cell::RefCell::new(None);
     let observe = || {
         if grant.backend != Backend::Opencode {
@@ -261,6 +265,9 @@ pub(super) async fn invoke(
             };
             let exit = async {
                 let status = child.wait().await.map_err(|_| Process)?;
+                if let Some(run) = attempt {
+                    run.exited(status.code());
+                }
                 if status.success() {
                     Ok(())
                 } else {

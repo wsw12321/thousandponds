@@ -268,6 +268,32 @@ fn installed(kind: Backend, case: &'static str, source: CodexSource) {
     };
     assert_eq!(result, expected, "{kind:?} {case}");
     upstream.join().unwrap();
+    let records = grants.processes().snapshot();
+    if kind == Codex {
+        let row = &records[0];
+        assert_eq!(row["source"], source.as_str());
+        assert!(row["pid"].is_number());
+        assert!(row["startedAt"].is_number() && row["endedAt"].is_number());
+        assert_eq!(
+            row["status"],
+            match case {
+                "ok" => "succeeded",
+                "timeout" => "interrupted",
+                "cancel" => "cancelled",
+                _ => "failed",
+            }
+        );
+        if case == "ok" {
+            assert_eq!(row["exitCode"], 0);
+        }
+        assert!(row["reason"].is_string());
+        let raw = records.to_string();
+        for private in [KEY, INPUT, TEXT, root.path().to_str().unwrap()] {
+            assert!(!raw.contains(private));
+        }
+    } else {
+        assert_eq!(records, json!([]));
+    }
     assert_eq!(grants.run(&db, &lease), Err(CliError::Denied));
     assert_eq!(fs::read_dir(root.path().join("runs")).unwrap().count(), 0);
     let snapshot = serde_json::to_string(&db.snapshot().unwrap()).unwrap();

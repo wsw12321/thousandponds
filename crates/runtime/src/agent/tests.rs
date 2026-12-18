@@ -176,8 +176,10 @@ fn run_with_binary(
     gateway.listener.set_nonblocking(true).unwrap();
     thread::scope(|scope| {
         let agent = scope.spawn(|| {
+            let log = crate::processes::Processes::default();
+            let attempt = log.start(&lease.task.id, store.codex_source().unwrap());
             let job = Job {
-                source: store.codex_source().unwrap(),
+                attempt: &attempt,
                 store,
                 lease,
                 bound: &bound,
@@ -636,6 +638,12 @@ fn desktop_parallel_delegation_and_queued_follow_up() {
     };
     let task = submit(PROMPT, &Value::Null);
     let (socket, _) = gateway.next();
+    let running = &snapshot()["codexProcesses"][0];
+    assert_eq!(running["source"], "bundled");
+    assert_eq!(running["taskId"], task["id"]);
+    assert_eq!(running["status"], "running");
+    assert!(running["pid"].is_number() && running["startedAt"].is_number());
+    assert!(running["endedAt"].is_null());
     let queued = submit("接着复核", &snapshot()["tasks"][0]["sessionId"]);
     native::call(
         socket,
@@ -705,6 +713,24 @@ fn desktop_parallel_delegation_and_queued_follow_up() {
         assert_eq!(tasks[0]["id"], task["id"]);
         assert_eq!(tasks[1]["id"], queued["id"]);
         if tasks.iter().all(|task| task["status"] == "succeeded") {
+            let rows = state["codexProcesses"].as_array().unwrap();
+            assert_eq!(rows.len(), 5);
+            assert_eq!(rows.iter().filter(|p| p["taskId"] == task["id"]).count(), 2);
+            assert!(rows.iter().any(|p| p["status"] == "waiting"));
+            assert!(
+                rows.iter()
+                    .all(|p| p["endedAt"].is_number() && p["pid"].is_number())
+            );
+            assert_eq!(
+                rows.iter()
+                    .filter(|p| p["status"] == "succeeded" && p["exitCode"] == 0)
+                    .count(),
+                4
+            );
+            let public = state["codexProcesses"].to_string();
+            for private in [MODEL, PROMPT, RESULT, KEY, "gateway.example.invalid"] {
+                assert!(!public.contains(private));
+            }
             break;
         }
         assert!(start.elapsed() < DEADLINE, "{tasks:?}");

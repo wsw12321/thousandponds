@@ -1,4 +1,5 @@
 //! User-approved, single-turn text jobs. The CLI never receives the upstream key.
+use crate::processes::{Attempt, Processes, Status};
 use aws_lc_rs::digest::{self, SHA256};
 use std::{
     collections::HashMap,
@@ -101,6 +102,7 @@ struct State {
     stopped: AtomicBool,
     root: Option<PathBuf>,
     bundled: PathBuf,
+    processes: Processes,
     #[cfg(test)]
     fixture: Option<tests::Fixture>,
 }
@@ -164,7 +166,7 @@ impl CliGrants {
     ) -> Result<Task> {
         let key = Zeroizing::new(api_key);
         // The reviewed one-shot sandbox depends on Unix process isolation.
-        // Windows native binaries are for the foreground terminal only.
+        // Windows still supports isolated app-server jobs and the foreground terminal.
         if cfg!(windows) || self.0.stopped.load(Ordering::Acquire) {
             return Err(CliError::Sandbox);
         }
@@ -233,6 +235,10 @@ impl CliGrants {
         }
     }
 
+    pub(crate) fn processes(&self) -> &Processes {
+        &self.0.processes
+    }
+
     pub fn run(&self, store: &Store, lease: &Lease) -> Result<String> {
         let task = &lease.task;
         let active =
@@ -259,6 +265,33 @@ impl CliGrants {
         {
             return Err(CliError::Denied);
         }
+        let attempt = grant
+            .source
+            .map(|source| self.processes().start(&task.id, source));
+        let result = self.invoke(store, lease, &grant, attempt.as_ref(), &active);
+        if let Some(attempt) = attempt {
+            let (status, reason) = match &result {
+                Ok(_) => (Status::Succeeded, "单次文本已返回，执行结束"),
+                Err(_) if matches!(store.active(lease), Ok(false)) => {
+                    (Status::Cancelled, "任务已取消")
+                }
+                Err(e) if e.interrupted() => (Status::Interrupted, e.message()),
+                Err(e) => (Status::Failed, e.message()),
+            };
+            attempt.finish(status, reason);
+        }
+        result
+    }
+
+    fn invoke(
+        &self,
+        store: &Store,
+        lease: &Lease,
+        grant: &Grant,
+        attempt: Option<&Attempt<'_>>,
+        active: &dyn Fn() -> bool,
+    ) -> Result<String> {
+        let task = &lease.task;
         if grant.source == Some(CodexSource::Bundled) {
             verify_bundled(&grant.executable)?;
         } else {
@@ -278,10 +311,11 @@ impl CliGrants {
             .map_err(|_| CliError::Process)?;
         let result = runtime.block_on(process::invoke(
             &self.0,
-            &grant,
+            grant,
             temp.path(),
             &task.prompt,
-            &active,
+            active,
+            attempt,
         ));
         drop(runtime);
         temp.close().map_err(|_| CliError::Cleanup)?;

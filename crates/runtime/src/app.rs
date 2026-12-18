@@ -360,6 +360,7 @@ impl Desktop {
                 let mut view = serde_json::to_value(db.snapshot().map_err(|e| e.to_string())?)
                     .map_err(|_| "无法读取本地数据。")?;
                 view["live"] = self.worker.live();
+                view["codexProcesses"] = self.worker.codex_processes();
                 view["codexSource"] = json!(db.codex_source().map_err(|e| e.to_string())?);
                 view["workerRunning"] = json!(self.worker.running());
                 view["autostart"] = json!(self.login.enabled());

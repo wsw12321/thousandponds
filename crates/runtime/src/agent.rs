@@ -105,7 +105,7 @@ fn start(binary: &Path, job: &Job<'_>, target: Destination) -> Result<Option<Str
             "本机 Codex 0.178.0 未安装或校验失败，请检查安装或在全局设置中选择内置版本".into(),
         )
     };
-    let (binary, _pinned) = match job.source {
+    let (binary, _pinned) = match job.attempt.source {
         CodexSource::Bundled => (
             binary.to_owned(),
             cli::verify_bundled(binary).map_err(|_| missing())?,
@@ -249,10 +249,18 @@ async fn launch(
         cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
     job.check()?;
+    #[cfg(unix)]
+    if job.attempt.source == CodexSource::Local {
+        // Recheck after profile setup, just before handing over the scoped environment.
+        cli::verify_native(Path::new(cmd.get_program()), Backend::Codex)
+            .map_err(|_| TurnError::Failed("本机 Codex 在启动前未通过复核".into()))?;
+        job.check()?;
+    }
     let mut child = Command::from(cmd)
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| TurnError::Failed("Codex 进程启动失败，请检查安装和执行权限".into()))?;
+    job.attempt.spawned(child.id());
     let mut rpc = rpc::Session::attach(&mut child)?;
     let cancelled = async {
         loop {
@@ -277,15 +285,28 @@ async fn launch(
     }
     drop(rpc);
     drop(relay);
-    match timeout(Duration::from_secs(2), child.wait()).await {
-        Ok(Ok(status)) if status.success() => (),
-        _ => {
-            let _ = child.kill().await;
-            if matches!(result, Ok(Some(_))) {
-                return Err(stopped());
-            }
+    let exited = match timeout(Duration::from_secs(2), child.wait()).await {
+        Ok(Ok(status)) => {
+            job.attempt.exited(status.code());
+            status.success()
         }
-    }
+        _ => {
+            if child.kill().await.is_err() {
+                job.attempt.finish(
+                    crate::processes::Status::Interrupted,
+                    "进程回收失败，无法确认 Codex 已退出",
+                );
+            }
+            false
+        }
+    };
+    let result = if !exited && matches!(result, Ok(Some(_))) {
+        Err(stopped())
+    } else {
+        result
+    };
+    // The blocking provider adapter can outlive the child after cancellation.
+    job.complete(&result);
     result
 }
 
