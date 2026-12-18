@@ -15,6 +15,13 @@ use thousandponds_runtime::app::Autostart;
 use thousandponds_runtime::app::Desktop;
 
 mod terminal;
+mod update;
+#[cfg(any(windows, test))]
+mod update_manifest;
+#[cfg(any(windows, test))]
+mod update_transport;
+#[cfg(windows)]
+mod update_windows;
 #[cfg(windows)]
 mod windows_login;
 
@@ -49,6 +56,9 @@ async fn dispatch<R: tauri::Runtime>(
 ) -> Result<Value, ()> {
     let host = desktop.inner().clone();
     Ok(tauri::async_runtime::spawn_blocking(move || {
+        if update::handles(&request) {
+            return update::dispatch(&app, &host, request);
+        }
         if request["op"] == "open_interactive" {
             return match terminal::open(&app, request) {
                 Ok(()) => json!({"ok": true, "id": null}),
@@ -87,6 +97,10 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     let login = windows_login::Login;
     let host = Desktop::open(&data, login)?;
+    app.manage(update::Controller::new(
+        &host,
+        app.package_info().version.to_string(),
+    )?);
     app.manage(Arc::new(host));
 
     let open = MenuItem::with_id(app, "open", "打开千潭阁", true, None::<&str>)?;
@@ -98,7 +112,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .menu(&menu)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show(app),
-            "quit" => app.exit(0),
+            "quit" if app.state::<update::Controller>().quit() => app.exit(0),
+            "quit" => show(app),
             _ => {}
         })
         .build(app)?;
@@ -123,6 +138,8 @@ fn main() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
         .plugin(tauri_plugin_dialog::init());
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(not(windows))]
     let builder = builder.plugin(
         tauri_plugin_autostart::Builder::new()
@@ -148,6 +165,11 @@ fn main() {
     app.run(|handle, event| match event {
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => show(handle),
+        RunEvent::ExitRequested { api, .. } => {
+            if !handle.state::<update::Controller>().quit() {
+                api.prevent_exit();
+            }
+        }
         RunEvent::Exit => {
             if let Some(host) = handle.try_state::<Arc<Desktop>>() {
                 host.shutdown();
@@ -236,6 +258,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let host = Arc::new(Desktop::open(&data.path().join("private"), NoLogin).unwrap());
         let builder = mock_builder()
+            .manage(update::Controller::new(&host, "0.1.0".into()).unwrap())
             .manage(host.clone())
             .plugin(tauri_plugin_dialog::init());
         #[cfg(not(windows))]
@@ -288,6 +311,26 @@ mod tests {
         let refused = invoke(&main, local, "dispatch", unauthorized).unwrap();
         assert_eq!(refused["ok"], false);
         assert!(refused["error"].is_string());
+        let channel = json!({"op":"set_update_channel","channel":"preview"});
+        assert!(invoke(&other, local, "dispatch", channel.clone()).is_err());
+        assert!(invoke(&main, "https://example.org/", "dispatch", channel.clone()).is_err());
+        assert!(invoke(&main, local, "plugin:updater|install", Value::Null).is_err());
+        assert!(invoke(&main, local, "plugin:opener|open_url", Value::Null).is_err());
+        let initial = invoke(&main, local, "dispatch", json!({"op":"update_status"})).unwrap();
+        assert_eq!(initial["update"]["channel"], "stable");
+        assert_eq!(initial["update"]["currentVersion"], "0.1.0");
+        let changed = invoke(&main, local, "dispatch", channel).unwrap();
+        assert_eq!(changed["update"]["channel"], "preview");
+        assert_eq!(host.update_channel().unwrap(), "preview");
+        for bad in [
+            json!({"op":"open_releases","url":"file:///anything"}),
+            json!({"op":"check_update","endpoint":"https://example.org"}),
+            json!({"op":"install_update","channel":"preview","version":"0.1.1-preview.1","authorized":true}),
+            json!({"op":"check_update"}),
+        ] {
+            let denied = invoke(&main, local, "dispatch", bad).unwrap();
+            assert_eq!(denied["ok"], false);
+        }
         let saved = invoke(&main, local, "dispatch", create).unwrap();
         assert_eq!(saved["ok"], true);
         let response = invoke(&main, local, "dispatch", json!({"op":"snapshot"})).unwrap();
