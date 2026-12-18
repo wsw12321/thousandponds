@@ -1,0 +1,65 @@
+name: Windows x64 desktop
+on:
+  push:
+    branches: [feat/windows-desktop]
+    paths:
+      - ".github/workflows/windows-x64.yml"
+      - "Cargo.*"
+      - "crates/**"
+      - "desktop/**"
+      - "scripts/windows_smoke.ps1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-x64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    if: github.repository == 'wsw12321/thousandponds' && github.event.repository.private == false
+    runs-on: windows-2022
+    timeout-minutes: 50
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+      RUST_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Prepare the native MSVC toolchain
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=$env:RUST_TOOLCHAIN" >> $env:GITHUB_ENV
+      - name: Install pinned UI dependencies
+        working-directory: desktop
+        run: npm ci --no-audit --no-fund
+      - name: Build the unsigned current-user installer
+        working-directory: desktop
+        run: npm run tauri build -- --bundles nsis -- --locked
+      - name: Check installation and use the installed desktop entry point
+        id: smoke
+        continue-on-error: true
+        run: |
+          $packages = @(Get-ChildItem target/release/bundle/nsis/*-setup.exe)
+          if ($packages.Count -ne 1) { throw 'Expected one NSIS installer' }
+          $installer = $packages[0]
+          Get-FileHash -LiteralPath $installer.FullName | Format-List
+          ./scripts/windows_smoke.ps1 -Installer $installer.FullName -ConfirmDisposable
+      - name: Exercise Windows runtime and isolated mock upstreams
+        run: cargo test --release --workspace --locked
+      - name: Check a disposable Windows credential
+        if: always() && !cancelled() && steps.smoke.outcome != 'skipped'
+        run: cargo test --release --locked -p thousandponds-runtime --lib credentials::tests::native_keychain_round_trip -- --ignored --exact
+      - name: Check packaged IPC and fixed terminal handoff
+        if: always() && !cancelled() && steps.smoke.outcome != 'skipped'
+        run: cargo test --release --locked --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Require desktop smoke success
+        if: steps.smoke.outcome == 'failure'
+        run: throw 'Installed desktop smoke failed'
