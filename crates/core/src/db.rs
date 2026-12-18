@@ -60,6 +60,7 @@ row_model!(Task {
     session_id,
     service_id,
     backend,
+    phase,
     prompt,
     status,
     result,

@@ -12,6 +12,15 @@ pub(crate) fn event(db: &Connection, task_id: &str, kind: &str, detail: &str) ->
     Ok(())
 }
 
+fn new_session(db: &Connection, assistant_id: &str, sid: &str) -> Result<String> {
+    let session = id();
+    db.execute(
+        "INSERT INTO sessions(id,assistant_id,service_id,created_at) VALUES(?1,?2,?3,?4)",
+        params![session, assistant_id, sid, now()],
+    )?;
+    Ok(session)
+}
+
 pub(crate) fn enqueue(
     db: &Connection,
     owner: &Assistant,
@@ -41,6 +50,18 @@ pub(crate) fn enqueue(
         .service_id
         .as_deref()
         .filter(|_| backend == Backend::Responses);
+    let assignment;
+    let session = if let Some(parent) = parent {
+        require(sid == parent.service_id.as_deref(), "分派服务与上级不一致")?;
+        assignment = new_session(
+            db,
+            &owner.id,
+            sid.ok_or(Error::Invalid("下级没有模型服务"))?,
+        )?;
+        Some(assignment.as_str())
+    } else {
+        session
+    };
     db.execute(
         "INSERT INTO tasks(id,root_id,assistant_id,initiator_id,parent_id,tree_id,session_id,
         service_id,backend,prompt,status,created_at,updated_at)
@@ -147,8 +168,14 @@ impl Store {
     ) -> Result<Task> {
         self.write(|db| {
             let owner = assistant(db, assistant_id)?;
-            let sid = owner.service_id.as_deref().ok_or(Error::Invalid("请先配置模型服务"))?;
-            require(expected.is_none_or(|v| v == sid), "模型服务已变更，请重新确认")?;
+            let sid = owner
+                .service_id
+                .as_deref()
+                .ok_or(Error::Invalid("请先配置模型服务"))?;
+            require(
+                expected.is_none_or(|v| v == sid),
+                "模型服务已变更，请重新确认",
+            )?;
             let session = if let Some(session) = session_id {
                 let allowed: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sessions
@@ -167,12 +194,7 @@ impl Store {
                 }
                 session.to_owned()
             } else {
-                let session = id();
-                db.execute(
-                    "INSERT INTO sessions(id,assistant_id,service_id,created_at) VALUES(?1,?2,?3,?4)",
-                    params![session, assistant_id, sid, now()],
-                )?;
-                session
+                new_session(db, assistant_id, sid)?
             };
             enqueue(db, &owner, Backend::Responses, Some(&session), None, prompt)
         })
@@ -198,7 +220,7 @@ impl Store {
         let per_root = per_root_limit.min(2) as i64;
         self.write(|db| {
             // FIFO within a session, even across interruption and resumption.
-            // NULL sessions (children and CLI tasks) run independently.
+            // Only one-shot CLI tasks run without a session.
             let next: Option<(String, String)> = db
                 .query_row(
                     "SELECT t.id,t.root_id FROM tasks t JOIN assistants a ON a.id=t.root_id

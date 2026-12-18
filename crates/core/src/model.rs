@@ -30,6 +30,7 @@ macro_rules! text_enum {
 
 text_enum!(Protocol { Openai => "openai", OpenaiChat => "openai_chat", Claude => "claude" });
 text_enum!(Backend { Responses => "responses", Codex => "codex", Claude => "claude", Opencode => "opencode" });
+text_enum!(Phase { Standard => "standard", Planning => "planning", Leaf => "leaf", Summarizing => "summarizing" });
 text_enum!(Status { Queued => "queued", Running => "running", Waiting => "waiting", Succeeded => "succeeded", Failed => "failed", Cancelled => "cancelled", Interrupted => "interrupted" });
 text_enum!(MemoryState { Pending => "pending", Retained => "retained", Retired => "retired" });
 
@@ -103,6 +104,7 @@ pub struct Task {
     pub session_id: Option<String>,
     pub service_id: Option<String>,
     pub backend: Backend,
+    pub phase: Phase,
     pub prompt: String,
     pub status: Status,
     pub result: Option<String>,
