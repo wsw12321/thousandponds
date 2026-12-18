@@ -97,8 +97,13 @@ class Preflight(unittest.TestCase):
     def test_packaged_app_identity_architecture_and_keys(self):
         keys = {"stable": "first_public", "preview": "second_public"}
         app = (b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0d\x86"
-               + release.APP_ID.encode() + b"first_public second_public")
+               + release.APP_ID.encode() + b"first_public second_public ThousandPonds-Updater")
         release.check_program(app, keys)
+        fixture = app.replace(b"ThousandPonds-Updater", b"update-fixture")
+        release.check_program(fixture, keys, local_fixture=True)
+        for rejected in (fixture, app + b"update-fixture", app.replace(b"ThousandPonds-Updater", b"")):
+            with self.assertRaises(release.Invalid):
+                release.check_program(rejected, keys)
         for marker in (b"MZ", b"d\x86", b"thousandponds", b"second_public", b"first_public"):
             with self.assertRaises(release.Invalid):
                 release.check_program(app.replace(marker, b"_"), keys)

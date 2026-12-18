@@ -114,7 +114,7 @@ def node():
     return binary
 
 
-def verify_resources(path, version):
+def verify_resources(path, version, *, desktop=False):
     # Windows supplies the localized version table. Never run or load the installer as code.
     winver = ctypes.WinDLL("version.dll", winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
     size = winver.GetFileVersionInfoSizeW(str(path), None)
@@ -130,24 +130,31 @@ def verify_resources(path, version):
 
     ptr, length = query(r"\VarFileInfo\Translation")
     require(length % 4 == 0, "Invalid PE language table")
+    fields = {"ProductVersion": version, "FileVersion": version}
+    if not desktop:
+        fields["ProductName"] = PRODUCT
     for lang, page in struct.iter_unpack("<HH", ctypes.string_at(ptr, length)):
-        for key, expected in (("ProductName", PRODUCT), ("ProductVersion", version), ("FileVersion", version)):
+        for key, expected in fields.items():
             field, count = query(rf"\StringFileInfo\{lang:04x}{page:04x}\{key}")
             require(count <= 128 and ctypes.wstring_at(field, count).rstrip("\0") == expected,
                     "Installer product or version does not match")
 
 
-def check_program(app, keys):
+def check_program(app, keys, *, local_fixture=False):
     # The NSIS bootstrapper itself can be PE32. Inspect the packaged desktop executable.
     require(len(app) >= 64 and app[:2] == b"MZ", "Desktop executable missing")
     pe, = struct.unpack_from("<I", app, 60)
     require(app[pe:pe + 6] == b"PE\0\0\x64\x86" and APP_ID.encode() in app,
             "Expected the ThousandPonds x86_64 executable")
+    # These are the distinct runtime constants for the two mutually exclusive
+    # transports. Refuse a test build even if both expected keys are present.
+    require((b"ThousandPonds-Updater" in app) != local_fixture and
+            (b"update-fixture" in app) == local_fixture, "Unexpected updater transport")
     require(all(value.encode("ascii") in app for value in keys.values()),
             "Packaged application is missing one or both channel public keys")
 
 
-def check_installer(path, version, keys):
+def check_installer(path, version, keys, *, local_fixture=False):
     with path.open("rb") as setup:
         require(setup.read(2) == b"MZ", "The installer is not a Windows executable")
     config = ROOT / "desktop/src-tauri"
@@ -171,7 +178,13 @@ def check_installer(path, version, keys):
         finally:
             if process.poll() is None:
                 process.kill()
-    check_program(program, keys)
+    check_program(program, keys, local_fixture=local_fixture)
+    # GetFileVersionInfoW reads metadata without loading executable code.
+    # Use a fixed filename in our new staging directory, outside the output.
+    desktop = path.parent.parent / "desktop.exe"
+    with desktop.open("xb") as f:
+        f.write(program)
+    verify_resources(desktop, version, desktop=True)
 
 
 # The pinned Tauri CLI signs only. Use Node's built-in Ed25519 verifier with
@@ -246,7 +259,7 @@ def build_files(folder, installer, version, channel, notes, pub):
     (folder / "RELEASE_NOTES.md").write_bytes(notes.encode("utf-8"))
 
 
-def prepare(installer, output, version, channel, notes):
+def prepare(installer, output, version, channel, notes, *, local_fixture=False):
     require(sys.platform == "win32", "Signing requires a Windows build environment")
     require(installer.name == f"{PRODUCT}_{version}_x64-setup.exe", "Unexpected NSIS filename")
     require(not output.exists() and not output.is_symlink() and output.parent.is_dir(),
@@ -260,7 +273,7 @@ def prepare(installer, output, version, channel, notes):
         folder.mkdir()
         target = folder / f"ThousandPonds_{version}_x64-setup.exe"
         target.write_bytes(read_file(installer, MAX_INSTALLER))
-        check_installer(target, version, keys)
+        check_installer(target, version, keys, local_fixture=local_fixture)
         build_files(folder, target, version, channel, notes, keys[channel])
         # Windows rename refuses to replace an output that appeared during signing.
         folder.rename(output)
@@ -270,7 +283,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--version", required=True)
     parser.add_argument("--channel", required=True, choices=CHANNELS)
-    parser.add_argument("--notes", type=Path)
     parser.add_argument("--installer", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--check-notes", action="store_true")
@@ -280,7 +292,7 @@ def main():
     if not args.check_notes and not (args.installer and args.output):
         parser.error("specify --installer and --output to sign, or --check-notes to validate only")
     try:
-        notes = read_notes(args.version, args.channel, args.notes)
+        notes = read_notes(args.version, args.channel)
         if not args.check_notes:
             prepare(args.installer, args.output.absolute(), args.version, args.channel, notes)
     except Invalid as error:

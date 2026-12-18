@@ -92,21 +92,22 @@ fn registration_matches(exe: &Path, version: &str, read: impl Fn(&str) -> Option
         && expected("UninstallString", &format!(r#""{dir}\uninstall.exe""#))
 }
 
+// FindWixInstall concatenates registry fields without a separator. Missing
+// fields are empty strings, so a boundary inside the product is significant.
+fn matches_machine_install(display: &str, publisher: &str) -> bool {
+    format!("{display}{publisher}").eq_ignore_ascii_case(&format!("{PRODUCT}{PUBLISHER}"))
+}
+
 // The stock reinstall page prefers a matching machine-wide WiX installation
 // to HKCU even in /UPDATE mode. Do not enter that migration path.
 fn no_machine_install() -> windows_registry::Result<bool> {
     let apps = LOCAL_MACHINE.open(UNINSTALL)?;
     for name in apps.keys()? {
         let app = apps.open(name)?;
-        // FindWixInstall compares the concatenation without a separator.
-        if let Ok(display) = app.get_string("DisplayName")
-            && let Some(suffix) = display.strip_prefix(PRODUCT)
-            && format!(
-                "{suffix}{}",
-                app.get_string("Publisher").unwrap_or_default()
-            )
-            .eq_ignore_ascii_case(PUBLISHER)
-        {
+        if matches_machine_install(
+            &app.get_string("DisplayName").unwrap_or_default(),
+            &app.get_string("Publisher").unwrap_or_default(),
+        ) {
             return Ok(false);
         }
     }
@@ -124,6 +125,8 @@ pub(super) fn installed(version: &str) -> Result<(), String> {
         .map_err(|_| UNREGISTERED)?;
     if !registration_matches(&exe, version, |k| key.get_value(k).ok())
         || !local_directory(dir)
+        // The plugin stages verified bytes under the system temporary path.
+        || !local_directory(&env::temp_dir())
         || !regular_file(&exe)
         || !regular_file(&dir.join("uninstall.exe"))
         || !no_machine_install().unwrap_or(false)
@@ -186,6 +189,20 @@ pub(super) fn exclusive() -> Result<File, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocks_every_field_split_the_installer_would_consider_for_migration() {
+        let target = format!("{PRODUCT}{PUBLISHER}");
+        for offset in (0..=target.len()).filter(|&i| target.is_char_boundary(i)) {
+            assert!(matches_machine_install(
+                &target[..offset],
+                &target[offset..]
+            ));
+        }
+        assert!(matches_machine_install(PRODUCT, "WATER555"));
+        assert!(!matches_machine_install(PRODUCT, ""));
+        assert!(!matches_machine_install("无关程序", PUBLISHER));
+    }
 
     #[test]
     fn requires_exact_nsis_registration_for_the_running_installation() {

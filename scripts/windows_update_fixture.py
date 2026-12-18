@@ -1,6 +1,7 @@
 """Create isolated Windows updater inputs. Only disposable GitHub runners use them."""
 from base64 import b64decode, b64encode
 from hashlib import file_digest
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 DESKTOP = ROOT / "desktop"
@@ -90,11 +92,22 @@ def prepare(out, scratch):
     sign_env["TAURI_SIGNING_PRIVATE_KEY"] = (scratch / "preview").read_text(encoding="ascii").strip()
     sign_env["TAURI_SIGNING_PRIVATE_KEY_PASSWORD"] = password
     preview = out / "preview"
-    subprocess.run(
-        [sys.executable, "-B", ROOT / "scripts/prepare_release.py", "--channel", "preview",
-         "--version", NEW, "--installer", new, "--output", preview],
-        env=sign_env, cwd=ROOT, check=True,
-    )
+    spec = importlib.util.spec_from_file_location("release", ROOT / "scripts/prepare_release.py")
+    release = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(release)
+    # The release CLI has no switch that accepts a fixture. Exercise both checks
+    # before signing with the disposable key and never export it to a build.
+    with patch.dict(os.environ, sign_env, clear=True):
+        notes = release.read_notes(NEW, "preview")
+        try:
+            release.prepare(new, preview, NEW, "preview", notes)
+        except release.Invalid as exc:
+            if str(exc) != "Unexpected updater transport":
+                raise
+        else:
+            raise RuntimeError("The release gate accepted a local transport")
+        release.prepare(new, preview, NEW, "preview", notes, local_fixture=True)
+    print("PASS  Refused the fixture in production and verified local signatures", flush=True)
     # Hash the actual bundled PE. Tauri patches the bundle type before packaging.
     seven = Path(os.environ["ProgramFiles"]) / "7-Zip/7z.exe"
     subprocess.run(
