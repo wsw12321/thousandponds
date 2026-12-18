@@ -71,6 +71,36 @@ async fn dispatch<R: tauri::Runtime>(
     .unwrap_or_else(|_| json!({"ok": false, "error": "本地服务未能完成操作，请刷新检查。"})))
 }
 
+// WebView2 initialization pumps the Windows message loop. A second launch
+// can arrive after the HWND is created but before Tauri registers "main".
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Activation(std::sync::atomic::AtomicU8);
+
+#[cfg(any(windows, test))]
+impl Activation {
+    const REQUESTED: u8 = 1;
+    const READY: u8 = 2;
+
+    fn request(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0.fetch_or(Self::REQUESTED, SeqCst) & Self::READY != 0
+    }
+
+    fn ready(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0.swap(Self::READY, SeqCst) == Self::REQUESTED
+    }
+}
+
+fn activate(app: &AppHandle) {
+    #[cfg(windows)]
+    if !app.state::<Activation>().request() {
+        return;
+    }
+    show(app);
+}
+
 fn show(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -135,8 +165,13 @@ fn main() {
     if let Some(status) = terminal::run_helper(std::env::args_os().skip(1).collect()) {
         std::process::exit(status);
     }
-    let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.manage(Activation::default());
+    let builder = builder
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            activate(app)
+        }))
         .plugin(tauri_plugin_dialog::init());
     #[cfg(windows)]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
@@ -163,6 +198,8 @@ fn main() {
         });
 
     app.run(|handle, event| match event {
+        #[cfg(windows)]
+        RunEvent::Ready if handle.state::<Activation>().ready() => show(handle),
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => show(handle),
         RunEvent::ExitRequested { api, .. } => {
@@ -197,6 +234,19 @@ mod tests {
         fn set_enabled(&self, _: bool) -> Result<(), String> {
             Err("测试不更改登录项".into())
         }
+    }
+
+    #[test]
+    fn activation_during_webview_setup_is_delivered_once_on_ready() {
+        let startup = Activation::default();
+        assert!(!startup.request());
+        assert!(!startup.request());
+        assert!(startup.ready());
+        assert!(!startup.ready());
+        assert!(startup.request());
+        let background = Activation::default();
+        assert!(!background.ready());
+        assert!(background.request());
     }
 
     #[test]

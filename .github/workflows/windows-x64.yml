@@ -71,6 +71,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --release --locked -p thousandponds-runtime --lib interactive::windows_environment::installed_cli_preflight -- --ignored --exact --nocapture
       - name: Test locally signed updates through the installed Windows WebView2
+        if: always() && !cancelled() && steps.smoke.outcome != 'skipped'
         run: |
           if ("${{ runner.environment }}" -ne 'github-hosted') { throw 'Disposable runner required' }
           $root = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'com.water555.thousandponds'
