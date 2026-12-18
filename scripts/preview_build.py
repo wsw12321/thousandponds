@@ -24,6 +24,8 @@ DESKTOP = common.ROOT / "desktop"
 # downloaded bytes were checked. A changed "continuous" plugin needs review.
 TAURI_TOOLS = "https://github.com/tauri-apps/binary-releases/releases/download/"
 LINUX_TOOLS = (
+    ("runtime-x86_64", "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64",
+     944632, "617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46"),
     ("AppRun-x86_64", TAURI_TOOLS + "apprun-old/AppRun-x86_64",
      31552, "f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f"),
     ("linuxdeploy-07333c6-x86_64/linuxdeploy-07333c6-x86_64.AppImage",
@@ -96,6 +98,7 @@ def compile_package(target, version, work):
                    cwd=DESKTOP, env=env, check=True)
     if target == "linux":
         prepare_tools(Path(env.get("XDG_CACHE_HOME", "")))
+        env["LDAI_RUNTIME_FILE"] = str(Path(env["XDG_CACHE_HOME"]) / "tauri/runtime-x86_64")
     config = work / "version.json"
     config.write_text(json.dumps({"version": version}), encoding="utf-8")
     for channel, value in common.keys().items():
