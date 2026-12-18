@@ -28,6 +28,7 @@ pub(crate) fn enqueue(
     session: Option<&str>,
     parent: Option<&Task>,
     prompt: &str,
+    phase: Phase,
 ) -> Result<Task> {
     require(bounded(prompt, 16384), "任务内容需为 1 至 16384 个字符")?;
     let tid = id();
@@ -64,8 +65,8 @@ pub(crate) fn enqueue(
     };
     db.execute(
         "INSERT INTO tasks(id,root_id,assistant_id,initiator_id,parent_id,tree_id,session_id,
-        service_id,backend,prompt,status,created_at,updated_at)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'queued',?11,?11)",
+        service_id,backend,prompt,status,created_at,updated_at,phase)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'queued',?11,?11,?12)",
         params![
             tid,
             owner.root_id,
@@ -77,7 +78,8 @@ pub(crate) fn enqueue(
             sid,
             backend,
             prompt,
-            now()
+            now(),
+            phase
         ],
     )?;
     event(db, &tid, "queued", "任务已排队")?;
@@ -114,7 +116,7 @@ fn wake(db: &Connection, child: &Task) -> Result<()> {
         }
         let changed = db.execute(
             "UPDATE tasks SET status='queued',updated_at=?1 WHERE id=?2 AND status='waiting'
-            AND (EXISTS (SELECT 1 FROM tool_calls WHERE task_id=?2 AND child_id=?3)
+            AND (phase='summarizing' OR EXISTS (SELECT 1 FROM tool_calls WHERE task_id=?2 AND child_id=?3)
               OR EXISTS (SELECT 1 FROM delegation_members WHERE task_id=?2 AND child_id=?3))",
             params![now(), parent, child.id],
         )?;
@@ -131,7 +133,7 @@ impl Store {
         session_id: Option<&str>,
         prompt: &str,
     ) -> Result<Task> {
-        self.submit_inner(assistant_id, session_id, prompt, None, false)
+        self.submit_inner(assistant_id, session_id, prompt, None, false, None)
     }
 
     /// Check the version displayed at confirmation inside the same transaction
@@ -143,7 +145,14 @@ impl Store {
         prompt: &str,
         service_id: &str,
     ) -> Result<Task> {
-        self.submit_inner(assistant_id, session_id, prompt, Some(service_id), false)
+        self.submit_inner(
+            assistant_id,
+            session_id,
+            prompt,
+            Some(service_id),
+            false,
+            None,
+        )
     }
 
     /// Queue a follow-up on the selected service version. Its context is built
@@ -155,7 +164,27 @@ impl Store {
         prompt: &str,
         service_id: &str,
     ) -> Result<Task> {
-        self.submit_inner(assistant_id, session_id, prompt, Some(service_id), true)
+        self.submit_with_mode(assistant_id, session_id, prompt, service_id, None)
+    }
+
+    /// Only the first owner message selects the mode. Further messages inherit
+    /// it, including when sent directly to a delegated conversation.
+    pub fn submit_with_mode(
+        &self,
+        assistant_id: &str,
+        session_id: Option<&str>,
+        prompt: &str,
+        service_id: &str,
+        recursive: Option<bool>,
+    ) -> Result<Task> {
+        self.submit_inner(
+            assistant_id,
+            session_id,
+            prompt,
+            Some(service_id),
+            true,
+            recursive,
+        )
     }
 
     fn submit_inner(
@@ -165,6 +194,7 @@ impl Store {
         prompt: &str,
         expected: Option<&str>,
         allow_queue: bool,
+        recursive: Option<bool>,
     ) -> Result<Task> {
         self.write(|db| {
             let owner = assistant(db, assistant_id)?;
@@ -176,7 +206,7 @@ impl Store {
                 expected.is_none_or(|v| v == sid),
                 "模型服务已变更，请重新确认",
             )?;
-            let session = if let Some(session) = session_id {
+            let (session, recursive) = if let Some(session) = session_id {
                 let allowed: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sessions
                     WHERE id=?1 AND assistant_id=?2 AND service_id=?3)",
@@ -192,11 +222,23 @@ impl Store {
                     )?;
                     require(!busy, "当前会话还有未结束请求")?;
                 }
-                session.to_owned()
+                let inherited: bool = db.query_row(
+                    "SELECT phase<>'standard' FROM tasks WHERE session_id=?1 ORDER BY rowid LIMIT 1",
+                    [session], |r| r.get(0),
+                )?;
+                require(recursive.is_none_or(|mode| mode == inherited), "更换委派模式请新建会话")?;
+                (session.to_owned(), inherited)
             } else {
-                new_session(db, assistant_id, sid)?
+                (new_session(db, assistant_id, sid)?, recursive.unwrap_or(false))
             };
-            enqueue(db, &owner, Backend::Responses, Some(&session), None, prompt)
+            let phase = if recursive {
+                let config = db::service(db, sid)?.service;
+                require(config.configured && config.allow_delegation, "用户未授权此服务递归分派")?;
+                Phase::Planning
+            } else {
+                Phase::Standard
+            };
+            enqueue(db, &owner, Backend::Responses, Some(&session), None, prompt, phase)
         })
     }
 
@@ -211,6 +253,7 @@ impl Store {
                 None,
                 None,
                 prompt,
+                Phase::Standard,
             )
         })
     }
@@ -299,6 +342,10 @@ impl Store {
         require(bounded(result, MAX_RESULT), "任务结果为空或过长")?;
         self.write(|db| {
             let current = leased(db, lease)?;
+            require(
+                !success || current.phase != Phase::Planning,
+                "任务尚未完成拆分判断",
+            )?;
             let (status, detail) = if success {
                 (Status::Succeeded, "任务成功")
             } else {

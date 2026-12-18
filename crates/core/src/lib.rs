@@ -4,11 +4,13 @@
 mod assistants;
 mod context;
 mod db;
+mod delegation;
 mod model;
 mod providers;
 mod tasks;
 mod tools;
 
+pub use delegation::Decision;
 pub use model::*;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::{
