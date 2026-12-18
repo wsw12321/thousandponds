@@ -8,6 +8,8 @@
 
 在「运行设置 → 软件更新」选择正式版或预览版，点击「检查更新」查看版本、大小和发行说明。配置签名和更新源后，Windows x64 当前用户安装版和 Linux x86_64 AppImage 可在确认后下载、安装并重启。默认构建未配置签名，旧预览包需先手动安装首个支持更新的版本。
 
+维护者可参阅[预览签名和升级验收](docs/v1/预览签名.md)，了解双平台构建、人工审核及正式启用前的要求。
+
 Linux 用户请在自己的非共享可写目录直接运行官方 AppImage，保留原文件名或改为 `ThousandPonds.AppImage`。通过 `.deb`、`.rpm` 或 Flatpak 安装的用户请沿用原包管理器或手动升级。macOS 仍需手动升级。详见[桌面更新与版本说明](docs/v1/桌面更新.md)。
 
 准备 Node.js 24、Rust 和 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)，从仓库根目录运行。

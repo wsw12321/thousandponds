@@ -1,0 +1,40 @@
+name: Preview signing checks
+on:
+  push:
+    branches: [feat/preview-release-signing]
+  pull_request:
+    paths:
+      - .github/workflows/preview-*.yml
+      - release-notes/**
+      - scripts/preview_*
+      - scripts/test_preview_*
+      - scripts/prepare_release.py
+      - desktop/package-lock.json
+
+permissions:
+  contents: read
+
+jobs:
+  fixtures:
+    if: github.repository == 'wsw12321/thousandponds' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - name: Check both pins, build isolation, approval policy and signer integrity
+        run: |
+          python3 -IB scripts/test_prepare_release.py Preflight
+          for suite in common build gate tool; do
+            python3 -IB "scripts/test_preview_${suite}.py" -v
+          done
+      - name: Exercise signing and verification only with disposable keys and dummy data
+        run: |
+          python3 -IB scripts/preview_tool.py install "$RUNNER_TEMP/test-tool"
+          python3 -IB scripts/test_preview_sign.py --tool "$RUNNER_TEMP/test-tool" -v

@@ -1,0 +1,120 @@
+name: Inspect a native preview package
+on:
+  workflow_call:
+    inputs:
+      platform:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      stage:
+        type: boolean
+        default: false
+    outputs:
+      receipt:
+        description: Independent native inspection of the exact staged bytes
+        value: ${{ jobs.inspect.outputs.receipt }}
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version }}
+  PLATFORM: ${{ inputs.platform }}
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'wsw12321/thousandponds' && github.event.repository.private == false &&
+      (inputs.platform == 'linux' || inputs.platform == 'windows') &&
+      (!inputs.stage || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+       github.event.inputs.confirm_staging == 'true' && github.sha == github.event.inputs.source_sha))
+    runs-on: ${{ inputs.platform == 'windows' && 'windows-2022' || 'ubuntu-22.04' }}
+    timeout-minutes: 45
+    outputs:
+      receipt: ${{ steps.build.outputs.receipt }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.13.17'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - name: Install native AppImage dependencies
+        if: inputs.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential curl wget file libwebkit2gtk-4.1-dev \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev squashfs-tools libfuse2 patchelf
+      - name: Use the native Rust target
+        shell: pwsh
+        run: |
+          $target = if ($IsWindows) { 'x86_64-pc-windows-msvc' } else { 'x86_64-unknown-linux-gnu' }
+          rustup toolchain install "1.100.1-$target" --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=1.100.1-$target" >> $env:GITHUB_ENV
+      - name: Build and inspect with the two reviewed public keys
+        id: build
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/native-target
+          XDG_CACHE_HOME: ${{ runner.temp }}/preview-cache
+        run: |
+          python -IB scripts/preview_build.py build --source $env:GITHUB_SHA --version $env:VERSION --platform $env:PLATFORM --output "$env:RUNNER_TEMP/staging"
+      - name: Repeat inspection without signing or uploading
+        if: ${{ !inputs.stage }}
+        shell: pwsh
+        run: |
+          python -IB scripts/preview_build.py inspect --source $env:GITHUB_SHA --version $env:VERSION --platform $env:PLATFORM --input "$env:RUNNER_TEMP/staging"
+      - name: Transfer one opaque file only for an authorized future manual run
+        if: inputs.stage && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/staging/${{ inputs.platform }}.bin
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
+
+  inspect:
+    if: inputs.stage && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ${{ inputs.platform == 'windows' && 'windows-2022' || 'ubuntu-22.04' }}
+    timeout-minutes: 10
+    outputs:
+      receipt: ${{ steps.inspect.outputs.receipt }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.13.17'
+      - if: inputs.platform == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends squashfs-tools
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.platform }}.bin
+          skip-decompress: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/inspection
+      - name: Validate packages on a separate clean runner
+        id: inspect
+        shell: pwsh
+        run: |
+          python -IB scripts/preview_build.py inspect --source $env:GITHUB_SHA --version $env:VERSION --platform $env:PLATFORM --input "$env:RUNNER_TEMP/inspection"
+      - name: Compare the fresh receipt with the build
+        shell: pwsh
+        env:
+          ORIGINAL: ${{ needs.build.outputs.receipt }}
+          INSPECTED: ${{ steps.inspect.outputs.receipt }}
+        run: |
+          if (!$env:INSPECTED -or $env:ORIGINAL -cne $env:INSPECTED) { throw 'Package identity mismatch' }
+          "Checked $env:PLATFORM package from $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
+          $env:INSPECTED >> $env:GITHUB_STEP_SUMMARY
