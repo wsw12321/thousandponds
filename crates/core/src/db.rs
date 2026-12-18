@@ -189,7 +189,7 @@ impl Store {
             )?,
             sessions: list(
                 &tx,
-                "SELECT * FROM sessions ORDER BY rowid",
+                "SELECT * FROM sessions ORDER BY created_at,rowid",
                 [],
                 Session::read,
             )?,

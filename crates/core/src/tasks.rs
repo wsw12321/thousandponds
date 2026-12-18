@@ -346,10 +346,35 @@ impl Store {
                 !success || current.phase != Phase::Planning,
                 "任务尚未完成拆分判断",
             )?;
-            let (status, detail) = if success {
-                (Status::Succeeded, "任务成功")
+            // A model cannot promote an incomplete branch to a successful
+            // delivery. Propagate partial failure all the way to the root.
+            let partial;
+            let (status, detail, result) = if !success {
+                (Status::Failed, "任务失败", result)
+            } else if current.phase == Phase::Summarizing {
+                let (done, total): (i64, i64) = db.query_row(
+                    "SELECT count(*) FILTER(WHERE status='succeeded'), count(*)
+                     FROM tasks WHERE parent_id=?1",
+                    [&current.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                if done == 0 {
+                    (
+                        Status::Failed,
+                        "没有可汇总的成果",
+                        "子任务均未成功，请查看各支流的任务记录",
+                    )
+                } else if done < total {
+                    partial = format!("汇总不完整，仅 {done}/{total} 个子任务成功。\n{result}")
+                        .chars()
+                        .take(MAX_RESULT)
+                        .collect::<String>();
+                    (Status::Failed, "部分子任务未成功", partial.as_str())
+                } else {
+                    (Status::Succeeded, "汇总完成", result)
+                }
             } else {
-                (Status::Failed, "任务失败")
+                (Status::Succeeded, "任务成功", result)
             };
             transition(db, &current.id, status, Some(result), detail)?;
             wake(db, &current)

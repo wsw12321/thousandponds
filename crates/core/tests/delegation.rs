@@ -225,3 +225,33 @@ fn limits_fail_closed_without_turning_coordinators_into_workers() {
     assert_eq!(before.sessions.len(), after.sessions.len());
     assert!(db.finish(&next, true, "越权").is_err());
 }
+
+#[test]
+fn a_model_cannot_claim_success_after_children_failed_or_were_cancelled() {
+    for partial in [false, true] {
+        let (_dir, db, root, sid) = setup(true);
+        let top = start(&db, &root, &sid);
+        db.decide(&top, split(&["甲", "乙"])).unwrap();
+        let a = take(&db);
+        let b = take(&db);
+        db.cancel(&a.task.id).unwrap();
+        if partial {
+            db.decide(&b, leaf()).unwrap();
+            db.finish(&take(&db), true, "乙结果").unwrap();
+        } else {
+            db.finish(&b, false, "计划无效").unwrap();
+        }
+        let summary = take(&db);
+        assert_eq!(summary.task.phase, Phase::Summarizing);
+        db.finish(&summary, true, "全部完成").unwrap();
+        let view = db.snapshot().unwrap();
+        let task = &view.tasks[0];
+        assert_eq!(task.status, Status::Failed);
+        let result = task.result.as_deref().unwrap();
+        if partial {
+            assert!(result.starts_with("汇总不完整，仅 1/2"));
+        } else {
+            assert!(!result.contains("全部完成"));
+        }
+    }
+}

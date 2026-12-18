@@ -17,6 +17,10 @@ fn legacy(path: &std::path::Path) -> Connection {
             service_id,backend,prompt,status,created_at,updated_at) VALUES
             ('p','top','top',NULL,NULL,'p','original','s','responses','父任务','waiting',2,2),
             ('c','top','sub','top','p','p',NULL,'s','responses','分派内容','interrupted',3,3);
+         INSERT INTO sessions VALUES('newer','sub','s',4);
+         INSERT INTO tasks(id,root_id,assistant_id,tree_id,session_id,service_id,backend,
+            prompt,status,result,created_at,updated_at)
+            VALUES('latest','top','sub','latest','newer','s','responses','新消息','succeeded','答复',4,4);
          INSERT INTO tool_calls(task_id,call_id,output,child_id) VALUES('p','assign','[]','c');
          INSERT INTO events(task_id,kind,detail,created_at) VALUES('c','queued','原事件',3);",
     )
@@ -31,7 +35,8 @@ fn v1_assignment_becomes_a_durable_session_and_blocks_early_delivery() {
     drop(legacy(&path));
     let store = Store::open(&path).unwrap();
     let view = store.snapshot().unwrap();
-    assert_eq!(view.sessions.len(), 2);
+    assert_eq!(view.sessions.len(), 3);
+    assert_eq!(view.sessions.last().unwrap().id, "newer");
     assert_eq!(view.events[0].detail, "原事件");
     let child = &view.tasks[1];
     assert_eq!(child.phase, Phase::Standard);
@@ -49,7 +54,7 @@ fn v1_assignment_becomes_a_durable_session_and_blocks_early_delivery() {
     drop(store);
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.snapshot().unwrap().sessions.len(), 2);
+    assert_eq!(store.snapshot().unwrap().sessions.len(), 3);
     store.retry("c").unwrap();
     let first = store.claim(4, 2).unwrap().unwrap();
     assert_eq!(first.task.id, "c");
@@ -93,6 +98,6 @@ fn broken_foreign_key_rolls_back_migration() {
     assert_eq!(
         old.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        1
+        2
     );
 }

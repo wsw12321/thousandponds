@@ -51,7 +51,13 @@ pub(super) fn run(runtime: &dyn Runtime, job: &Job<'_>) -> Result<Option<String>
     let instructions = match task.phase {
         Phase::Planning => PLAN,
         Phase::Summarizing => {
-            input["children"] = json!(job.store.reports(job.lease).map_err(storage)?);
+            let children = job.store.reports(job.lease).map_err(storage)?;
+            if !children.iter().any(|child| child["status"] == "succeeded") {
+                return Err(TurnError::Failed(
+                    "子任务均未成功，请查看各支流的任务记录".into(),
+                ));
+            }
+            input["children"] = json!(children);
             SUMMARY
         }
         _ => return Err(TurnError::Failed("任务不在协调阶段".into())),
