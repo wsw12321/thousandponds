@@ -91,7 +91,7 @@ fn request(
         if is_stream(&response) {
             read_stream(response)?
         } else {
-            completed(&decode(&read_json(response)?)?, String::new())?
+            completed(&decode(&read_json(response)?)?, None)?
         }
     } else {
         let turn = if is_stream(&response) {
@@ -110,15 +110,27 @@ fn request(
     Ok(text)
 }
 
-fn append(item: &Value, text: &mut String) -> Result<(), TurnError> {
-    if item.get("status").is_some_and(|s| s != "completed") {
-        return Err(protocol());
-    }
+fn append(item: &Value, text: &mut Option<String>) -> Result<(), TurnError> {
     if item["type"] == "reasoning" {
+        if !item["status"].is_null() && item["status"] != "completed" {
+            return Err(protocol());
+        }
         return Ok(());
     }
-    if item["type"] != "message" || item["role"] != "assistant" {
+    if item["type"] != "message"
+        || item["role"] != "assistant"
+        || item.get("status").is_some_and(|s| s != "completed")
+    {
         return Err(protocol());
+    }
+    // Distinguish a commentary-only message list from a missing output list.
+    // A gateway dropping phase in the final envelope must not promote a draft.
+    let text = text.get_or_insert_with(String::new);
+    match &item["phase"] {
+        Value::Null => (),
+        phase if phase == "final_answer" => (),
+        phase if phase == "commentary" => return Ok(()),
+        _ => return Err(protocol()),
     }
     for part in item["content"].as_array().ok_or_else(protocol)? {
         if part["type"] != "output_text" {
@@ -132,14 +144,14 @@ fn append(item: &Value, text: &mut String) -> Result<(), TurnError> {
     Ok(())
 }
 
-fn completed(response: &Value, done: String) -> Result<String, TurnError> {
+fn completed(response: &Value, done: Option<String>) -> Result<String, TurnError> {
     if response["status"] != "completed"
         || !response["error"].is_null()
         || !response["incomplete_details"].is_null()
     {
         return Err(protocol());
     }
-    let mut text = String::new();
+    let mut text = None;
     if let Some(output) = response.get("output") {
         for item in output.as_array().ok_or_else(protocol)? {
             append(item, &mut text)?;
@@ -147,17 +159,16 @@ fn completed(response: &Value, done: String) -> Result<String, TurnError> {
     }
     // Some gateways omit the output in the final envelope. Never act on
     // conflicting assignments or on deltas without completed message items.
-    if !done.is_empty() {
-        if !text.is_empty() && text != done {
-            return Err(protocol());
-        }
-        return Ok(done);
+    if let (Some(first), Some(last)) = (&done, &text)
+        && first != last
+    {
+        return Err(protocol());
     }
-    Ok(text)
+    done.or(text).filter(|s| !s.is_empty()).ok_or_else(protocol)
 }
 
 fn read_stream(response: impl std::io::Read) -> Result<String, TurnError> {
-    let mut done = String::new();
+    let mut done = None;
     for frame in stream::events(response) {
         let event: Value = decode(frame?.as_bytes())?;
         if !event["error"].is_null() || !event["response"]["error"].is_null() {

@@ -749,6 +749,55 @@ fn coordinator_accepts_responses_json_and_completed_streams_at_the_bound_endpoin
 }
 
 #[test]
+fn coordinator_uses_only_final_responses_messages_for_plans() {
+    let svc = Service {
+        url: "https://api.example.invalid/v1".into(),
+        ..service()
+    };
+    let draft = r#"{"kind":"leaf","reason":"单项检查"}"#;
+    let plan = r#"{"kind":"split","tasks":[{"name":"成本","prompt":"汇总成本"},{"name":"风险","prompt":"列出风险"}]}"#;
+    let mut progress = message(draft);
+    progress["phase"] = json!("commentary");
+    let mut answer = message(plan);
+    answer["phase"] = json!("final_answer");
+    let mut unknown = message(draft);
+    unknown["phase"] = json!("preview");
+    let reasoning = json!({"type":"reasoning","status":null});
+    let progress_done = json!({"type":"response.output_item.done","item":progress});
+    let dropped_phase = json!({"type":"response.completed","response":{
+        "status":"completed","output":[message(draft)]}});
+    let wire = format!("data: {progress_done}\n\ndata: {dropped_phase}\n\n");
+    let (addr, server) = gateway_reply(Protocol::Openai, "200 OK", "text/event-stream", &wire);
+    assert!(coordinate_local(&svc, &key(), "分派", "检查", addr).is_err());
+    server.join().unwrap();
+
+    for (items, expected) in [
+        (vec![progress.clone()], None),
+        (vec![unknown], None),
+        (vec![reasoning, progress.clone(), answer], Some(plan)),
+        (vec![progress, message(plan)], Some(plan)),
+    ] {
+        let json = json!({"status":"completed","output":items});
+        let mut stream = String::new();
+        for item in &items {
+            let done = json!({"type":"response.output_item.done","item":item});
+            stream.push_str(&format!("data: {done}\n\n"));
+        }
+        let end = json!({"type":"response.completed","response":{"status":"completed"}});
+        stream.push_str(&format!("data: {end}\n\n"));
+        for (mime, body) in [
+            ("application/json", json.to_string()),
+            ("text/event-stream", stream),
+        ] {
+            let (addr, server) = gateway_reply(Protocol::Openai, "200 OK", mime, &body);
+            let result = coordinate_local(&svc, &key(), "分派", "检查", addr);
+            server.join().unwrap();
+            assert_eq!(result.ok().as_deref(), expected);
+        }
+    }
+}
+
+#[test]
 fn coordinator_rejects_incomplete_conflicting_and_unsafe_responses() {
     let svc = Service {
         url: "https://api.example.invalid/v1".into(),
