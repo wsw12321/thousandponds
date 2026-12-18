@@ -105,6 +105,8 @@ fn selection(backend: &str, mode: &str) -> Result<(Backend, Mode), String> {
 fn prepare(backend: &str, mode: &str, dir: &Path) -> Result<Launch, String> {
     let (backend, mode) = selection(backend, mode)?;
     let (dir, identity) = directory(dir)?;
+    #[cfg(windows)]
+    crate::windows_storage::check_project_scope(&dir, identity)?;
     let executable = cli::verified_native(backend).map_err(|e| e.to_string())?;
     Ok(Launch {
         backend,

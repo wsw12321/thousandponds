@@ -26,8 +26,7 @@ fn candidates(backend: Backend) -> Result<Vec<PathBuf>> {
                 && let Ok(target) = fs::read_link(root.join("current"))
             {
                 let release = root.join(r"releases\0.178.0-x86_64-pc-windows-msvc");
-                if target == release
-                    || target == PathBuf::from(format!(r"\\?\{}", release.display()))
+                if target == release || target == Path::new(&format!(r"\\?\{}", release.display()))
                 {
                     paths.push(release.join(r"bin\codex.exe"));
                 }

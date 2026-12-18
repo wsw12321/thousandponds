@@ -320,17 +320,22 @@ fn inspect(file: &File, dir: bool) -> Option<BY_HANDLE_FILE_INFORMATION> {
     Some(info)
 }
 
+fn file_identity(info: &BY_HANDLE_FILE_INFORMATION) -> (u64, u64) {
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    (u64::from(info.dwVolumeSerialNumber), index)
+}
+
 pub(crate) fn directory(dir: &Path) -> Result<(PathBuf, (u64, u64)), String> {
     let path = checked_path(dir)
         .filter(|p| p.parent().is_some())
         .ok_or(PROJECT)?;
     let file = open_metadata(&path).map_err(|_| PROJECT)?;
     let info = inspect(&file, true).ok_or(PROJECT)?;
-    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    if index == 0 || !User::current()?.allowed(&file, false) {
+    let identity = file_identity(&info);
+    if identity.1 == 0 || !User::current()?.allowed(&file, false) {
         return Err(PROJECT.into());
     }
-    Ok((path, (u64::from(info.dwVolumeSerialNumber), index)))
+    Ok((path, identity))
 }
 
 pub(crate) fn ensure_private(dir: &Path) -> Result<(), String> {
@@ -369,6 +374,39 @@ pub(crate) fn check_files(dir: &Path, lock: &File) -> Result<(), String> {
             Err(e) if e.kind() == ErrorKind::NotFound => (),
             Ok(file) if valid(&file) => (),
             _ => return Err(STORAGE.into()),
+        }
+    }
+    Ok(())
+}
+
+// Do not put the app's private profile inside the chosen project or let
+// an app-internal folder become the project. Compare file IDs, including
+// short-name aliases, instead of case-sensitive path strings.
+pub(crate) fn check_project_scope(dir: &Path, identity: (u64, u64)) -> Result<(), String> {
+    let app = local_app_data()?.join("com.water555.thousandponds");
+    check_scope(dir, identity, &app)
+}
+
+fn check_scope(dir: &Path, identity: (u64, u64), app: &Path) -> Result<(), String> {
+    if !local_path(app) {
+        return Err(PROJECT.into());
+    }
+    let id = |path: &Path| -> Result<(u64, u64), String> {
+        let file = open_metadata(path).map_err(|_| PROJECT)?;
+        let info = inspect(&file, true).ok_or(PROJECT)?;
+        Ok(file_identity(&info))
+    };
+    for ancestor in app.ancestors() {
+        if ancestor.try_exists().map_err(|_| PROJECT)? && id(ancestor)? == identity {
+            return Err(PROJECT.into());
+        }
+    }
+    if app.try_exists().map_err(|_| PROJECT)? {
+        let app_id = id(app)?;
+        for ancestor in dir.ancestors() {
+            if id(ancestor)? == app_id {
+                return Err(PROJECT.into());
+            }
         }
     }
     Ok(())
@@ -439,6 +477,22 @@ mod tests {
         ensure_private(&project).unwrap();
         assert_ne!(directory(&project).unwrap().1, identity);
         assert!(directory(path.ancestors().last().unwrap()).is_err());
+    }
+
+    #[test]
+    fn reject_projects_above_or_inside_the_private_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("data");
+        let app = parent.join("app");
+        let child = app.join("terminal-v1");
+        let other = temp.path().join("sibling");
+        for path in [&parent, &app, &child, &other] {
+            ensure_private(path).unwrap();
+        }
+        for path in [&parent, &app, &child] {
+            assert!(check_scope(path, directory(path).unwrap().1, &app).is_err());
+        }
+        check_scope(&other, directory(&other).unwrap().1, &app).unwrap();
     }
 
     #[test]

@@ -104,7 +104,10 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .build(app)?;
 
     let config = &app.config().app.windows[0];
-    WebviewWindowBuilder::from_config(app, config)?
+    let builder = WebviewWindowBuilder::from_config(app, config)?;
+    #[cfg(windows)]
+    let builder = builder.incognito(true).general_autofill_enabled(false);
+    builder
         .on_navigation(local_document)
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .visible(!std::env::args_os().any(|arg| arg == "--background"))
