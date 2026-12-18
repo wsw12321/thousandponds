@@ -100,6 +100,11 @@ fn provider(job: &Job<'_>, target: Destination, requests: mpsc::Receiver<Request
 
 fn start(binary: &Path, job: &Job<'_>, target: Destination) -> Result<Option<String>> {
     job.check()?;
+    match job.lease.task.phase {
+        thousandponds_core::Phase::Standard => (),
+        thousandponds_core::Phase::Leaf if !job.bound.service.allow_delegation => (),
+        _ => return Err(invalid()),
+    }
     if !binary.is_absolute() || !binary.symlink_metadata().is_ok_and(|m| m.is_file()) {
         return Err(missing());
     }

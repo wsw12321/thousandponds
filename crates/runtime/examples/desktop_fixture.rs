@@ -120,6 +120,22 @@ struct Fixture {
 mod turns;
 
 impl Runtime for Fixture {
+    fn coordinate(&self, _: &Job<'_>, _: &str, input: &str) -> Result<String, TurnError> {
+        let data: Value = serde_json::from_str(input).unwrap();
+        let prompt = data["prompt"].as_str().unwrap();
+        if data["children"].is_array() {
+            return Ok(format!("汇总完成：{prompt}"));
+        }
+        let plan = match prompt {
+            "递归协作" => json!({"kind":"split","tasks":[
+                {"name":"资料组","prompt":"核对资料"},{"name":"排版组","prompt":"整理排版"}]}),
+            "核对资料" => json!({"kind":"split","tasks":[
+                {"name":"索引员","prompt":"等待取消"},{"name":"校对员","prompt":"校对目录"}]}),
+            _ => json!({"kind":"leaf","reason":"只有一项独立交付"}),
+        };
+        Ok(plan.to_string())
+    }
+
     fn agent(&self, job: &Job<'_>) -> Result<Option<String>, TurnError> {
         turns::drive(job, |input| {
             let last = input
@@ -178,7 +194,8 @@ impl Runtime for Fixture {
                     return Err(TurnError::Interrupted("模拟中断，请手动重试".into()));
                 }
                 "等待取消" => {
-                    for _ in 0..100 {
+                    for _ in 0..50 {
+                        job.check()?;
                         if self.stopping.load(Ordering::Relaxed) {
                             break;
                         }

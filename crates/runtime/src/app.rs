@@ -85,6 +85,7 @@ enum Request {
         authorized: bool,
         #[serde(deserialize_with = "Deserialize::deserialize")]
         session_id: Option<String>,
+        recursive: Option<bool>,
         prompt: String,
     },
     SubmitCli {
@@ -443,15 +444,22 @@ impl Desktop {
                 service_id,
                 authorized,
                 session_id,
+                recursive,
                 prompt,
             } => {
                 if !authorized {
                     return Err("缺少发送授权，任务未提交。".into());
                 }
                 Some(
-                    db.submit_queued(&assistant_id, session_id.as_deref(), &prompt, &service_id)
-                        .map_err(|e| e.to_string())?
-                        .id,
+                    db.submit_with_mode(
+                        &assistant_id,
+                        session_id.as_deref(),
+                        &prompt,
+                        &service_id,
+                        recursive,
+                    )
+                    .map_err(|e| e.to_string())?
+                    .id,
                 )
             }
             SubmitCli {
