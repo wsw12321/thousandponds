@@ -255,6 +255,25 @@ impl Desktop {
         self.worker.stop();
     }
 
+    pub fn update_channel(&self) -> Result<String, String> {
+        self.store.update_channel().map_err(|e| e.to_string())
+    }
+
+    pub fn set_update_channel(&self, channel: &str) -> Result<(), String> {
+        let _active = self.worker.begin_mutation()?;
+        self.store
+            .set_update_channel(channel)
+            .map_err(|e| e.to_string())
+    }
+
+    /// The native updater calls this only for the final installation handoff.
+    pub fn install_if_idle<T>(
+        &self,
+        install: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.worker.install_if_idle(install)
+    }
+
     pub fn dispatch(&self, request: Value) -> Value {
         // Serde errors can contain submitted values, including secrets.
         let reply = serde_json::from_value(request)
@@ -292,6 +311,11 @@ impl Desktop {
 
     fn execute(&self, request: Request) -> Result<Value, String> {
         use Request::*;
+        let _active = if matches!(request, Snapshot {}) {
+            None
+        } else {
+            Some(self.worker.begin_mutation()?)
+        };
         let db = &self.store;
         let id = match request {
             Snapshot {} => {

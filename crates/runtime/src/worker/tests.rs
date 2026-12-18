@@ -140,6 +140,61 @@ fn submit(app: &Desktop, id: &Value, service: &Value, prompt: &str) -> Value {
 }
 
 #[test]
+fn update_gate_rejects_writes_and_recovers_after_failed_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Gateway::new();
+    let app = desktop(dir.path(), api.addr);
+    assert_eq!(app.update_channel().unwrap(), "stable");
+    app.set_update_channel("preview").unwrap();
+    let result: Result<(), String> = app.install_if_idle(|| {
+        assert_eq!(app.update_channel().unwrap(), "preview");
+        assert!(app.set_update_channel("stable").is_err());
+        assert!(app.install_if_idle(|| Ok(())).is_err());
+        let reply = app.dispatch(json!({
+            "op":"create_assistant", "name":"不应创建", "parentId":null, "deletable":false
+        }));
+        assert_eq!(reply["ok"], false);
+        Err("模拟安装程序启动失败".into())
+    });
+    assert_eq!(result.unwrap_err(), "模拟安装程序启动失败");
+    assert!(app.install_if_idle::<()>(|| panic!("fixture")).is_err());
+    app.install_if_idle(|| Ok(())).unwrap();
+    assert_eq!(snapshot(&app)["assistants"], json!([]));
+    let root = create(&app, "继续工作", Value::Null);
+    let service = configure(&app, &root);
+    let task = submit(&app, &root, &service, "安装失败后仍可发起请求");
+    api.next().text("已完成");
+    wait(&app, &task, "succeeded");
+    drop(app);
+    let reopened = desktop(dir.path(), api.addr);
+    assert_eq!(reopened.update_channel().unwrap(), "preview");
+    reopened.set_update_channel("stable").unwrap();
+    assert_eq!(reopened.update_channel().unwrap(), "stable");
+}
+
+#[test]
+fn update_gate_waits_for_cancelled_transport_to_really_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Gateway::new();
+    let app = desktop(dir.path(), api.addr);
+    let root = create(&app, "更新检查", Value::Null);
+    let service = configure(&app, &root);
+    let task = submit(&app, &root, &service, "取消前已发送");
+    let pending = api.next();
+    assert!(app.install_if_idle(|| Ok(())).is_err());
+    send(&app, json!({"op":"cancel","taskId":task}));
+    wait(&app, &task, "cancelled");
+    assert!(app.install_if_idle(|| Ok(())).is_err());
+    pending.text("不应恢复已取消的任务");
+    let start = Instant::now();
+    while app.install_if_idle(|| Ok(())).is_err() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(snapshot(&app)["tasks"][0]["status"], "cancelled");
+}
+
+#[test]
 fn three_levels_survive_a_process_crash_without_replaying_external_work() {
     // The subprocess owns the desktop lock, queue and in-flight leaf request. Kill it
     // only when the parent listener confirms that the leaf request has arrived.

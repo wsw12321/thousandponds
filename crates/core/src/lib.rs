@@ -107,6 +107,14 @@ impl Store {
             1 => (),
             _ => return Err(Error::Invalid("本地数据版本不兼容，请更新应用")),
         }
+        // Additive to v1. Older builds can still open the same queue and
+        // ignore this owner-only preference. No update URLs or keys are stored.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS desktop_updates (
+                 id INTEGER PRIMARY KEY CHECK(id=1),
+                 channel TEXT NOT NULL CHECK(channel IN ('stable','preview'))
+             ) STRICT;",
+        )?;
         tx.commit()?;
         Ok(store)
     }
