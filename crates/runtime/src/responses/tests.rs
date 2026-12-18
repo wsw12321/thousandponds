@@ -95,7 +95,7 @@ fn gateway_reply(
         let mut request_line = String::new();
         reader.read_line(&mut request_line).unwrap();
         let path = match kind {
-            Protocol::Openai => panic!("Responses must not use the translator"),
+            Protocol::Openai => "/v1/responses",
             Protocol::Claude => "/v1/messages",
             Protocol::OpenaiChat => "/v1/chat/completions",
         };
@@ -674,6 +674,7 @@ fn agent_streams_chat_and_messages_and_accepts_json_from_the_same_request() {
     ] {
         let service = Service { protocol:kind, url:url.into(), ..service() };
         let wire = frames.iter().map(|s| format!("data: {s}\n\n")).collect::<String>();
+        assert_coordination(&service, &wire, &fallback);
         let (addr, server) = gateway_reply(kind, "200 OK","text/event-stream",&wire);
         let mut shown = Vec::new();
         let result = agent_turn_local(&service, &key(), &input(), &mut |s| shown.push(s.to_owned()),addr);
@@ -686,4 +687,162 @@ fn agent_streams_chat_and_messages_and_accepts_json_from_the_same_request() {
         assert!(matches!(result,Ok(Turn::Final(s)) if s=="已完成"));
         assert_eq!(server.join().unwrap()["stream"],true);
     }
+}
+
+fn assert_coordination(service: &Service, stream: &str, json: &Value) {
+    for (mime, body) in [
+        ("text/event-stream", stream),
+        ("application/json", &json.to_string()),
+    ] {
+        let (addr, server) = gateway_reply(service.protocol, "200 OK", mime, body);
+        let input = r#"{"prompt":"检查"}"#;
+        let result = coordinate_local(service, &key(), "分派", input, addr);
+        let request = server.join().unwrap();
+        assert_eq!(result.unwrap(), "已完成");
+        assert!(request.get("tools").is_none());
+        assert!(request.get("tool_choice").is_none());
+        assert_eq!(request["stream"], true);
+        assert_eq!(request["model"], service.model);
+        let user = json!({"role":"user","content":input});
+        match service.protocol {
+            Protocol::Openai => {
+                assert_eq!(request["instructions"], "分派");
+                assert_eq!(request["input"], json!([user]));
+                assert_eq!(request["store"], false);
+            }
+            Protocol::OpenaiChat => {
+                assert_eq!(
+                    request["messages"],
+                    json!([{"role":"system","content":"分派"},user])
+                );
+                assert_eq!(request["store"], false);
+            }
+            Protocol::Claude => {
+                assert_eq!(request["system"], "分派");
+                assert_eq!(request["messages"], json!([user]));
+            }
+        }
+    }
+}
+
+fn message(text: &str) -> Value {
+    json!({"type":"message","role":"assistant","status":"completed",
+        "content":[{"type":"output_text","text":text}]})
+}
+
+#[test]
+fn coordinator_accepts_responses_json_and_completed_streams_at_the_bound_endpoint() {
+    let item = message("已完成");
+    let json = json!({"status":"completed","output":[{"type":"reasoning"},item]});
+    let done = json!({"type":"response.output_item.done","item":item});
+    for (suffix, response) in [
+        ("/v1", json!({"status":"completed"})),
+        ("/v1/responses", json.clone()),
+    ] {
+        let service = Service {
+            url: format!("https://api.example.invalid{suffix}"),
+            ..service()
+        };
+        let end = json!({"type":"response.completed","response":response});
+        assert_coordination(&service, &format!("data: {done}\n\ndata: {end}\n\n"), &json);
+    }
+}
+
+#[test]
+fn coordinator_rejects_incomplete_conflicting_and_unsafe_responses() {
+    let svc = Service {
+        url: "https://api.example.invalid/v1".into(),
+        ..service()
+    };
+    let done = json!({"type":"response.output_item.done","item":message("已完成")});
+    let other = json!({"type":"response.completed","response":{
+        "status":"completed","output":[message("已改写")]}});
+    let tool = json!({"type":"function_call","name":"create_child"});
+    for (mime, body) in [
+        ("text/event-stream", format!("data: {done}\n\n")),
+        (
+            "text/event-stream",
+            format!("data: {done}\n\ndata: {other}\n\n"),
+        ),
+        (
+            "text/event-stream",
+            format!(
+                "data: {}\n\ndata: {other}\n\n",
+                json!({"type":"response.output_item.added","item":tool})
+            ),
+        ),
+        (
+            "application/json",
+            json!({"status":"completed","output":[tool]}).to_string(),
+        ),
+        (
+            "application/json",
+            json!({"status":"incomplete","output":[message("半句")]}).to_string(),
+        ),
+        (
+            "application/json",
+            json!({"status":"completed","output":[message(KEY)]}).to_string(),
+        ),
+        (
+            "application/json",
+            json!({"status":"completed","output":[message(r#"{"name":"fake-\u0073ecret-only"}"#)]})
+                .to_string(),
+        ),
+    ] {
+        let (addr, server) = gateway_reply(Protocol::Openai, "200 OK", mime, &body);
+        let result = coordinate_local(&svc, &key(), "分派", "检查", addr);
+        assert!(
+            matches!(result, Err(TurnError::Failed(e) | TurnError::Interrupted(e)) if !e.contains(KEY))
+        );
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn coordinator_rejects_even_well_formed_tool_calls_and_requires_authorization() {
+    let claude_service = Service {
+        protocol: Protocol::Claude,
+        url: "https://api.example.invalid/v1/messages".into(),
+        ..service()
+    };
+    for (svc, response) in [
+        (
+            claude_service,
+            claude(
+                "tool_use",
+                json!([{"type":"tool_use","id":"call","name":"list_children","input":{}}]),
+            ),
+        ),
+        (
+            chat_service(),
+            chat(
+                "tool_calls",
+                None,
+                json!([{"id":"call","type":"function",
+            "function":{"name":"list_children","arguments":"{}"}}]),
+            ),
+        ),
+    ] {
+        let (addr, server) = provider_gateway(svc.protocol, "200 OK", &response.to_string());
+        assert!(matches!(
+            coordinate_local(&svc, &key(), "分派", "检查", addr),
+            Err(TurnError::Failed(_))
+        ));
+        server.join().unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut denied = Service {
+        url: format!("https://{addr}/v1/responses"),
+        allow_delegation: false,
+        ..service()
+    };
+    assert!(coordinate(&denied, &key(), "分派", "检查").is_err());
+    denied.allow_delegation = true;
+    assert!(coordinate_local(&denied, &key(), "分派", KEY, addr).is_err());
+    denied.url = "https://api.example.invalid/v1/messages".into();
+    assert!(coordinate_local(&denied, &key(), "分派", "检查", addr).is_err());
+    assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
 }
