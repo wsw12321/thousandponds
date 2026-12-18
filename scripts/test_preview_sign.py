@@ -1,6 +1,8 @@
 """Exercise the real signing and independent verification path with simulated packages only."""
 import importlib.util
 import os
+import hashlib
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -77,6 +79,54 @@ class Preview(unittest.TestCase):
             denied = subprocess.run(cmd, capture_output=True, timeout=30)
             self.assertNotEqual(denied.returncode, 0)
             self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(TOOL, "Pass --tool to test the two clean CLI steps")
+    def test_minimal_checkout_and_fresh_process_verification(self):
+        # In an unconnected temporary checkout only, bind two disposable public
+        # keys. Use the same files as the sparse checkout, without node_modules.
+        sign.tool.verified_cli(TOOL)
+        src = self.root / "source"
+        for name in ("scripts/preview_common.py", "scripts/preview_sign.py", "scripts/prepare_release.py",
+                     "scripts/preview_tool.py", "desktop/package-lock.json", "release-notes/" + VERSION + ".md"):
+            dest = src / name
+            dest.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copyfile(c.ROOT / name, dest)
+        script = src / "scripts/preview_common.py"
+        text = script.read_text("utf-8")
+        pubs = {}
+        for channel in ("stable", "preview"):
+            pub, secret = temporary_key(self.root, channel)
+            pubs[channel] = pub
+            raw = release.public_key(pub)
+            kid, fingerprint = c.PINS[channel]
+            text = text.replace(kid, raw[2:10][::-1].hex().upper())
+            text = text.replace(fingerprint, hashlib.sha256(raw[10:]).hexdigest())
+        script.write_text(text, encoding="utf-8")
+        (script.parent / "preview_keys.json").write_bytes(release.encode(pubs))
+        env = release.tool_env()
+        for args in (["init", "-q"], ["add", "."], ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                                  "commit", "-qm", "Disposable signer fixture"]):
+            subprocess.run(["git", *args], cwd=src, env=env, capture_output=True, check=True)
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=src, env=env).decode().strip()
+        spec = importlib.util.spec_from_file_location("fixture_common", script)
+        policy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(policy)
+        for target in policy.PLATFORMS:
+            receipt = policy.receipt(self.inputs / target / (target + ".bin"), target, VERSION, sha)
+            env[target.upper() + "_RECEIPT"] = release.encode(receipt).decode()
+        env.update(GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="workflow_dispatch",
+                   GITHUB_REPOSITORY_ID="1500988729", GITHUB_REF="refs/heads/main",
+                   GITHUB_RUN_ATTEMPT="1", GITHUB_SHA=sha, PREVIEW_APPROVED="true")
+        creds = {release.KEY: secret, release.PASSWORD: "local-fixture-only"}
+        for op, extra, expected in [
+                ("sign", {**creds, "GITHUB_REF": "refs/heads/other"}, 1),
+                ("sign", creds, 0), ("verify", creds, 1), ("verify", {}, 0)]:
+            cmd = [sys.executable, "-IB", "scripts/preview_sign.py", op, "--input", self.inputs,
+                   "--output", self.output, "--version", VERSION, "--tool", TOOL, "--source", sha]
+            result = subprocess.run(cmd, cwd=src, env={**env, **extra}, capture_output=True, timeout=60)
+            for sensitive in creds.values():
+                self.assertNotIn(sensitive.encode(), result.stdout + result.stderr)
+            self.assertEqual(result.returncode, expected, op)
 
     @unittest.skipUnless(TOOL, "Pass --tool to exercise the real pinned signer")
     def test_temporary_keys_end_to_end(self):

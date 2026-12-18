@@ -132,7 +132,7 @@ def main():
     parser.add_argument("--source", required=True)
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--tool", type=Path)
+    parser.add_argument("--tool", type=Path, required=True)
     args = parser.parse_args()
     try:
         os.umask(0o077)
@@ -154,6 +154,10 @@ def main():
         else:
             require(not any(k.startswith("TAURI_SIGNING_") for k in os.environ),
                     "Independent verification must not receive credentials")
+            # The verifier starts in a fresh Python process with no project npm tree.
+            # Re-pin the local CLI path for the shared Node resolver. Verification
+            # itself uses Node crypto only and never runs the signing CLI.
+            release.CLI = tool.verified_cli(args.tool)
             verify(output, args.version, args.source, receipts)
     except Exception:
         # Never forward errors, input data, CLI output or subprocess diagnostics.
