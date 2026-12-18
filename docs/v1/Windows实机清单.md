@@ -52,6 +52,10 @@ Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256
 - **服务凭据**由 [Windows 凭据管理器](https://learn.microsoft.com/windows/win32/api/wincred/nf-wincred-credwritew)保存为当前用户本机通用凭据 `thousandponds.responses.v1/<随机 UUID>`。地址、模型、Key 的 UTF-8 字节加两个分隔符合计最多 2560 字节。超过限制或系统拒绝时保存失败，不回退到明文。备份数据库不能迁移凭据。
 - **卸载**前先关闭登录启动，需要清除服务凭据时先解除所有助手的相关服务绑定。退出所有终端和托盘后台后，从 Windows「设置 → 应用」卸载。标准[卸载器](https://github.com/tauri-apps/tauri/blob/tauri-cli-v2.13.1/crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi#L647-L653)会删除同名登录项，默认保留用户数据。删除应用数据不会同时清除系统凭据。永久清理时，在凭据管理器中仅处理经本人确认属于本应用、且不再需要的条目。不要删除厂商登录项或仍在使用的配置。
 
+## 升级
+
+已安装的旧预览版没有更新入口。首次升级须核对发布来源，保存工作并退出托盘和终端，再为同一用户安装具备更新功能的版本。无需先卸载或清空数据。后续可在「运行设置 → 软件更新」中主动检查。普通开发构建会明确显示未配置签名。渠道、签名、失败恢复和一次性测试见[桌面更新](桌面更新.md)。
+
 ## 重复验证
 
 [自动验证](../../.github/workflows/windows-x64.yml)只在公开仓库的此开发分支使用标准 Windows Server 2022 运行器。脚本只对没有安装、数据、旧登录项和同名进程的空白用户运行。请勿在日常用户下运行，也不要传入来源不明的安装包。以下命令接续前面的构建步骤。凭据测试只创建、核对并删除一条随机的合成凭据。
