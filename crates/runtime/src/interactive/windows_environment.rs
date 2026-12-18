@@ -27,11 +27,19 @@ pub(super) fn system_path() -> Result<OsString, String> {
 fn system(cmd: &mut Command) -> Result<(), String> {
     let win = known_folder(&FOLDERID_Windows)?;
     let program_files = known_folder(&FOLDERID_ProgramFiles)?;
+    let data = known_folder(&FOLDERID_ProgramData)?;
+    // SHGetKnownFolderPath in a filtered child may need to expand
+    // %SystemDrive% or %ALLUSERSPROFILE%. Rebuild those paths from the
+    // validated system folders rather than copying the launch environment.
+    let drive = win.components().next().ok_or(INVALID)?.as_os_str();
     cmd.env_clear()
+        .env("SystemDrive", drive)
         .env("SystemRoot", &win)
         .env("WINDIR", &win)
         .env("ProgramFiles", &program_files)
-        .env("ProgramData", known_folder(&FOLDERID_ProgramData)?)
+        .env("ProgramW6432", &program_files)
+        .env("ProgramData", &data)
+        .env("ALLUSERSPROFILE", &data)
         .env("PATH", system_path()?)
         .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
         .env("NoDefaultCurrentDirectoryInExePath", "1");
@@ -86,6 +94,13 @@ pub fn windows_helper_environment(cmd: &mut Command, tool: &str, mode: &str) -> 
             name if name.starts_with("OPENCODE_") && backend != Backend::Opencode => None,
             _ => env::var_os(name),
         })?;
+    } else {
+        // The helper must find the pinned native programs before creating
+        // a private API profile. Only the helper sees these OS-known paths.
+        // environment() clears them all before launching the vendor program.
+        cmd.env("USERPROFILE", known_folder(&FOLDERID_Profile)?)
+            .env("LOCALAPPDATA", local_app_data()?)
+            .env("APPDATA", known_folder(&FOLDERID_RoamingAppData)?);
     }
     Ok(())
 }
@@ -134,6 +149,15 @@ fn installed_cli_preflight() {
     if let Ok(tool) = env::var(TOOL) {
         let mode = env::var(MODE).unwrap();
         let project = env::current_dir().unwrap();
+        for (name, id) in [
+            ("Windows", FOLDERID_Windows),
+            ("ProgramData", FOLDERID_ProgramData),
+            ("ProgramFiles", FOLDERID_ProgramFiles),
+            ("Profile", FOLDERID_Profile),
+            ("RoamingAppData", FOLDERID_RoamingAppData),
+        ] {
+            known_folder(&id).unwrap_or_else(|_| panic!("helper cannot resolve {name}"));
+        }
         let launch = prepare(&tool, &mode, &project).unwrap();
         let session = crate::interactive::profile().unwrap();
         let api = Api {
@@ -153,6 +177,7 @@ fn installed_cli_preflight() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("例子 & 空格 (test) %PATH%");
     ensure_private(&project).unwrap();
+    let mut failed = vec![];
     for tool in ["codex", "claude", "opencode"] {
         for mode in ["login", "api"] {
             check(tool, mode, &project).unwrap();
@@ -170,10 +195,14 @@ fn installed_cli_preflight() {
                 .env(MODE, mode)
                 .status()
                 .unwrap();
-            assert_eq!(status.code(), Some(73), "{tool} {mode}");
-            println!("Verified {tool} {mode} launch configuration");
+            if status.code() == Some(73) {
+                println!("Verified {tool} {mode} launch configuration");
+            } else {
+                failed.push((tool, mode));
+            }
         }
     }
+    assert!(failed.is_empty(), "failed launch configurations {failed:?}");
 }
 
 #[cfg(test)]
