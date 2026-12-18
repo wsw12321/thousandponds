@@ -14,7 +14,7 @@ import {
 } from 'lucide-react'
 import { type Assistant, type ID, type Task, agentEngine, clients, codexNames, shortId, unfinished } from './ipc'
 import { useApp } from './state'
-import { Avatar, Jump } from './shared'
+import { Avatar, Jump, PageTitle } from './shared'
 import { Conversation } from './conversation'
 
 export function Workspace({ assistant: a, selected }: { assistant: Assistant; selected?: ID | null }) {
@@ -27,6 +27,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
   const [submitted, track] = useState<ID | null>(null)
   const [prompt, edit] = useState('')
   const [draftService, setDraftService] = useState(a.serviceId)
+  const [recursiveService, setRecursiveService] = useState<ID | null>(null)
   const [backend, choose] = useState<Task['backend']>('responses')
   const [model, setModel] = useState('')
   const [hasKey, setHasKey] = useState(false)
@@ -34,7 +35,11 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
   const draft = useRef<HTMLTextAreaElement>(null)
   const cli = backend !== 'responses'
   const provider = backend === 'claude' ? 'Anthropic' : 'OpenAI'
-  const tasks = session ? snapshot.tasks.filter((t) => t.sessionId === session && !t.parentId) : []
+  const tasks = session ? snapshot.tasks.filter((t) => t.assistantId === a.id && t.sessionId === session) : []
+  const first = tasks[0]
+  const recursive = session
+    ? (first?.phase ?? 'standard') !== 'standard'
+    : !!service?.allowDelegation && service.id === recursiveService
   const old = !!session && sessions.find((s) => s.id === session)?.serviceId !== a.serviceId
   const waiting = tasks.some(unfinished)
   const stale = !cli && !!prompt && draftService !== a.serviceId
@@ -47,6 +52,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
   function switchBackend(next: Task['backend']) {
     setHasKey(false)
     setModel('')
+    setRecursiveService(null)
     choose(next)
   }
   function openSession(id: ID | null) {
@@ -68,7 +74,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
     if (backend === 'responses') {
       if (!service) return
       void write(
-        { op: 'submit', ...base, sessionId: session, serviceId: service.id },
+        { op: 'submit', ...base, sessionId: session, serviceId: service.id, ...(recursive && { recursive }) },
         waiting ? '已加入会话队列' : '任务已提交',
         (id) => {
           if (!id) return
@@ -116,6 +122,19 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
     }
   }, [submitted, snapshot.tasks])
 
+  if (a.deletedAt !== null) {
+    return (
+      <div className="page workspace">
+        <PageTitle title={a.name} subtitle="助手已删除，历史会话仅供查看。">
+          <Jump onClick={() => go({ name: 'tasks', owner: a.id })}>任务记录</Jump>
+        </PageTitle>
+        <div className="panel chat grow">
+          <Conversation key={session} assistant={a} tasks={tasks} />
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className="page workspace">
       <header className="page-header">
@@ -152,6 +171,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                 return (
                   <option key={s.id} value={s.id}>
                     {s.serviceId !== a.serviceId && '历史 · '}
+                    {first?.initiatorId && `来自助手 · ${who(first.initiatorId)} · `}
                     {first?.prompt.slice(0, 32)} · {shortId(s.id)}
                   </option>
                 )
@@ -191,6 +211,33 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
             </div>
           )}
           <div className="compose">
+            {!cli && !session && service && (
+              <div className="session-mode">
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={recursive}
+                    disabled={busy || !service.allowDelegation}
+                    aria-describedby="recursive-note"
+                    onChange={(e) => setRecursiveService(e.target.checked ? service.id : null)}
+                  />
+                  递归委派
+                </label>
+                <small id="recursive-note">
+                  {service.allowDelegation
+                    ? '逐层拆分任务并创建支流。只有末级助手调用 CLI 执行，上级汇总结果。'
+                    : '需先在模型服务中授权管理下级。'}
+                </small>
+              </div>
+            )}
+            {!cli && session && (recursive || (!old && first?.initiatorId)) && (
+              <div className="session-mode">
+                {recursive && <span><GitBranch size={14} />递归委派</span>}
+                {!old && first?.initiatorId && (
+                  <small>追问按顺序处理，不打断当前任务，回复不会自动发给上级。</small>
+                )}
+              </div>
+            )}
             {cli && (
               <div key={backend} className="provider-fields cli-key">
                 <label>
@@ -282,7 +329,9 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
               : cli ? '在空目录运行，不附带历史或记忆。API 可能收费，文本和结果将保留在本机。'
               : <>
                 {preferences.ctrlToSend ? 'Ctrl + Enter 发送，Enter 或 Shift + Enter 换行' : 'Enter 发送，Ctrl + Enter 或 Shift + Enter 换行'}
-                {service && ' · ' + (service.allowDelegation ? '已授权管理下级' : '未授权管理下级') + '，可能多次计费'}
+                {service && (recursive
+                  ? ' · 递归委派可能多次计费'
+                  : ' · ' + (service.allowDelegation ? '已授权管理下级' : '未授权管理下级') + '，可能多次计费')}
               </>}
           </small>
         </div>

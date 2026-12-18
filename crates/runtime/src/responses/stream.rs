@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 // complete wire stream as well as each individual JSON event and final output.
 const MAX_STREAM: usize = 16 * MAX_RESPONSE;
 
-fn events(input: impl Read) -> impl Iterator<Item = Result<String, TurnError>> {
+pub(super) fn events(input: impl Read) -> impl Iterator<Item = Result<String, TurnError>> {
     let mut reader = BufReader::new(input);
     let mut remaining = MAX_STREAM;
     let mut line = String::new();

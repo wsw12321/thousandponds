@@ -4,11 +4,13 @@
 mod assistants;
 mod context;
 mod db;
+mod delegation;
 mod model;
 mod providers;
 mod tasks;
 mod tools;
 
+pub use delegation::Decision;
 pub use model::*;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::{
@@ -102,15 +104,23 @@ impl Store {
         let mut db = store.connect()?;
         let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         require(mode == "wal", "此目录不支持 SQLite WAL，请使用本机存储")?;
+        // SQLite's table replacement procedure (lang_altertable.html §8).
+        // This bootstrap connection is private to open(). Check every reference
+        // before commit. All runtime connections enforce FKs from the start.
+        let migrate = db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 2;
+        if migrate {
+            db.pragma_update(None, "foreign_keys", false)?;
+        }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         match version {
             0 => tx.execute_batch(include_str!("schema.sql"))?,
-            1 => (),
+            1 | 2 => (),
             _ => return Err(Error::Invalid("本地数据版本不兼容，请更新应用")),
         }
-        // Additive to v1. Older builds can still open the same queue and
-        // ignore this owner-only preference. No update URLs or keys are stored.
+        if version < 2 {
+            tx.execute_batch(include_str!("sessions_v2.sql"))?;
+        }
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS desktop_updates (
                  id INTEGER PRIMARY KEY CHECK(id=1),
@@ -137,6 +147,12 @@ impl Store {
                 FOREIGN KEY(task_id,call_id) REFERENCES tool_calls(task_id,call_id)
              ) STRICT;",
         )?;
+        if migrate {
+            require(
+                !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
+                "本地会话关联不一致，升级已回滚",
+            )?;
+        }
         tx.commit()?;
         Ok(store)
     }

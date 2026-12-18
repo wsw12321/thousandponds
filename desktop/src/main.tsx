@@ -252,7 +252,7 @@ function Home() {
 
 function App() {
   const state = useDesktop()
-  const { snapshot, view, active, offline, refresh, notice, error, setError, modal } = state
+  const { snapshot, view, byId, offline, refresh, notice, error, setError, modal } = state
   if (!snapshot)
     return (
       <main className="loading">
@@ -266,7 +266,7 @@ function App() {
         )}
       </main>
     )
-  const current = view.name === 'assistant' && active.find((a) => a.id === view.id)
+  const current = view.name === 'assistant' && byId.get(view.id)
   return (
     <AppState.Provider value={{ ...state, snapshot }}>
       <Sidebar />

@@ -1,6 +1,6 @@
-import { GitBranch, Square } from 'lucide-react'
+import { ChevronRight, GitBranch, Square } from 'lucide-react'
 import { useLayoutEffect, useMemo, useRef } from 'react'
-import { dateTime, unfinished, type Assistant, type ID, type Snapshot, type Task } from './ipc'
+import { dateTime, phases, unfinished, type Assistant, type ID, type Snapshot, type Task } from './ipc'
 import { Jump, Status } from './shared'
 import { useApp } from './state'
 
@@ -23,11 +23,19 @@ function indexProgress(snapshot: Snapshot) {
 }
 
 export function Conversation({ assistant, tasks }: { assistant: Assistant; tasks: Task[] }) {
-  const { snapshot, byId, go, write, busy } = useApp()
+  const { snapshot, who, go, write, busy } = useApp()
   const history = useRef<HTMLDivElement>(null)
   const following = useRef(true)
   const { tools, children } = useMemo(() => indexProgress(snapshot), [snapshot])
   const lastId = tasks.at(-1)?.id
+
+  function open(task: Task) {
+    if (task.sessionId) {
+      go({ name: 'assistant', id: task.assistantId, session: task.sessionId })
+    } else {
+      go({ name: 'tasks', id: task.id })
+    }
+  }
 
   // Follow live text only while the reader is at the bottom of the conversation.
   useLayoutEffect(() => { following.current = true }, [lastId])
@@ -50,13 +58,31 @@ export function Conversation({ assistant, tasks }: { assistant: Assistant; tasks
         const calls = tools.get(task.id)
         const live = unfinished(task) && snapshot.live?.[task.id]
         const output = task.result || live
+        const parent = task.parentId && snapshot.tasks.find((t) => t.id === task.parentId)
         return (
           <article key={task.id}>
-            <div className="bubble">{task.prompt}</div>
+            {task.initiatorId ? (
+              <div className="assignment">
+                <div className="row">
+                  <GitBranch size={14} />
+                  <span className="cut grow" title={who(task.initiatorId)}>
+                    来自助手 · {who(task.initiatorId)}
+                  </span>
+                  {parent && <Jump onClick={() => open(parent)}>查看上级会话</Jump>}
+                </div>
+                <p className="copy">{task.prompt}</p>
+              </div>
+            ) : (
+              <>
+                <small className="sender">我</small>
+                <div className="bubble">{task.prompt}</div>
+              </>
+            )}
             <div className="answer">
               <div className="row">
-                <strong className="cut">{assistant.name}</strong>
+                <strong className="cut" title={who(assistant.id)}>助手 · {assistant.name}</strong>
                 <small>{dateTime(task.createdAt)}</small>
+                {task.phase && task.phase !== 'standard' && <small>{phases[task.phase]}</small>}
                 <Status task={task} />
                 {unfinished(task) && (
                   <button
@@ -83,11 +109,12 @@ export function Conversation({ assistant, tasks }: { assistant: Assistant; tasks
                   key={child.id}
                   className="subtask"
                   title={child.prompt}
-                  onClick={() => go({ name: 'tasks', id: child.id })}
+                  onClick={() => open(child)}
                 >
                   <GitBranch size={14} />
-                  <span className="cut grow">{byId.get(child.assistantId)?.name} · {child.prompt}</span>
+                  <span className="cut grow">{who(child.assistantId)} · {child.prompt}</span>
                   <Status task={child} />
+                  <ChevronRight size={14} />
                 </button>
               ))}
               {output && <p className={live ? 'copy live' : 'copy'}>{output}</p>}

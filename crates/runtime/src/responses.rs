@@ -1,15 +1,19 @@
-//! Codex owns Responses transport and streaming. Only Chat Completions and
-//! Claude Messages need a relay. All three share one dynamic tool policy,
-//! with final authorization performed by the core against a live lease.
+//! Codex owns Responses for execution. Chat Completions and Claude Messages
+//! use a relay with the same dynamic tool policy. Recursive planning and
+//! synthesis are separate, text-only requests with no CLI or tool access.
+mod coordination;
 mod messages;
 mod stream;
 
+pub(crate) use coordination::coordinate;
+#[cfg(test)]
+pub(crate) use coordination::coordinate_local;
 pub(crate) use stream::Preview;
 
 use crate::credentials::ApiKey;
 use reqwest::{
     Url,
-    blocking::{Client, RequestBuilder},
+    blocking::{Client, RequestBuilder, Response},
     header, redirect, retry,
 };
 use serde::{Deserialize, Serialize};
@@ -514,8 +518,6 @@ fn send(
     timeout: Duration,
     on_text: Option<&mut dyn FnMut(&str)>,
 ) -> Result<Turn, TurnError> {
-    key.check_destination(&service.url, &service.model)
-        .map_err(TurnError::Failed)?;
     if !service.configured
         || input.is_empty()
         || input.iter().any(|v| contains_key(v, key.expose()))
@@ -541,7 +543,32 @@ fn send(
             payload
         }
     };
-    let body = serde_json::to_vec(&payload).map_err(|_| protocol())?;
+    let response = post(service, key, endpoint, timeout, &payload)?;
+    // Some compatible gateways ignore stream=true and answer with plain JSON.
+    // Consume the existing response exactly once, never resend a paid request.
+    if let Some(on_text) = on_text
+        && is_stream(&response)
+    {
+        return stream::read(response, service, key, input, on_text);
+    }
+    let bytes = read_json(response)?;
+    #[cfg(test)]
+    if service.protocol == Protocol::Openai {
+        return tests::worker_item(&bytes)?.validate(service, key, input);
+    }
+    parse_response(&bytes, service, key, input)
+}
+
+fn post(
+    service: &Service,
+    key: &ApiKey,
+    endpoint: Url,
+    timeout: Duration,
+    payload: &Value,
+) -> Result<Response, TurnError> {
+    key.check_destination(&service.url, &service.model)
+        .map_err(TurnError::Failed)?;
+    let body = serde_json::to_vec(payload).map_err(|_| protocol())?;
     if body.len() > MAX_REQUEST {
         return Err(TurnError::Failed(
             "会话内容超出单次请求限制，请开启新会话".into(),
@@ -577,23 +604,24 @@ fn send(
     if let Some(message) = message {
         return Err(TurnError::Failed(message.into()));
     }
-    // Some compatible gateways ignore stream=true and answer with plain JSON.
-    // Consume the existing response exactly once, never resend a paid request.
-    if let Some(on_text) = on_text
-        && response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| {
-                v.split(';')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .eq_ignore_ascii_case("text/event-stream")
-            })
-    {
-        return stream::read(response, service, key, input, on_text);
-    }
+    Ok(response)
+}
+
+fn is_stream(response: &Response) -> bool {
+    response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("text/event-stream")
+        })
+}
+
+fn read_json(response: Response) -> Result<Zeroizing<Vec<u8>>, TurnError> {
     let mut bytes = Zeroizing::new(Vec::new());
     response
         .take((MAX_RESPONSE + 1) as u64)
@@ -602,11 +630,7 @@ fn send(
     if bytes.len() > MAX_RESPONSE {
         return Err(TurnError::Failed("服务响应超出大小限制".into()));
     }
-    #[cfg(test)]
-    if service.protocol == Protocol::Openai {
-        return tests::worker_item(&bytes)?.validate(service, key, input);
-    }
-    parse_response(&bytes, service, key, input)
+    Ok(bytes)
 }
 
 #[cfg(test)]

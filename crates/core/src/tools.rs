@@ -33,7 +33,16 @@ fn label(action: &Action) -> &'static str {
 
 fn delegate(db: &Connection, actor: &Task, assistant_id: &str, prompt: &str) -> Result<String> {
     let target = subordinate(db, actor, assistant_id)?;
-    Ok(enqueue(db, &target, Backend::Responses, None, Some(actor), prompt)?.id)
+    Ok(enqueue(
+        db,
+        &target,
+        Backend::Responses,
+        None,
+        Some(actor),
+        prompt,
+        Phase::Standard,
+    )?
+    .id)
 }
 
 fn invoke(db: &Connection, actor: &Task, config: &Service, action: Action) -> Result<Reply> {
@@ -141,6 +150,15 @@ impl Store {
         require(output.len() <= 1_048_576, "工具回合过长")?;
         self.write(|db| {
             let actor = leased(db, lease)?;
+            require(
+                actor.phase == Phase::Standard
+                    || (actor.phase == Phase::Leaf
+                        && matches!(
+                            action,
+                            Action::SuggestMemory { .. } | Action::SearchMemory { .. }
+                        )),
+                "当前递归阶段不能执行此工具",
+            )?;
             let sid = actor
                 .service_id
                 .as_deref()

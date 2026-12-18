@@ -60,6 +60,7 @@ row_model!(Task {
     session_id,
     service_id,
     backend,
+    phase,
     prompt,
     status,
     result,
@@ -209,7 +210,7 @@ impl Store {
             )?,
             sessions: list(
                 &tx,
-                "SELECT * FROM sessions ORDER BY rowid",
+                "SELECT * FROM sessions ORDER BY created_at,rowid",
                 [],
                 Session::read,
             )?,

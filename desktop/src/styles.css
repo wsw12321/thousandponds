@@ -145,6 +145,11 @@ ul, ol { list-style: none }
 .history, .details, .task-list, .task-info { overflow-y: auto; min-height: 0 }
 .history { flex: 1; padding: 0 26px }
 .history article { padding: 24px 0 15px }
+.sender { display: block; text-align: right; margin-bottom: 4px }
+.assignment { padding: 9px 15px 14px; margin-bottom: 19px; background: #fcf7ec;
+  border-radius: 4px 12px 12px; border-left: 3px solid #dfc392 }
+.assignment .row { gap: 6px; color: #795b25; font-size: 12px; margin-bottom: 4px }
+.assignment button { flex: none }
 .bubble { max-width: 84%; width: fit-content; margin: 0 0 19px auto; background: #e4f3ed;
   border-radius: 15px 15px 4px 15px; padding: 12px 17px; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere }
 .answer .copy { margin-top: 10px }
@@ -168,6 +173,9 @@ ul, ol { list-style: none }
   box-shadow: 0 0 0 5px white,0 0 0 6px #dcede6,0 0 0 12px white,0 0 0 13px #eff6f2 }
 .compose { border-radius: 14px; padding: 12px; border: 1px solid #cdded7; box-shadow: 0 2px 10px #2048390a; margin: 8px 18px 0 }
 .compose:focus-within { border-color: #62998f }
+.session-mode { display: flex; align-items: center; gap: 12px; margin: 0 4px 9px; color: var(--green) }
+.session-mode > span, .session-mode label { flex: none; display: flex; align-items: center; gap: 6px; font-size: 13px }
+.session-mode label:has(:disabled) { color: var(--muted); cursor: not-allowed }
 .compose textarea { border: none; outline: none; resize: none; width: 100%; padding: 0 4px; margin-bottom: 8px; font-size: 14px }
 .compose .row { gap: 9px }
 .compose .row + .row { margin-top: 14px }

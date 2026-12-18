@@ -18,9 +18,11 @@ use std::{
     time::Duration,
 };
 use thousandponds_core::{
-    Action, Backend, Context, Lease, MAX_RESULT, MAX_ROUNDS, MemoryState, RuntimeService, Step,
-    Store,
+    Action, Backend, Context, Lease, MAX_RESULT, MAX_ROUNDS, MemoryState, Phase, RuntimeService,
+    Service, Step, Store,
 };
+
+mod delegation;
 
 const GLOBAL: usize = 4;
 const PER_ROOT: usize = 2;
@@ -28,6 +30,15 @@ const IDLE: Duration = Duration::from_millis(350);
 
 /// The desktop fixture provides its own implementation. No transport is selected by IPC.
 pub trait Runtime: Send + Sync {
+    fn coordinate(
+        &self,
+        _service: &Service,
+        _key: &ApiKey,
+        _instructions: &str,
+        _input: &str,
+    ) -> Result<String, TurnError> {
+        Err(TurnError::Failed("此执行器不支持递归委派".into()))
+    }
     fn agent(&self, job: &Job<'_>) -> Result<Option<String>, TurnError>;
     fn cli(&self, store: &Store, lease: &Lease) -> Result<String, TurnError>;
     fn shutdown(&self) {}
@@ -36,6 +47,16 @@ pub trait Runtime: Send + Sync {
 struct Installed(CliGrants, PathBuf);
 
 impl Runtime for Installed {
+    fn coordinate(
+        &self,
+        service: &Service,
+        key: &ApiKey,
+        instructions: &str,
+        input: &str,
+    ) -> Result<String, TurnError> {
+        crate::responses::coordinate(service, key, instructions, input)
+    }
+
     fn agent(&self, job: &Job<'_>) -> Result<Option<String>, TurnError> {
         crate::agent::run(&self.1, job)
     }
@@ -291,12 +312,23 @@ impl State {
             return self.runtime.cli(&self.store, lease).map(Some);
         }
 
+        // A coordinator never constructs a CLI job or obtains its tools.
+        if matches!(lease.task.phase, Phase::Planning | Phase::Summarizing) {
+            return delegation::run(self, lease);
+        }
         let service_id = lease
             .task
             .service_id
             .as_deref()
             .ok_or_else(|| TurnError::Failed("助手未配置模型服务".into()))?;
-        let bound = self.store.runtime_service(service_id).map_err(storage)?;
+        let mut bound = self.store.runtime_service(service_id).map_err(storage)?;
+        if lease.task.phase != Phase::Standard && !bound.service.allow_delegation {
+            return Err(TurnError::Failed("缺少递归委派授权".into()));
+        }
+        if lease.task.phase == Phase::Leaf {
+            // Neither native nor translated tools can advertise management.
+            bound.service.allow_delegation = false;
+        }
         let key = service_key(&self.store, self.vault.as_ref(), &bound)
             .map_err(|_| TurnError::Failed("无法读取此模型服务的凭证，请检查系统凭证库".into()))?;
         let attempt = self
@@ -353,6 +385,11 @@ impl Job<'_> {
     }
 
     pub fn check(&self) -> Result<(), TurnError> {
+        match self.lease.task.phase {
+            Phase::Standard => (),
+            Phase::Leaf if !self.bound.service.allow_delegation => (),
+            _ => return Err(TurnError::Failed("当前递归阶段禁止启动执行器".into())),
+        }
         if self.stopping.load(Ordering::Acquire)
             || !self.store.active(self.lease).map_err(storage)?
         {

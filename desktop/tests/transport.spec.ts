@@ -131,6 +131,7 @@ test('默认 Enter 直发，中文选词、长按、空白与重复提交不发�
     return { ok: false, error: '服务暂时不可用' }
   })
   await page.locator('.tree-link').click()
+  await expect(page.getByRole('checkbox', { name: '递归委派' })).toBeDisabled()
   const draft = page.getByLabel('任务文本')
   await draft.fill('   ')
   await draft.press('Enter')
@@ -155,6 +156,42 @@ test('默认 Enter 直发，中文选词、长按、空白与重复提交不发�
   }])
 })
 
+test('递归委派需主动勾选，切换到单次 CLI 清除选择，提交失败保留草稿且不重发', async ({ page }) => {
+  const snapshot = sample()
+  snapshot.services[0].allowDelegation = true
+  const requests: Command[] = []
+  let finish!: () => void
+  const pending = new Promise<void>((resolve) => { finish = resolve })
+  await connect(page, async (request) => {
+    if (request.op === 'snapshot') return { ok: true, snapshot }
+    requests.push(request)
+    await pending
+    return { ok: false, error: '未获分派授权' }
+  })
+  await page.locator('.tree-link').click()
+  const recursive = page.getByRole('checkbox', { name: '递归委派' })
+  const backend = page.getByLabel('执行方式')
+  const draft = page.getByLabel('任务文本')
+  await expect(recursive).not.toBeChecked()
+  await recursive.check()
+  await draft.fill('分别核对目录和正文')
+  await backend.selectOption('codex')
+  await expect(recursive).toHaveCount(0)
+  await backend.selectOption('responses')
+  await expect(recursive).not.toBeChecked()
+  await recursive.check()
+  await draft.press('Enter')
+  await draft.press('Enter')
+  await expect(page.getByRole('button', { name: '发送' })).toBeDisabled()
+  finish()
+  await expect(page.getByRole('alert')).toContainText('未获分派授权')
+  await expect(draft).toHaveValue('分别核对目录和正文')
+  expect(requests).toEqual([{
+    op: 'submit', prompt: '分别核对目录和正文', sessionId: null, assistantId: 'assistant',
+    serviceId: 'v1', authorized: true, recursive: true,
+  }])
+})
+
 test('会话中展示增量输出及工具进展，任务完成后移除临时文本', async ({ page }) => {
   const snapshot = sample()
   snapshot.sessions.push({ id: 's', assistantId: 'assistant', serviceId: 'v1', createdAt: 0 })
@@ -167,6 +204,7 @@ test('会话中展示增量输出及工具进展，任务完成后移除临时�
   snapshot.events.push({ seq: 1, taskId: 't', assistantId: 'assistant', kind: 'tool', detail: '列出下级助手', createdAt: 0 })
   await connect(page, async () => ({ ok: true, snapshot }))
   await page.locator('.tree-link').click()
+  await expect(page.locator('.session-mode')).toHaveCount(0) // Legacy tasks stay in ordinary mode.
   await expect(page.locator('.tool-progress summary')).toContainText('列出下级助手')
   await expect(page.locator('.answer .live')).toHaveText('已有一份结果')
   snapshot.live.t += '，正在汇总'
@@ -179,6 +217,7 @@ test('会话中展示增量输出及工具进展，任务完成后移除临时�
 
 test('编辑草稿期间更换服务会阻止发送', async ({ page }) => {
   const snapshot = sample()
+  snapshot.services[0].allowDelegation = true
   let writes = 0
   await connect(page, async (req) => {
     if (req.op === 'snapshot') return { ok: true, snapshot }
@@ -186,6 +225,8 @@ test('编辑草稿期间更换服务会阻止发送', async ({ page }) => {
     return { ok: false, error: '禁止发出请求' }
   })
   await page.locator('.tree-link').click()
+  const recursive = page.getByRole('checkbox', { name: '递归委派' })
+  await recursive.check()
   await page.getByLabel('任务文本').fill('测试授权')
   const send = page.getByRole('button', { name: '发送' })
   await expect(send).toBeEnabled()
@@ -193,6 +234,7 @@ test('编辑草稿期间更换服务会阻止发送', async ({ page }) => {
   snapshot.services[0].id = 'v2'
   await page.evaluate(() => window.dispatchEvent(new Event('focus')))
   await expect(page.locator('.foot')).toContainText('模型服务已变更')
+  await expect(recursive).not.toBeChecked()
   await expect(send).toBeDisabled()
   await page.getByLabel('任务文本').press('Enter')
   expect(writes).toBe(0)
@@ -372,6 +414,45 @@ test('Windows 不提供单次文本任务，交互式 CLI 由用户从侧栏打�
   await expect(dialog.getByRole('radio')).toHaveCount(5)
   await expect(dialog.getByRole('button', { name: '选择项目目录' })).toBeDisabled()
   expect(requests).toEqual([])
+})
+
+test('递归会话中仅叶子任务展示关联的 Codex 进程和实际运行来源', async ({ page }) => {
+  const snapshot = sample()
+  snapshot.services[0].allowDelegation = true
+  const root = snapshot.assistants[0]
+  snapshot.sessions.push({ id: 'main', assistantId: root.id, serviceId: 'v1', createdAt: 0 })
+  snapshot.tasks.push({
+    id: 'plan', rootId: root.id, assistantId: root.id, initiatorId: null, parentId: null,
+    sessionId: 'main', serviceId: 'v1', backend: 'responses', prompt: '编校书稿', phase: 'summarizing',
+    status: 'waiting', result: null, createdAt: 0, updatedAt: 0,
+  })
+  for (const [index, name] of ['校对员', '排版员'].entries()) {
+    const assistantId = `leaf-${index}`, sessionId = `session-${index}`, taskId = `task-${index}`
+    snapshot.assistants.push({ ...root, id: assistantId, name, parentId: root.id, creatorId: root.id, deletable: true })
+    snapshot.sessions.push({ id: sessionId, assistantId, serviceId: 'v1', createdAt: 0 })
+    snapshot.tasks.push({
+      ...snapshot.tasks[0], id: taskId, assistantId, sessionId, initiatorId: root.id, parentId: 'plan',
+      prompt: index ? '排版正文' : '校对目录', phase: 'leaf', status: 'running',
+    })
+    snapshot.codexProcesses.push({
+      id: index + 1, taskId, source: index ? 'bundled' : 'local', pid: 417 + index,
+      startedAt: 1000, endedAt: null, exitCode: null, status: 'running', reason: null,
+    })
+  }
+  await connect(page, async () => ({ ok: true, snapshot }))
+  await page.getByRole('button', { name: root.name, exact: true }).click()
+  await page.locator('.subtask').filter({ hasText: '校对员' }).click()
+  await expect(page.locator('.assignment')).toContainText('来自助手 · 测试对象')
+  await page.getByRole('button', { name: '查看任务记录' }).click()
+  const task = page.locator('.task-info')
+  await expect(task).toContainText('叶子执行')
+  const run = task.locator('.process-list details')
+  await expect(run.locator('summary')).toContainText('本机 Codex · 模型服务')
+  await run.locator('summary').click()
+  await expect(run.getByText('417', { exact: true })).toBeVisible()
+  await task.locator('.task-tree').getByText(/编校书稿/).click()
+  await expect(task).toContainText('协调汇总')
+  await expect(run).toHaveCount(0)
 })
 
 test('Codex 进程详情实时显示退出码和失败原因，不带入任务正文或当前草稿', async ({ page }) => {
