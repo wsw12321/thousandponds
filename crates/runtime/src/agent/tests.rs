@@ -3,10 +3,12 @@
 //! Only the provider socket is replaced. The app-server, credential checks,
 //! protocol translators, tool handlers, leases and SQLite records are real.
 mod native;
+mod recursive;
 use native::End;
 
 use super::run_local;
 use crate::{
+    app::Desktop,
     credentials::ApiKey,
     discovery,
     responses::TurnError,
@@ -87,6 +89,15 @@ impl Gateway {
     }
 
     fn next_at(&self, base: &str) -> (TcpStream, Value) {
+        let (socket, body) = self.receive(base);
+        assert!(body.to_string().contains(PROMPT));
+        if self.protocol == Protocol::Openai {
+            native::assert_request(&body);
+        }
+        (socket, body)
+    }
+
+    fn receive(&self, base: &str) -> (TcpStream, Value) {
         let start = Instant::now();
         let socket = loop {
             match self.listener.accept() {
@@ -136,14 +147,10 @@ impl Gateway {
         assert_eq!(body["model"], self.model);
         assert_eq!(body["stream"], true);
         let raw = body.to_string();
-        assert!(raw.contains(PROMPT));
         assert!(!raw.contains(KEY));
         assert!(!raw.contains("skill-creator"));
         assert!(!raw.contains("thousandponds-tui-"));
         assert!(!raw.contains("<environment_context>"));
-        if self.protocol == Protocol::Openai {
-            native::assert_request(&body);
-        }
         (socket, body)
     }
 }
@@ -153,10 +160,11 @@ fn run(
     lease: &Lease,
     script: impl FnOnce(&Gateway),
 ) -> Result<Option<String>, TurnError> {
-    let binary = PathBuf::from(
-        env::var_os("PONDS_CODEX_TEST_BINARY").expect("provide a pinned binary path"),
-    );
-    run_with_binary(&binary, store, lease, script)
+    run_with_binary(&pinned_binary(), store, lease, script)
+}
+
+fn pinned_binary() -> PathBuf {
+    PathBuf::from(env::var_os("PONDS_CODEX_TEST_BINARY").expect("provide a pinned binary path"))
 }
 
 fn run_with_binary(
@@ -544,23 +552,45 @@ fn rejected_credentials_are_not_echoed_or_retried() {
     assert!(matches!(result,Err(TurnError::Failed(e)) if !e.contains(KEY)));
 }
 
-/// Exercise the entire desktop submit -> worker -> app-server -> three
-/// assistants -> join -> final answer path with only the provider substituted.
-#[test]
-#[ignore = "requires the packaged Codex executable"]
-fn desktop_parallel_delegation_and_queued_follow_up() {
-    use crate::{
-        app::{Autostart, Desktop},
-        cli::CliGrants,
-        credentials::Vault,
-        worker::Runtime,
-    };
-    use std::sync::Arc;
+fn send(desktop: &Desktop, req: Value) -> Value {
+    let data = desktop.dispatch(req);
+    assert_eq!(data["ok"], true, "{data}");
+    assert!(!data.to_string().contains(KEY));
+    data
+}
 
-    struct Loopback(std::net::SocketAddr, PathBuf);
+fn desktop_fixture() -> (tempfile::TempDir, Desktop, Gateway, Value, Value) {
+    use crate::{app::Autostart, cli::CliGrants, credentials::Vault, worker::Runtime};
+    use std::sync::Arc;
+    use thousandponds_core::Phase;
+
+    struct Loopback(std::net::SocketAddr);
     impl Runtime for Loopback {
+        fn coordinate(
+            &self,
+            job: &Job<'_>,
+            instructions: &str,
+            input: &str,
+        ) -> Result<String, TurnError> {
+            assert!(matches!(
+                job.lease.task.phase,
+                Phase::Planning | Phase::Summarizing
+            ));
+            crate::responses::coordinate_local(
+                &job.bound.service,
+                job.key,
+                instructions,
+                input,
+                self.0,
+            )
+        }
+
         fn agent(&self, job: &Job<'_>) -> Result<Option<String>, TurnError> {
-            run_local(&self.1, job, self.0)
+            assert!(matches!(
+                job.lease.task.phase,
+                Phase::Standard | Phase::Leaf
+            ));
+            run_local(&pinned_binary(), job, self.0)
         }
         fn cli(&self, _: &Store, _: &Lease) -> Result<String, TurnError> {
             unreachable!()
@@ -598,10 +628,7 @@ fn desktop_parallel_delegation_and_queued_follow_up() {
         live: Live::default(),
     };
     gateway.listener.set_nonblocking(true).unwrap();
-    let fixture = Loopback(
-        gateway.listener.local_addr().unwrap(),
-        env::var_os("PONDS_CODEX_TEST_BINARY").unwrap().into(),
-    );
+    let fixture = Loopback(gateway.listener.local_addr().unwrap());
     let dir = tempfile::tempdir().unwrap();
     let desktop = Desktop::with_runtime(
         &dir.path().join("state"),
@@ -611,12 +638,7 @@ fn desktop_parallel_delegation_and_queued_follow_up() {
         CliGrants::unavailable(),
     )
     .unwrap();
-    let send = |req| {
-        let data = desktop.dispatch(req);
-        assert_eq!(data["ok"], true, "{data}");
-        assert!(!data.to_string().contains(KEY));
-        data
-    };
+    let send = |req| send(&desktop, req);
     let supplier = send(
         json!({"op":"save_provider","id":null,"name":"受控测试","url":"https://gateway.example.invalid/custom/v1",
         "apiKey":KEY,"protocol":"openai","models":[],"customModels":[MODEL],"defaultModel":MODEL,"isDefault":true}),
@@ -627,6 +649,17 @@ fn desktop_parallel_delegation_and_queued_follow_up() {
     );
     let snapshot = || send(json!({"op":"snapshot"}))["snapshot"].take();
     let service = snapshot()["assistants"][0]["serviceId"].clone();
+    (dir, desktop, gateway, assistant, service)
+}
+
+/// Exercise the entire desktop submit -> worker -> app-server -> three
+/// assistants -> join -> final answer path with only the provider substituted.
+#[test]
+#[ignore = "requires the packaged Codex executable"]
+fn desktop_parallel_delegation_and_queued_follow_up() {
+    let (_dir, desktop, gateway, assistant, service) = desktop_fixture();
+    let send = |req| send(&desktop, req);
+    let snapshot = || send(json!({"op":"snapshot"}))["snapshot"].take();
     let submit = |text: &str, session: &Value| {
         send(
             json!({"op":"submit","assistantId":assistant["id"],"sessionId":session,
