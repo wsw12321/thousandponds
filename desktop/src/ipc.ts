@@ -80,6 +80,7 @@ export type Snapshot = {
   events: { seq: number; taskId: ID; assistantId: ID; kind: string; detail: string; createdAt: number }[]
   workerRunning: boolean
   autostart: boolean | null // null 表示不可查询
+  cliTextSupported: boolean
   keychainSupported: boolean // 平台支持，锁定或授权失败在实际配置/执行时报错
 }
 

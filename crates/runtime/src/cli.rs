@@ -158,7 +158,9 @@ impl CliGrants {
         api_key: String,
     ) -> Result<Task> {
         let key = Zeroizing::new(api_key);
-        if self.0.stopped.load(Ordering::Acquire) {
+        // The reviewed one-shot sandbox depends on Unix process isolation.
+        // Windows native binaries are for the foreground terminal only.
+        if cfg!(windows) || self.0.stopped.load(Ordering::Acquire) {
             return Err(CliError::Sandbox);
         }
         if backend == Backend::Responses
@@ -285,3 +287,8 @@ pub(crate) fn verified_native(backend: Backend) -> Result<PathBuf> {
 pub(crate) fn verify_native(path: &Path, backend: Backend) -> Result<()> {
     command::verify(path, backend)
 }
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{verified_native, verify_native};

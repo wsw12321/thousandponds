@@ -62,11 +62,15 @@ fn refuses_unknown_binaries_bad_models_and_stale_runs() {
         assert!(!valid_model(model));
     }
     assert!(valid_model("model-x.1"));
-    let binary = root.path().join("fake");
+    let binary = root.path().join("fake.exe");
     for backend in [Codex, Claude, Opencode] {
-        assert_eq!(command::verify(&binary, backend), Err(CliError::Missing));
+        #[cfg(unix)]
+        let verify = command::verify;
+        #[cfg(windows)]
+        let verify = |p: &Path, b| verify_native(p, b).map(drop);
+        assert_eq!(verify(&binary, backend), Err(CliError::Missing));
         fs::write(&binary, b"untrusted").unwrap();
-        assert_eq!(command::verify(&binary, backend), Err(CliError::Version));
+        assert_eq!(verify(&binary, backend), Err(CliError::Version));
         fs::remove_file(&binary).unwrap();
     }
 }
@@ -131,6 +135,13 @@ fn invalid_or_lost_authorization_never_runs() {
             .submit(&db, &id, Responses, "fixture", INPUT, KEY.into())
             .is_err()
     );
+    #[cfg(windows)]
+    for kind in [Codex, Claude, Opencode] {
+        assert!(matches!(
+            grants.submit(&db, &id, kind, "fixture", INPUT, KEY.into()),
+            Err(CliError::Sandbox)
+        ));
+    }
     assert!(db.snapshot().unwrap().tasks.is_empty());
     db.submit_cli(&id, Codex, INPUT).unwrap();
     let lease = db.claim(1, 1).unwrap().unwrap();

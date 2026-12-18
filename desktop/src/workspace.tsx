@@ -113,7 +113,9 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                     ? '只处理本次文本。需要操作自己的项目时，请在终端打开原版 CLI。'
                     : service
                       ? '同一会话可继续追问。已保留的相关记忆可跨会话使用。'
-                      : '配置 Responses 服务，或在下方选择单次文本任务。'}
+                      : snapshot.cliTextSupported
+                        ? '配置 Responses 服务，或在下方选择单次文本任务。'
+                        : '配置 Responses 服务即可发送任务。要操作项目，请从侧栏打开交互式 CLI。'}
                 </p>
                 {!cli && !service && (
                   <button className="outline" onClick={openService}>
@@ -162,7 +164,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                 onChange={(e) => choose(e.target.value as Task['backend'])}
               >
                 <option value="responses">Responses</option>
-                {Object.entries(clients).map(([key, client]) => (
+                {snapshot.cliTextSupported && Object.entries(clients).map(([key, client]) => (
                   <option key={key} value={key}>
                     {client.name} · 单次文本
                   </option>

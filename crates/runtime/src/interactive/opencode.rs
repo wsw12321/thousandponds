@@ -2,7 +2,7 @@
 //! environment allowlist, working directory, private profile and local relay.
 use super::Api;
 use serde_json::json;
-use std::{io::ErrorKind, path::Path, process::Command};
+use std::{path::Path, process::Command};
 
 pub(super) fn configure(
     cmd: &mut Command,
@@ -77,9 +77,10 @@ fn configure_api(cmd: &mut Command, api: &Api<'_>) {
 
 const MANAGED: &str = "无法排除 OpenCode 受管配置与临时 API 设置冲突，已停止启动。";
 
+#[cfg(any(unix, test))]
 fn require_absent(path: &Path) -> Result<(), String> {
     match path.symlink_metadata() {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         _ => Err(MANAGED.into()),
     }
 }
@@ -97,7 +98,13 @@ fn check_unmanaged() -> Result<(), String> {
         require_absent(&prefs.join(file))?;
         require_absent(&prefs.join(super::effective_user()?).join(file))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        super::windows_policy::opencode()
+            .then_some(())
+            .ok_or_else(|| MANAGED.into())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     Err(MANAGED.into())
 }
 

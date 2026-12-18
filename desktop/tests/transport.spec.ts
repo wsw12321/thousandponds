@@ -35,6 +35,7 @@ function sample(): Snapshot {
     workerRunning: true,
     autostart: null,
     keychainSupported: true,
+    cliTextSupported: true,
   }
 }
 
@@ -245,4 +246,23 @@ test('打开终端期间重复提交只选择一次目录，IPC 中断不回显�
   await expect(dialog).not.toContainText('synthetic-private-marker')
   await expect(dialog.getByRole('checkbox')).not.toBeChecked()
   expect(calls).toHaveLength(1)
+})
+
+test('Windows 仅提供 Responses 任务，原版 CLI 由用户从侧栏打开', async ({ page }) => {
+  const snapshot = { ...sample(), cliTextSupported: false }
+  const requests: Command[] = []
+  await connect(page, async (req) => {
+    if (req.op === 'snapshot') return { ok: true, snapshot }
+    requests.push(req)
+    return { ok: true, id: null }
+  })
+  await page.locator('.tree-link').click()
+  await expect(page.getByLabel('执行方式').locator('option')).toHaveText(['Responses'])
+  await page.getByRole('button', { name: '交互式 CLI' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByText('终端要求').click()
+  await expect(dialog).toContainText('Windows x64 使用系统控制台')
+  await expect(dialog.getByRole('radio')).toHaveCount(5)
+  await expect(dialog.getByRole('button', { name: '选择项目目录' })).toBeDisabled()
+  expect(requests).toEqual([])
 })

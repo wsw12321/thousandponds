@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tauri::{
@@ -6,13 +8,20 @@ use tauri::{
     tray::TrayIconBuilder,
     webview::NewWindowResponse,
 };
+#[cfg(not(windows))]
 use tauri_plugin_autostart::ManagerExt;
-use thousandponds_runtime::app::{Autostart, Desktop};
+#[cfg(any(not(windows), test))]
+use thousandponds_runtime::app::Autostart;
+use thousandponds_runtime::app::Desktop;
 
 mod terminal;
+#[cfg(windows)]
+mod windows_login;
 
+#[cfg(not(windows))]
 struct Login(AppHandle);
 
+#[cfg(not(windows))]
 impl Autostart for Login {
     fn enabled(&self) -> Option<bool> {
         self.0.autolaunch().is_enabled().ok()
@@ -60,18 +69,24 @@ fn show(app: &AppHandle) {
     }
 }
 
+// WebView2 maps custom protocols to this exact HTTP origin. The HTTPS
+// counterpart would reach the network and must not pass the navigation guard.
+#[cfg(windows)]
+const DOCUMENT: &str = "http://tauri.localhost/";
+#[cfg(not(windows))]
+const DOCUMENT: &str = "tauri://localhost/";
+
 fn local_document(url: &tauri::Url) -> bool {
-    url.scheme() == "tauri"
-        && url.host_str() == Some("localhost")
-        && url.port().is_none()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && matches!(url.path(), "/" | "/index.html")
+    matches!(url.as_str().strip_prefix(DOCUMENT), Some("" | "index.html"))
 }
 
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let data = app.path().app_local_data_dir()?.join("local-v1");
-    let host = Desktop::open(&data, Login(app.handle().clone()))?;
+    #[cfg(not(windows))]
+    let login = Login(app.handle().clone());
+    #[cfg(windows)]
+    let login = windows_login::Login;
+    let host = Desktop::open(&data, login)?;
     app.manage(Arc::new(host));
 
     let open = MenuItem::with_id(app, "open", "打开千潭阁", true, None::<&str>)?;
@@ -89,7 +104,10 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .build(app)?;
 
     let config = &app.config().app.windows[0];
-    WebviewWindowBuilder::from_config(app, config)?
+    let builder = WebviewWindowBuilder::from_config(app, config)?;
+    #[cfg(windows)]
+    let builder = builder.incognito(true).general_autofill_enabled(false);
+    builder
         .on_navigation(local_document)
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .visible(!std::env::args_os().any(|arg| arg == "--background"))
@@ -102,15 +120,17 @@ fn main() {
     if let Some(status) = terminal::run_helper(std::env::args_os().skip(1).collect()) {
         std::process::exit(status);
     }
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(
-            tauri_plugin_autostart::Builder::new()
-                .app_name("com.water555.thousandponds")
-                .arg("--background")
-                .build(),
-        )
+        .plugin(tauri_plugin_dialog::init());
+    #[cfg(not(windows))]
+    let builder = builder.plugin(
+        tauri_plugin_autostart::Builder::new()
+            .app_name("com.water555.thousandponds")
+            .arg("--background")
+            .build(),
+    );
+    let app = builder
         .invoke_handler(tauri::generate_handler![dispatch])
         .setup(setup)
         .on_window_event(|window, event| {
@@ -159,8 +179,25 @@ mod tests {
 
     #[test]
     fn allow_only_packaged_main_document() {
-        assert!(local_document(&"tauri://localhost/".parse().unwrap()));
+        for suffix in ["", "index.html"] {
+            assert!(local_document(
+                &format!("{DOCUMENT}{suffix}").parse().unwrap()
+            ));
+        }
+        for suffix in ["index.html?remote", "#extra", "other.html", "index.html/"] {
+            assert!(!local_document(
+                &format!("{DOCUMENT}{suffix}").parse().unwrap()
+            ));
+        }
         for url in [
+            #[cfg(windows)]
+            "tauri://localhost/",
+            #[cfg(not(windows))]
+            "http://tauri.localhost/",
+            "https://tauri.localhost/",
+            "http://tauri.localhost:4200/",
+            "http://tauri.localhost.example.org/",
+            "http://user@tauri.localhost/",
             "https://example.org",
             "http://127.0.0.1:1420/",
             "tauri://localhost:1234/",
@@ -198,14 +235,16 @@ mod tests {
     fn packaged_capability_allows_only_the_main_window_to_dispatch() {
         let data = tempfile::tempdir().unwrap();
         let host = Arc::new(Desktop::open(&data.path().join("private"), NoLogin).unwrap());
-        let app = mock_builder()
+        let builder = mock_builder()
             .manage(host.clone())
-            .plugin(tauri_plugin_dialog::init())
-            .plugin(
-                tauri_plugin_autostart::Builder::new()
-                    .app_name("com.water555.test")
-                    .build(),
-            )
+            .plugin(tauri_plugin_dialog::init());
+        #[cfg(not(windows))]
+        let builder = builder.plugin(
+            tauri_plugin_autostart::Builder::new()
+                .app_name("com.water555.test")
+                .build(),
+        );
+        let app = builder
             .invoke_handler(tauri::generate_handler![dispatch])
             .build(tauri::generate_context!())
             .unwrap();
@@ -219,9 +258,18 @@ mod tests {
         let other = window("other");
         let create =
             json!({"op":"create_assistant","name":"源泉","parentId":null,"deletable":false});
-        let local = "tauri://localhost/";
+        let local = DOCUMENT;
         assert!(invoke(&other, local, "dispatch", create.clone()).is_err());
         assert!(invoke(&main, "https://example.org/", "dispatch", create.clone()).is_err());
+        assert!(
+            invoke(
+                &main,
+                "https://tauri.localhost/",
+                "dispatch",
+                create.clone()
+            )
+            .is_err()
+        );
         assert!(invoke(&main, local, "plugin:autostart|is_enabled", Value::Null).is_err());
         let denied = invoke(&main, local, "plugin:dialog|open", Value::Null).unwrap_err();
         assert!(denied.to_string().contains("not allowed"), "{denied}");

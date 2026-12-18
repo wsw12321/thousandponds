@@ -1,16 +1,20 @@
 //! Foreground-only handoff. The webview cannot supply a command, directory or credential.
+#[cfg(unix)]
 use aws_lc_rs::digest;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
     env,
     ffi::OsString,
-    fs::{self, File},
-    io::Read,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Mutex,
+};
+#[cfg(unix)]
+use std::{
+    fs::{self, File},
+    io::Read,
+    os::unix::fs::PermissionsExt,
 };
 use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_dialog::{DialogExt, FilePath};
@@ -70,8 +74,19 @@ fn directory(picked: Option<FilePath>) -> Result<PathBuf, &'static str> {
         Some(FilePath::Path(p)) if p.is_absolute() => p,
         _ => return Err(DIRECTORY),
     };
+    // Windows checks the drive and every reparse point in the runtime.
+    // Do not even stat a network path, or resolve a junction before that check.
+    #[cfg(unix)]
     let path = path.canonicalize().map_err(|_| DIRECTORY)?;
-    if !path.is_dir() || !path.to_str().is_some_and(|s| !s.contains(char::is_control)) {
+    #[cfg(unix)]
+    if !path.is_dir() {
+        return Err(DIRECTORY);
+    }
+    #[cfg(windows)]
+    if !local_drive(&path) {
+        return Err(DIRECTORY);
+    }
+    if !path.to_str().is_some_and(|s| !s.contains(char::is_control)) {
         return Err(DIRECTORY);
     }
     Ok(path)
@@ -90,20 +105,59 @@ pub(super) fn open<R: Runtime>(app: &AppHandle<R>, request: Value) -> Result<(),
         .blocking_pick_folder();
     let dir = directory(selected)?;
     interactive::check(&backend, &mode, &dir)?;
-    let exe = env::current_exe()
-        .and_then(fs::canonicalize)
-        .map_err(|_| FAILED)?;
-    let terminal = verified_terminal()?;
-    let mut child = launch(terminal, &exe, &backend, &mode, &dir, |k| env::var_os(k))?
-        .spawn()
-        .map_err(|_| FAILED)?;
-    // An emulator exit status is not the result of a CLI session.
+    let exe = env::current_exe().map_err(|_| FAILED)?;
+    #[cfg(unix)]
+    let mut command = launch(
+        verified_terminal()?,
+        &exe.canonicalize().map_err(|_| FAILED)?,
+        &backend,
+        &mode,
+        &dir,
+        |k| env::var_os(k),
+    )?;
+    #[cfg(windows)]
+    let mut command = windows_helper(&exe, &backend, &mode, &dir)?;
+    let mut child = command.spawn().map_err(|_| FAILED)?;
+    // A successful spawn acknowledges the request, not the CLI session.
     std::thread::spawn(move || {
         let _ = child.wait();
     });
     Ok(())
 }
 
+#[cfg(windows)]
+fn local_drive(path: &Path) -> bool {
+    path.is_absolute()
+        && matches!(path.components().next(), Some(std::path::Component::Prefix(p))
+            if matches!(p.kind(), std::path::Prefix::Disk(_)))
+}
+
+// The same GUI binary allocates a fresh Windows console in --native-tui mode.
+// Never launch a shell, a file association or a terminal found via PATH.
+#[cfg(windows)]
+fn windows_helper(exe: &Path, backend: &str, mode: &str, dir: &Path) -> Result<Command, String> {
+    if !supported(backend, mode)
+        || !local_drive(dir)
+        || !local_drive(exe)
+        || !exe
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err(FAILED.into());
+    }
+    let mut cmd = Command::new(exe);
+    cmd.env_clear()
+        .current_dir(exe.parent().ok_or(FAILED)?)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .args([FLAG, backend, mode])
+        .arg(dir);
+    interactive::windows_helper_environment(&mut cmd, backend, mode)?;
+    Ok(cmd)
+}
+
+#[cfg(unix)]
 struct Terminal {
     path: &'static str,
     size: u64,
@@ -112,6 +166,7 @@ struct Terminal {
 }
 
 // Debian 13 xterm 398-1 amd64. Do not follow alternatives to unreviewed wrappers.
+#[cfg(unix)]
 const XTERM: Terminal = Terminal {
     path: "/usr/bin/xterm",
     size: 911_192,
@@ -137,6 +192,7 @@ const XTERM: Terminal = Terminal {
 };
 
 // WezTerm 20240203-110809-5046fc22, official universal app. No user Lua or existing mux.
+#[cfg(unix)]
 const WEZTERM: Terminal = Terminal {
     path: "/Applications/WezTerm.app/Contents/MacOS/wezterm-gui",
     size: 136_679_296,
@@ -154,6 +210,7 @@ const WEZTERM: Terminal = Terminal {
     ],
 };
 
+#[cfg(unix)]
 fn executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| {
         let mode = m.permissions().mode();
@@ -161,6 +218,7 @@ fn executable(path: &Path) -> bool {
     })
 }
 
+#[cfg(unix)]
 fn matches_digest(path: &Path, pin: &Terminal) -> std::io::Result<bool> {
     if path.canonicalize()? != path || !executable(path) {
         return Ok(false);
@@ -187,6 +245,7 @@ fn matches_digest(path: &Path, pin: &Terminal) -> std::io::Result<bool> {
         == pin.sha256)
 }
 
+#[cfg(unix)]
 fn verified_terminal() -> Result<&'static Terminal, &'static str> {
     let (terminal, message) = match (env::consts::OS, env::consts::ARCH) {
         ("linux", "x86_64") => (
@@ -225,6 +284,7 @@ fn verified_terminal() -> Result<&'static Terminal, &'static str> {
     Ok(terminal)
 }
 
+#[cfg(unix)]
 fn launch(
     terminal: &Terminal,
     exe: &Path,
@@ -324,6 +384,7 @@ fn launch(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(unix)]
     use std::{collections::HashMap, os::unix::fs::symlink};
 
     #[test]
@@ -379,7 +440,6 @@ mod tests {
 
     #[test]
     fn cancel_and_invalid_native_paths_never_grant_access() {
-        let data = tempfile::tempdir().unwrap();
         assert!(directory(None).unwrap_err().contains("已取消"));
         assert_eq!(
             directory(Some(FilePath::Path("relative".into()))),
@@ -389,6 +449,55 @@ mod tests {
             directory(Some(FilePath::Url("file:///tmp".parse().unwrap()))),
             Err(DIRECTORY)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rejects_unc_and_device_paths_before_filesystem_access() {
+        for bad in [
+            r"\\server\share\secret",
+            r"\\?\C:\special",
+            r"\\.\pipe\name",
+            "C:\\demo\nfolder",
+        ] {
+            assert_eq!(directory(Some(FilePath::Path(bad.into()))), Err(DIRECTORY));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_the_gui_exe_receives_fixed_args_and_an_intact_native_path() {
+        let exe = Path::new(r"C:\千潭 阁\thousandponds.exe");
+        let dir = Path::new(r"C:\项目 & %PATH% (个人) ; --");
+        for backend in ["codex", "claude", "opencode"] {
+            for mode in ["login", "api"] {
+                let cmd = windows_helper(exe, backend, mode, dir).unwrap();
+                assert_eq!(cmd.get_program(), exe);
+                assert_eq!(cmd.get_current_dir(), exe.parent());
+                let args: Vec<_> = cmd.get_args().collect();
+                assert_eq!(
+                    args,
+                    [
+                        FLAG.as_ref(),
+                        backend.as_ref(),
+                        mode.as_ref(),
+                        dir.as_os_str()
+                    ]
+                );
+                assert!(cmd.get_envs().all(|(k, _)| !matches!(
+                    k.to_str(),
+                    Some("ANTHROPIC_API_KEY" | "OPENAI_API_KEY" | "OPENCODE_CONFIG_CONTENT")
+                )));
+            }
+        }
+        assert!(windows_helper(Path::new(r"C:\fake.cmd"), "codex", "api", dir).is_err());
+        assert!(windows_helper(exe, "codex", "api --extra", dir).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_native_paths_resolve_links_and_reject_control_characters() {
+        let data = tempfile::tempdir().unwrap();
         let newline = data.path().join("demo\nfolder");
         fs::create_dir(&newline).unwrap();
         assert_eq!(directory(Some(FilePath::Path(newline))), Err(DIRECTORY));
@@ -400,6 +509,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn verify_program_bytes_and_permissions_not_just_file_name_or_size() {
         let data = tempfile::tempdir().unwrap();
@@ -422,6 +532,7 @@ mod tests {
         assert!(!matches_digest(&path, &pin).unwrap());
     }
 
+    #[cfg(unix)]
     #[test]
     fn both_emulators_get_only_fixed_arguments_and_allowlisted_environment() {
         let get = |name: &str| {

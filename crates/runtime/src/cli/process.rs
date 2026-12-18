@@ -1,12 +1,15 @@
 use super::{Backend, CliError::*, Grant, Path, Result, State, command, protocol, relay::Relay};
+#[cfg(unix)]
 use std::io;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
+#[cfg(unix)]
+use tokio::time::Instant;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     process::Child,
-    time::{Duration, Instant, sleep, timeout},
+    time::{Duration, sleep, timeout},
 };
 use zeroize::Zeroizing;
 
@@ -37,6 +40,7 @@ async fn drain(mut reader: impl AsyncRead + Unpin, capture: bool) -> Result<Vec<
 
 // Only identify OpenCode's direct private service. Never signal a process by name.
 pub(crate) struct Service {
+    #[cfg(unix)]
     pid: i32,
     #[cfg(target_os = "linux")]
     fd: std::os::fd::OwnedFd,

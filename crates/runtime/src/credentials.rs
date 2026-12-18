@@ -4,7 +4,7 @@ use crate::responses::validate_service;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-const UNAVAILABLE: &str = "系统凭证库不可用，请检查钥匙串和访问授权";
+const UNAVAILABLE: &str = "系统凭证库不可用，请检查系统凭据与访问授权";
 const INVALID: &str = "服务配置与凭证不匹配，请重新配置";
 
 /// No Clone, Debug, Display or serialization: never put the key in an IPC reply.
@@ -93,7 +93,7 @@ fn unseal(bytes: &[u8], url: &str, model: &str) -> Result<ApiKey, String> {
 
 impl Vault for Keychain {
     fn supported(&self) -> bool {
-        cfg!(target_os = "macos")
+        cfg!(any(target_os = "macos", windows))
     }
 
     fn save(&self, url: &str, model: &str, key: ApiKey) -> Result<String, String> {
@@ -142,7 +142,86 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+mod platform {
+    use super::{INVALID, UNAVAILABLE};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_NOT_FOUND, GetLastError},
+        Security::Credentials::{
+            CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
+            CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW,
+        },
+    };
+    use zeroize::Zeroize;
+
+    // Only access our own randomly named entries. Never enumerate the user's vault.
+    fn target(reference: &str) -> Vec<u16> {
+        format!("thousandponds.responses.v1/{reference}\0")
+            .encode_utf16()
+            .collect()
+    }
+
+    pub fn set(reference: &str, value: &[u8]) -> Result<(), String> {
+        if value.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
+            return Err("地址、模型与密钥合计超过 Windows 凭据管理器的单项容量。".into());
+        }
+        let mut name = target(reference);
+        let entry = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            TargetName: name.as_mut_ptr(),
+            CredentialBlobSize: value.len() as u32,
+            CredentialBlob: value.as_ptr().cast_mut(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            ..Default::default()
+        };
+        // SAFETY: CredWriteW copies the generic binary payload synchronously.
+        // The name and sealed, endpoint-bound value outlive the call.
+        if unsafe { CredWriteW(&entry, 0) } == 0 {
+            return Err(UNAVAILABLE.into());
+        }
+        Ok(())
+    }
+
+    pub fn get(reference: &str) -> Result<Vec<u8>, String> {
+        let mut entry = null_mut();
+        // SAFETY: on success Win32 returns a single owned block including the blob.
+        // Copy only its declared bytes, wipe the OS copy and free that block once.
+        unsafe {
+            if CredReadW(target(reference).as_ptr(), CRED_TYPE_GENERIC, 0, &mut entry) == 0 {
+                return Err(UNAVAILABLE.into());
+            }
+            let size = (*entry).CredentialBlobSize;
+            let data = (*entry).CredentialBlob;
+            let result = if data.is_null() || !(1..=CRED_MAX_CREDENTIAL_BLOB_SIZE).contains(&size) {
+                Err(INVALID.into())
+            } else {
+                let blob = std::slice::from_raw_parts_mut(data, size as usize);
+                let saved = blob.to_vec();
+                blob.zeroize();
+                Ok(saved)
+            };
+            CredFree(entry.cast());
+            result
+        }
+    }
+
+    pub fn delete(reference: &str) -> Result<(), String> {
+        let name = target(reference);
+        // SAFETY: name remains live and NUL-terminated. Check the same thread's
+        // error immediately so repeated cleanup of a missing entry is harmless.
+        if unsafe {
+            CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) != 0
+                || GetLastError() == ERROR_NOT_FOUND
+        } {
+            Ok(())
+        } else {
+            Err(UNAVAILABLE.into())
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod platform {
     use super::UNAVAILABLE;
 
@@ -199,9 +278,18 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(windows)]
     #[test]
-    #[ignore = "requires permission to create and delete a synthetic Keychain entry"]
+    fn reject_oversize_sealed_credential_before_accessing_the_vault() {
+        let key = ApiKey::new("x".repeat(2560)).unwrap();
+        let error = Keychain.save(URL, "fixture", key).unwrap_err();
+        assert!(error.contains("容量"));
+        assert!(!error.contains("xxx"));
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    #[ignore = "creates and deletes a synthetic system credential"]
     fn native_keychain_round_trip() {
         struct Entry(String);
         impl Drop for Entry {
@@ -218,7 +306,7 @@ mod tests {
         Keychain.delete(&entry.0).unwrap();
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
     fn unsupported_platform_never_uses_a_plaintext_or_mock_fallback() {
         assert!(!Keychain.supported());
