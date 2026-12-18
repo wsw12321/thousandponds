@@ -34,11 +34,11 @@ jobs:
         with:
           node-version: '24.24.0'
           package-manager-cache: false
-      - name: Check both pins, build isolation, approval policy and signer integrity
+      - name: Check pins, build isolation, approval policy and offline publishing
         run: |
           python3 -IB scripts/test_prepare_codex.py -v
           python3 -IB scripts/test_prepare_release.py Preflight
-          for suite in common build gate tool; do
+          for suite in common build gate tool source download publish; do
             python3 -IB "scripts/test_preview_${suite}.py" -v
           done
       - name: Exercise signing and verification only with disposable keys and dummy data

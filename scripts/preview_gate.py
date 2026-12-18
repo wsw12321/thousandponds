@@ -24,11 +24,12 @@ def require(condition, message):
 
 def get(path):
     # HTTPSConnection never follows redirects, consults proxies, or reads netrc.
-    # Paths are constants except for the validated numeric workflow run ID.
+    # Callers use fixed endpoints and validated repository IDs, tags and run IDs.
     api = http.client.HTTPSConnection("api.github.com", timeout=15)
     try:
         api.request("GET", f"/repos/{REPOSITORY}{path}", headers={
             "Accept": "application/vnd.github+json",
+            "Cache-Control": "no-cache",
             "Authorization": "Bearer " + os.environ["GH_TOKEN"],
             "User-Agent": "ThousandPonds-preview-gate",
             "X-GitHub-Api-Version": "2022-11-28",
@@ -98,8 +99,6 @@ def protection():
 
 
 def approval(run_id, environment_id, users):
-    require(os.environ.get("EXPECTED_ENVIRONMENT_ID") == str(environment_id),
-            "The protected environment changed after preflight.")
     reviews = get(f"/actions/runs/{run_id}/approvals")
     require(isinstance(reviews, list), "Missing workflow approval history.")
     found = False
@@ -127,6 +126,8 @@ def gate(mode):
                 "Cannot confirm that the existing preview carrier is mutable.")
     env_id, users = protection()
     if mode == "approved":
+        require(os.environ.get("EXPECTED_ENVIRONMENT_ID") == str(env_id),
+                "The protected environment changed after preflight.")
         approval(run_id, env_id, users)
     # Read last so a main update while builds or human approval were pending
     # cannot silently redirect the signer to different code.

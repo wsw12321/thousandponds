@@ -174,3 +174,10 @@ jobs:
           retention-days: 1
           if-no-files-found: error
           compression-level: 0
+      - name: Show the run ID for the separate manual release
+        run: |
+          {
+            echo "签名已完成，尚未发布。请在附件过期前（保留一天）手动发布。"
+            echo "打开 [Publish a signed preview](https://github.com/$GITHUB_REPOSITORY/actions/workflows/preview-publish.yml)，选择 main。"
+            echo "将 signing_run_id 填为 **$GITHUB_RUN_ID**，对应 **$VERSION**（$GITHUB_SHA）。"
+          } >> "$GITHUB_STEP_SUMMARY"
