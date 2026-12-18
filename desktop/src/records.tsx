@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Check, GitBranch, Plus, RotateCcw, Trash2 } from 'lucide-react'
 import {
   type Task,
@@ -13,6 +13,7 @@ import {
   unfinished,
 } from './ipc'
 import { useApp, type View } from './state'
+import { CodexProcesses } from './processes'
 import { Empty, Jump, PageTitle, SearchBox, Status } from './shared'
 
 function OwnerSelect({ owner, change }: { owner: string; change: (value: string) => void }) {
@@ -258,6 +259,7 @@ function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
         <dt>提交时间</dt>
         <dd>{dateTime(t.createdAt)}</dd>
       </dl>
+      <CodexProcesses taskId={t.id} />
       {related && (
         <>
           <h3>协作关系</h3>
@@ -298,6 +300,14 @@ export function TaskPage({ view }: { view: Extract<View, { name: 'tasks' }> }) {
   const [owner, select] = useState(view.owner ?? '')
   const [status, filter] = useState('')
   const [selected, choose] = useState(view.id)
+  // Reopening the same process can reuse this page after a different task was selected.
+  useEffect(() => {
+    if (!view.id) return
+    select('')
+    filter('')
+    search('')
+    choose(view.id)
+  }, [view])
   const services = new Map(snapshot.services.map((s) => [s.id, protocols[s.protocol]]))
   const tasks = snapshot.tasks
     .filter(

@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { LockKeyhole, Pencil, Plus, RefreshCw, Server, Star, Trash2 } from 'lucide-react'
 import { useRef, useState, type FormEvent } from 'react'
-import { protocols, type Binding, type Command, type Protocol, type Provider, type Reply, type Service } from './ipc'
+import { codexNames, protocols, type Binding, type Command, type Protocol, type Provider, type Reply, type Service } from './ipc'
 import { Empty, PageTitle } from './shared'
 import { useApp } from './state'
 
@@ -224,7 +224,7 @@ export function ProviderForm({ provider }: { provider?: Provider }) {
       </label>
       <small>
         {protocol === 'openai'
-          ? '内置 Codex 直连 HTTPS 服务，地址可填到 /v1 或 /v1/responses。'
+          ? codexNames[snapshot.codexSource] + ' 直连 HTTPS 服务，地址可填到 /v1 或 /v1/responses。'
           : '填写 HTTPS 基础地址或完整端点。'}
         获取模型时会向该供应商发送密钥。
       </small>
