@@ -197,12 +197,13 @@ test('会话中展示增量输出及工具进展，任务完成后移除临时�
   snapshot.tasks.push({
     id: 't', rootId: 'assistant', assistantId: 'assistant', initiatorId: null, parentId: null,
     sessionId: 's', serviceId: 'v1', backend: 'responses', prompt: '安排协作', status: 'running',
-    phase: 'standard', result: null, createdAt: 0, updatedAt: 0,
+    result: null, createdAt: 0, updatedAt: 0,
   })
   snapshot.live = { t: '已有一份结果' }
   snapshot.events.push({ seq: 1, taskId: 't', assistantId: 'assistant', kind: 'tool', detail: '列出下级助手', createdAt: 0 })
   await connect(page, async () => ({ ok: true, snapshot }))
   await page.locator('.tree-link').click()
+  await expect(page.locator('.session-mode')).toHaveCount(0) // Legacy tasks stay in ordinary mode.
   await expect(page.locator('.tool-progress summary')).toContainText('列出下级助手')
   await expect(page.locator('.answer .live')).toHaveText('已有一份结果')
   snapshot.live.t += '，正在汇总'

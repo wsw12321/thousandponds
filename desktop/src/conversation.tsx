@@ -82,7 +82,7 @@ export function Conversation({ assistant, tasks }: { assistant: Assistant; tasks
               <div className="row">
                 <strong className="cut" title={who(assistant.id)}>助手 · {assistant.name}</strong>
                 <small>{dateTime(task.createdAt)}</small>
-                {task.phase !== 'standard' && <small>{phases[task.phase]}</small>}
+                {task.phase && task.phase !== 'standard' && <small>{phases[task.phase]}</small>}
                 <Status task={task} />
                 {unfinished(task) && (
                   <button

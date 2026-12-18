@@ -237,7 +237,7 @@ function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
         <dd>{who(t.assistantId)}</dd>
         <dt>发起者</dt>
         <dd>{t.initiatorId && '助手 · '}{who(t.initiatorId)}</dd>
-        {t.phase !== 'standard' && (
+        {t.phase && t.phase !== 'standard' && (
           <>
             <dt>递归委派</dt>
             <dd>{phases[t.phase]}</dd>

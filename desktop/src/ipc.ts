@@ -116,7 +116,7 @@ export type Snapshot = {
     sessionId: ID | null
     serviceId: ID | null
     backend: 'responses' | Cli
-    phase: 'standard' | 'planning' | 'leaf' | 'summarizing'
+    phase?: 'standard' | 'planning' | 'leaf' | 'summarizing' // Older snapshots have no recursive phase.
     prompt: string
     status: 'queued' | 'running' | 'waiting' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
     result: string | null

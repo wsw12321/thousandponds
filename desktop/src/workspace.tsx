@@ -38,7 +38,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
   const tasks = session ? snapshot.tasks.filter((t) => t.assistantId === a.id && t.sessionId === session) : []
   const first = tasks[0]
   const recursive = session
-    ? !!first && first.phase !== 'standard'
+    ? (first?.phase ?? 'standard') !== 'standard'
     : !!service?.allowDelegation && service.id === recursiveService
   const old = !!session && sessions.find((s) => s.id === session)?.serviceId !== a.serviceId
   const waiting = tasks.some(unfinished)
