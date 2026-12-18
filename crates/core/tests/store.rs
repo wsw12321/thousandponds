@@ -64,6 +64,71 @@ fn get(store: &Store, tid: &str) -> Task {
 }
 
 #[test]
+fn update_channel_is_an_additive_owner_setting_for_existing_v1_databases() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("existing.db");
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch(include_str!("../src/schema.sql"))
+        .unwrap();
+    old.execute(
+        "INSERT INTO assistants(id,root_id,name,deletable,depth,created_at)
+         VALUES('existing','existing','原有助手',0,1,1)",
+        [],
+    )
+    .unwrap();
+    drop(old);
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.update_channel().unwrap(), "stable");
+    store.set_update_channel("preview").unwrap();
+    for bad in ["", "beta", "preview ", "Stable", "https://example.invalid"] {
+        assert!(store.set_update_channel(bad).is_err());
+    }
+    drop(store);
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(reopened.update_channel().unwrap(), "preview");
+    assert_eq!(reopened.snapshot().unwrap().assistants[0].id, "existing");
+    reopened.set_update_channel("stable").unwrap();
+    assert_eq!(
+        Store::open(&path).unwrap().update_channel().unwrap(),
+        "stable"
+    );
+
+    // Reject unexpected stored values even if someone bypassed CHECK.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "PRAGMA ignore_check_constraints=ON; UPDATE desktop_updates SET channel='other';",
+        )
+        .unwrap();
+    assert!(reopened.update_channel().is_err());
+}
+
+#[test]
+fn update_check_detects_queued_running_and_waiting_even_after_child_interruption() {
+    let (_dir, s, owner) = fixture();
+    let target = child(&s, &owner, true);
+    assert!(!s.has_active_tasks().unwrap());
+    let parent = s.submit(&owner, None, "委派").unwrap();
+    assert!(s.has_active_tasks().unwrap());
+    let lease = claim(&s);
+    assert!(s.has_active_tasks().unwrap());
+    assert_eq!(
+        delegate(&s, &lease, &target, "child").unwrap(),
+        Step::Waiting
+    );
+    s.interrupt(&claim(&s), "已中断").unwrap();
+    assert_eq!(get(&s, &parent.id).status, Status::Waiting);
+    assert!(s.has_active_tasks().unwrap());
+    s.cancel(&parent.id).unwrap();
+    assert!(!s.has_active_tasks().unwrap());
+    s.submit_cli(&owner, Backend::Codex, "单次文本").unwrap();
+    assert!(s.has_active_tasks().unwrap());
+    s.recover().unwrap();
+    assert!(!s.has_active_tasks().unwrap());
+}
+
+#[test]
 fn immutable_services_sessions_and_revocation() {
     let (_dir, s, a) = fixture();
     let b = root(&s);

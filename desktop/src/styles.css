@@ -283,3 +283,19 @@ dialog.terminal-dialog { width: min(552px,94vw) }
   .terminal { gap: 12px }
   .terminal footer { padding-top: 12px }
 }
+
+.updates, .update-candidate { display: flex; flex: none; flex-direction: column; gap: 10px; min-width: 0 }
+.updates { border-top: 1px solid var(--line); padding-top: 16px; overflow-wrap: anywhere }
+.updates progress { width: 100%; height: 10px; accent-color: var(--green) }
+.update-candidate .copy { margin-top: 7px; font-size: 13px; max-height: 8em; overflow: auto }
+.update-candidate strong { min-width: 0 }
+.update-candidate small.push { flex: none }
+@media (max-height: 760px) {
+  dialog[aria-labelledby=settings-title] { width: min(552px,94vw); max-height: 96vh; padding: 18px 24px; gap: 10px }
+  dialog[aria-labelledby=settings-title] dl { row-gap: 4px }
+  .updates, .update-candidate { gap: 8px }
+  .updates { padding-top: 12px }
+  .updates .choices label { padding: 8px 12px }
+  .update-candidate .box { padding: 9px 13px }
+  .update-candidate .copy { max-height: 4em }
+}

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock, RwLockReadGuard,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -62,6 +62,10 @@ struct State {
     runtime: Arc<dyn Runtime>,
     stopping: AtomicBool,
     healthy: AtomicBool,
+    // Jobs and owner mutations may run together. Installation needs both
+    // exclusive access and a drained queue. An idle poll is safe to wait for.
+    activity: RwLock<()>,
+    polling: Mutex<()>,
 }
 
 impl Worker {
@@ -81,6 +85,8 @@ impl Worker {
             runtime,
             stopping: AtomicBool::new(false),
             healthy: AtomicBool::new(true),
+            activity: RwLock::new(()),
+            polling: Mutex::new(()),
         });
         let shared = Arc::clone(&state);
         let dispatcher = thread::Builder::new()
@@ -100,6 +106,43 @@ impl Worker {
                 .dispatcher
                 .lock()
                 .is_ok_and(|thread| thread.as_ref().is_some_and(|thread| !thread.is_finished()))
+    }
+
+    pub(crate) fn begin_mutation(&self) -> Result<RwLockReadGuard<'_, ()>, String> {
+        self.state
+            .activity
+            .try_read()
+            .map_err(|_| "正在安装更新，暂时无法更改。".into())
+    }
+
+    pub(crate) fn install_if_idle<T>(
+        &self,
+        install: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        const BUSY: &str = "有任务或操作尚未结束，请完成后再安装更新。";
+        const UNAVAILABLE: &str = "无法确认本地任务状态，未安装更新。";
+        let _exclusive = self.state.activity.try_write().map_err(|_| BUSY)?;
+        // Do not report a busy queue for an empty poll. Wait for the single
+        // claim transaction, then keep the dispatcher out until launch returns.
+        let _pause = self.state.polling.lock().map_err(|_| UNAVAILABLE)?;
+        if self.state.stopping.load(Ordering::Acquire)
+            || !self.state.healthy.load(Ordering::Acquire)
+        {
+            return Err(UNAVAILABLE.into());
+        }
+        if self
+            .state
+            .store
+            .has_active_tasks()
+            .map_err(|_| UNAVAILABLE)?
+        {
+            return Err(BUSY.into());
+        }
+        // stop() would interrupt work and revoke grants irreversibly. A failed
+        // installer launch must simply release both guards and resume polling.
+        // Catch a plugin panic before it can poison the queue's two locks.
+        catch_unwind(AssertUnwindSafe(install))
+            .unwrap_or_else(|_| Err("安装程序异常，请先核对更新状态。".into()))
     }
 
     pub fn stop(&self) {
@@ -129,7 +172,9 @@ impl State {
                     let _ = threads.swap_remove(i).join();
                 }
             }
-            if threads.len() < GLOBAL {
+            if threads.len() < GLOBAL
+                && let Ok(_poll) = self.polling.try_lock()
+            {
                 let claimed = self.store.claim(GLOBAL, PER_ROOT);
                 self.healthy.store(claimed.is_ok(), Ordering::Release);
                 if let Ok(Some(lease)) = claimed {
@@ -168,6 +213,9 @@ impl State {
     }
 
     fn process(&self, lease: &Lease) {
+        // A cancelled row can still have an in-flight transport or CLI cleanup.
+        // Keep the guard until both the work and its final DB writes have ended.
+        let _active = self.activity.read().unwrap_or_else(|e| e.into_inner());
         let outcome = catch_unwind(AssertUnwindSafe(|| self.execute(lease)))
             .unwrap_or_else(|_| Err(TurnError::Interrupted("任务线程意外中断".into())));
         // A waiting parent no longer owns a lease. A cancelled task must never be revived.

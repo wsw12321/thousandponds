@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Validate release notes or prepare one local signed Windows update. No network or publication."""
+import argparse
+import base64
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "desktop/node_modules/@tauri-apps/cli/tauri.js"
+NOTES = ROOT / "release-notes"
+MAX_NOTES = 16_384
+MAX_INSTALLER = 128 * 1024 * 1024
+PRODUCT = "千潭阁"
+APP_ID = "com.water555.thousandponds"
+DOWNLOAD = "https://github.com/wsw12321/thousandponds/releases/download"
+KEY = "TAURI_SIGNING_PRIVATE_KEY"
+PASSWORD = "TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
+CHANNELS = ("stable", "preview")
+NUM = r"(0|[1-9][0-9]{0,4})"
+VERSION = re.compile(rf"{NUM}\.{NUM}\.{NUM}(?:-preview\.([1-9][0-9]{{0,4}}))?")
+PLACEHOLDER = re.compile(
+    r"\b(?:TODO|TBD|FIXME|CHANGEME|PLACEHOLDER|TEMPLATE|X\.Y\.Z)\b|待填写|待补充|请替换|\{\{|\]\(",
+    re.I,
+)
+
+
+class Invalid(ValueError):
+    """Only fixed, non-secret error text may be displayed to the operator."""
+
+
+def require(condition, message):
+    if not condition:
+        raise Invalid(message)
+
+
+def read_file(path, limit):
+    require(not path.is_symlink() and path.is_file() and 0 < path.stat().st_size <= limit,
+            "Expected a regular, non-empty file within the size limit")
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    require(0 < len(data) <= limit, "Invalid file length")
+    return data
+
+
+def read_notes(version, channel, source=None):
+    match = VERSION.fullmatch(version)
+    require(match and all(int(n or 0) <= 65535 for n in match.groups())
+            and channel == ("preview" if match[4] else "stable"),
+            "Version must match channel and the supported numeric range")
+    path = source if source is not None else NOTES / (version + ".md")
+    notes = read_file(path, MAX_NOTES).decode("utf-8").replace("\r\n", "\n")
+    title, _, body = notes.partition("\n")
+    require(title == f"# {PRODUCT} {version}", "Notes title must match the product and exact version")
+    require(any(c.isalnum() for line in body.splitlines() if not line.lstrip().startswith("#")
+                for c in line) and not PLACEHOLDER.search(notes),
+            "Supply release content and remove template markers and embedded links")
+    require("<" not in notes and all(c == "\n" or c.isprintable() for c in notes),
+            "Use plain UTF-8 text with safe Markdown and no HTML or control characters")
+    return notes
+
+
+def b64(data):
+    return base64.b64encode(data).decode("ascii")
+
+
+def decode(text):
+    raw = base64.b64decode(text, validate=True)
+    require(b64(raw) == text, "Noncanonical base64")
+    return raw
+
+
+def public_key(value):
+    lines = decode(value).decode("ascii").splitlines()
+    require(len(lines) == 2 and lines[0].startswith("untrusted comment: minisign public key: "),
+            "Expected a Tauri public key")
+    key = decode(lines[1])
+    require(len(key) == 42 and key[:2] == b"Ed" and any(key[10:]), "Invalid updater public key")
+    return key
+
+
+def configured_keys():
+    keys = {c: os.environ.get(f"THOUSANDPONDS_{c.upper()}_PUBKEY", "").strip() for c in CHANNELS}
+    require(all(keys.values()), "Both channel public keys are required")
+    stable, preview = (public_key(keys[c]) for c in CHANNELS)
+    require(stable[2:10] != preview[2:10] and stable[10:] != preview[10:],
+            "Channels must use distinct key pairs")
+    return keys
+
+
+def tool_env():
+    # Never inherit alternate key paths, Node preload flags or unrelated secrets.
+    names = ("PATH", "SystemRoot", "WINDIR", "ProgramFiles", "TEMP", "TMP", "TMPDIR",
+             "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA")
+    return {name: os.environ[name] for name in names if name in os.environ}
+
+
+def node():
+    # Avoid the implicit current-directory search on Windows.
+    if os.name == "nt":
+        binary = next((p for folder in os.get_exec_path() if Path(folder).is_absolute()
+                       and (p := Path(folder) / "node.exe").is_file()), None)
+    else:
+        binary = shutil.which("node")
+    require(binary and CLI.is_file(), "Install the pinned desktop dependencies and Node first")
+    return binary
+
+
+def verify_resources(path, version, *, desktop=False):
+    # Windows supplies the localized version table. Never run or load the installer as code.
+    winver = ctypes.WinDLL("version.dll", winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+    size = winver.GetFileVersionInfoSizeW(str(path), None)
+    require(0 < size <= 1024 * 1024, "Installer version information is missing")
+    buf = ctypes.create_string_buffer(size)
+    require(winver.GetFileVersionInfoW(str(path), 0, size, buf), "Cannot read PE version resource")
+
+    def query(name):
+        ptr, length = ctypes.c_void_p(), ctypes.c_uint()
+        require(winver.VerQueryValueW(buf, name, ctypes.byref(ptr), ctypes.byref(length))
+                and ptr.value and length.value, "Incomplete PE version resource")
+        return ptr, length.value
+
+    ptr, length = query(r"\VarFileInfo\Translation")
+    require(length % 4 == 0, "Invalid PE language table")
+    fields = {"ProductVersion": version, "FileVersion": version}
+    if not desktop:
+        fields["ProductName"] = PRODUCT
+    for lang, page in struct.iter_unpack("<HH", ctypes.string_at(ptr, length)):
+        for key, expected in fields.items():
+            field, count = query(rf"\StringFileInfo\{lang:04x}{page:04x}\{key}")
+            require(count <= 128 and ctypes.wstring_at(field, count).rstrip("\0") == expected,
+                    "Installer product or version does not match")
+
+
+def check_program(app, keys, *, local_fixture=False):
+    # The NSIS bootstrapper itself can be PE32. Inspect the packaged desktop executable.
+    require(len(app) >= 64 and app[:2] == b"MZ", "Desktop executable missing")
+    pe, = struct.unpack_from("<I", app, 60)
+    require(app[pe:pe + 6] == b"PE\0\0\x64\x86" and APP_ID.encode() in app,
+            "Expected the ThousandPonds x86_64 executable")
+    # These are the distinct runtime constants for the two mutually exclusive
+    # transports. Refuse a test build even if both expected keys are present.
+    require((b"ThousandPonds-Updater" in app) != local_fixture and
+            (b"update-fixture" in app) == local_fixture, "Unexpected updater transport")
+    require(all(value.encode("ascii") in app for value in keys.values()),
+            "Packaged application is missing one or both channel public keys")
+
+
+def check_installer(path, version, keys, *, local_fixture=False):
+    with path.open("rb") as setup:
+        require(setup.read(2) == b"MZ", "The installer is not a Windows executable")
+    config = ROOT / "desktop/src-tauri"
+    app = json.loads((config / "tauri.conf.json").read_bytes())
+    bundle = json.loads((config / "tauri.windows.conf.json").read_bytes())["bundle"]
+    require(app["identifier"] == APP_ID and app["productName"] == PRODUCT
+            and bundle["targets"] == ["nsis"] and bundle["windows"]["nsis"]["installMode"] == "currentUser"
+            and bundle["windows"]["allowDowngrades"] is False,
+            "Expected the current-user NSIS configuration with downgrades disabled")
+    verify_resources(path, version)
+    seven = Path(os.environ["ProgramFiles"]) / "7-Zip/7z.exe"
+    require(seven.is_absolute() and seven.is_file(), "Install 7-Zip under Program Files to inspect NSIS")
+    # Extract only the named member to memory, never write paths chosen by the archive.
+    limit = 2 * MAX_INSTALLER
+    with subprocess.Popen([seven, "x", "-tnsis", "-so", "--", path, "thousandponds.exe"],
+                          env=tool_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as process:
+        try:
+            program = process.stdout.read(limit + 1)
+            require(len(program) <= limit and process.wait(timeout=30) == 0, "Invalid NSIS contents")
+        finally:
+            if process.poll() is None:
+                process.kill()
+    check_program(program, keys, local_fixture=local_fixture)
+    # GetFileVersionInfoW reads metadata without loading executable code.
+    # Use a fixed filename in our new staging directory, outside the output.
+    desktop = path.parent.parent / "desktop.exe"
+    with desktop.open("xb") as f:
+        f.write(program)
+    verify_resources(desktop, version, desktop=True)
+
+
+# The pinned Tauri CLI signs only. Use Node's built-in Ed25519 verifier with
+# the Minisign ED prehash and global signature, without forwarding secrets.
+VERIFY = """
+const crypto = require('node:crypto');
+const [pub, digest, sig, comment, globalSig] = JSON.parse(require('node:fs').readFileSync(0, 'utf8'))
+    .map(data => Buffer.from(data, 'base64'));
+const key = crypto.createPublicKey({key: {kty:'OKP', crv:'Ed25519', x:pub.toString('base64url')}, format:'jwk'});
+if (!crypto.verify(null, digest, key, sig) ||
+    !crypto.verify(null, Buffer.concat([sig, comment]), key, globalSig)) process.exit(1);
+"""
+
+
+def verify_signature(path, version, pub, signature):
+    lines = decode(signature).decode("ascii").splitlines()
+    require(len(lines) == 4 and lines[0].startswith("untrusted comment: ")
+            and lines[2].startswith("trusted comment: "), "Malformed Tauri signature")
+    signed, comment, global_sig = decode(lines[1]), lines[2][17:], decode(lines[3])
+    require(re.fullmatch(r"timestamp:[0-9]+\tfile:" + re.escape(path.name)
+                         + r"\tversion:" + re.escape(version), comment),
+            "Tauri signature is missing the expected version or filename")
+    key = public_key(pub)
+    require(len(signed) == 74 and signed[:2] == b"ED" and signed[2:10] == key[2:10]
+            and len(global_sig) == 64, "Signing key does not match the selected channel")
+    with path.open("rb") as data:
+        digest = hashlib.file_digest(data, "blake2b").digest()
+    message = [b64(x) for x in (key[10:], digest, signed[10:], comment.encode(), global_sig)]
+    result = subprocess.run([node(), "-e", VERIFY], env=tool_env(), input=json.dumps(message).encode(),
+                            capture_output=True, timeout=30)
+    require(result.returncode == 0, "Signature verification failed")
+
+
+def sign(path, version, pub):
+    # Never place credentials in arguments or display a signing tool's logs.
+    secret = os.environ.get(KEY, "").strip()
+    password = os.environ.get(PASSWORD, "")
+    require(secret and password.strip() and not os.environ.get(KEY + "_PATH"),
+            "An encrypted signing key and password must be supplied via the signing environment")
+    lines = decode(secret).decode("ascii").splitlines()
+    require(len(lines) == 2 and lines[0].startswith("untrusted comment: ")
+            and decode(lines[1]).startswith(b"EdScB2"), "Expected a Tauri encrypted signing key")
+    env = {**tool_env(), KEY: secret, PASSWORD: password}
+    result = subprocess.run([node(), CLI, "signer", "sign", "--app-version", version, path],
+                            env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+    require(result.returncode == 0, "Tauri signing failed")
+    signature = read_file(Path(str(path) + ".sig"), 4096).decode("ascii").strip()
+    verify_signature(path, version, pub, signature)
+    return signature
+
+
+def encode(obj):
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def build_files(folder, installer, version, channel, notes, pub):
+    signature = sign(installer, version, pub)
+    with installer.open("rb") as data:
+        digest = hashlib.file_digest(data, "sha256").hexdigest()
+    asset = {
+        "url": f"{DOWNLOAD}/v{version}/{installer.name}",
+        "size": installer.stat().st_size,
+        "sha256": digest,
+        "signature": signature,
+    }
+    payload = encode({"version": version, "channel": channel, "notes": notes,
+                      "platforms": {"windows-x86_64-nsis": asset}})
+    raw = folder.parent / "payload.json"
+    raw.write_bytes(payload)
+    envelope = {"manifest": b64(payload), "signature": sign(raw, version, pub)}
+    (folder / "windows-x86_64.json").write_bytes(encode(envelope))
+    (folder / "RELEASE_NOTES.md").write_bytes(notes.encode("utf-8"))
+
+
+def prepare(installer, output, version, channel, notes, *, local_fixture=False):
+    require(sys.platform == "win32", "Signing requires a Windows build environment")
+    require(installer.name == f"{PRODUCT}_{version}_x64-setup.exe", "Unexpected NSIS filename")
+    require(not output.exists() and not output.is_symlink() and output.parent.is_dir(),
+            "Choose a fresh output directory under an existing parent")
+    keys = configured_keys()
+    info = subprocess.run([node(), CLI, "--version"], capture_output=True, env=tool_env(), timeout=30)
+    require(info.returncode == 0 and info.stdout.strip() == b"tauri-cli 2.13.1",
+            "Expected the pinned Tauri CLI 2.13.1")
+    with tempfile.TemporaryDirectory(dir=output.parent) as work:
+        folder = Path(work) / "result"
+        folder.mkdir()
+        target = folder / f"ThousandPonds_{version}_x64-setup.exe"
+        target.write_bytes(read_file(installer, MAX_INSTALLER))
+        check_installer(target, version, keys, local_fixture=local_fixture)
+        build_files(folder, target, version, channel, notes, keys[channel])
+        # Windows rename refuses to replace an output that appeared during signing.
+        folder.rename(output)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--channel", required=True, choices=CHANNELS)
+    parser.add_argument("--installer", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--check-notes", action="store_true")
+    args = parser.parse_args()
+    if args.check_notes and (args.installer or args.output):
+        parser.error("--check-notes cannot be combined with signing options")
+    if not args.check_notes and not (args.installer and args.output):
+        parser.error("specify --installer and --output to sign, or --check-notes to validate only")
+    try:
+        notes = read_notes(args.version, args.channel)
+        if not args.check_notes:
+            prepare(args.installer, args.output.absolute(), args.version, args.channel, notes)
+    except Invalid as error:
+        parser.error(str(error))
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        parser.error("Release preparation failed. Check the files, key encoding and installed tools.")
+    print("Release notes checked." if args.check_notes else "Signed files verified locally. Nothing published.")
+
+
+if __name__ == "__main__":
+    main()

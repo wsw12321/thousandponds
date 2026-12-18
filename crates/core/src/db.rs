@@ -123,7 +123,49 @@ pub(crate) fn service(db: &Connection, id: &str) -> Result<RuntimeService> {
     .ok_or(Error::Invalid("服务配置不可用"))
 }
 
+fn check_channel(channel: &str) -> Result<()> {
+    require(
+        matches!(channel, "stable" | "preview"),
+        "请选择正式版或预览版。",
+    )
+}
+
 impl Store {
+    pub fn update_channel(&self) -> Result<String> {
+        let channel: String = self
+            .connect()?
+            .query_row(
+                "SELECT channel FROM desktop_updates WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "stable".into());
+        check_channel(&channel)?;
+        Ok(channel)
+    }
+
+    pub fn set_update_channel(&self, channel: &str) -> Result<()> {
+        check_channel(channel)?;
+        self.write(|db| {
+            db.execute(
+                "INSERT INTO desktop_updates(id,channel) VALUES(1,?1)
+                 ON CONFLICT(id) DO UPDATE SET channel=excluded.channel",
+                [channel],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Interrupted tasks remain durable and require a separate manual retry.
+    pub fn has_active_tasks(&self) -> Result<bool> {
+        Ok(self.connect()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE status IN ('queued','running','waiting'))",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn snapshot(&self) -> Result<Snapshot> {
         let mut db = self.connect()?;
         let tx = db.transaction()?;

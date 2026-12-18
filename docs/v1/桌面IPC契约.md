@@ -5,7 +5,20 @@
 ```ts
 type ID = string
 type Cli = 'codex' | 'claude' | 'opencode'
+type UpdateChannel = 'stable' | 'preview'
+type UpdateStatus = {
+  currentVersion: string
+  channel: UpdateChannel
+  availability: 'ready' | 'unconfigured' | 'unsupported' | 'not_installed'
+  phase: 'idle' | 'checking' | 'available' | 'current' | 'ahead' | 'downloading' | 'installing' | 'failed'
+  candidate: { version: string, notes: string, size: number } | null
+  downloaded: number
+  message: string | null
+}
 type Request =
+  | { op: 'update_status' | 'check_update' | 'open_releases' }
+  | { op: 'set_update_channel', channel: UpdateChannel }
+  | { op: 'install_update', channel: UpdateChannel, version: string, authorized: true }
   | { op: 'snapshot' }
   | { op: 'open_interactive', backend: Cli, mode: 'login'|'api', authorized: true } // 仅原生主窗口
   | { op: 'create_assistant', parentId: ID|null, name: string, deletable: boolean }
@@ -23,6 +36,7 @@ type Request =
   | { op: 'set_autostart', enabled: boolean }
 
 type Reply =
+  | { ok: true, update: UpdateStatus }
   | { ok: true, snapshot: Snapshot } // 仅 snapshot
   | { ok: true, id: ID|null }        // 写操作返回新建 ID，其他 null
   | { ok: false, error: string }     // 可读中文。IPC 连接中断也可能 reject，不自动补发写操作
@@ -41,6 +55,7 @@ type Snapshot = {
 }
 ```
 
+- [软件更新](桌面更新.md)由主进程单独处理。自动读取 update_status 只获取进程内状态。检查、切换、下载并安装、打开固定发布页都需用户操作。通道切换清除旧候选。安装须匹配已经验签的候选。网络或校验失败会返回 phase 为 failed 的状态，非法请求返回 ok 为 false 的错误。成功交给 NSIS 后进程退出，界面不得依赖成功回执或自动补发。主窗口没有 updater 或 opener 插件权限。
 - Windows 主窗口仅允许 WebView2 内置文档 `http://tauri.localhost/` 或其 `index.html`。Windows 原生后端返回 `cliTextSupported: false` 并拒绝 `submit_cli`，不会因此查找程序或创建任务。
 - [交互式 CLI](交互式CLI使用与验收.md)仅由本人点击启动。本次选择或更改工具、模式后均需确认。主进程仅接收上列四个字段。选目录由 Rust 调用原生对话框，WebView 不获得文件系统、终端或对话框插件权限。返回 `{ok:true,id:null}` 只表示启动请求已提交。取消或失败返回非敏感提示，不自动重试。目录、服务、密钥、模型、开发内容和结果不经此 IPC，也不产生数据库事件。
 - 初始化、写后及窗口恢复刷新 snapshot。可见时串行轮询，防止旧结果覆盖新状态。时间戳 Unix 毫秒。数组顺序、字段意义见[核心接口契约](核心接口契约.md)。已删除助手保留历史身份。历史会话不可跨助手或版本继续。

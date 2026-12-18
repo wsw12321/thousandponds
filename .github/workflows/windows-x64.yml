@@ -1,13 +1,16 @@
 name: Windows x64 desktop
 on:
   push:
-    branches: [feat/windows-desktop]
+    branches: [feat/desktop-updater]
     paths:
       - ".github/workflows/windows-x64.yml"
       - "Cargo.*"
       - "crates/**"
       - "desktop/**"
       - "scripts/windows_smoke.ps1"
+      - "scripts/windows_update*"
+      - "scripts/*release*.py"
+      - "release-notes/**"
       - "scripts/windows_cli_fixture.py"
 
 permissions:
@@ -67,3 +70,10 @@ jobs:
           python -IB scripts/windows_cli_fixture.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --release --locked -p thousandponds-runtime --lib interactive::windows_environment::installed_cli_preflight -- --ignored --exact --nocapture
+      - name: Test locally signed updates through the installed Windows WebView2
+        if: always() && !cancelled() && steps.smoke.outcome != 'skipped'
+        run: |
+          if ("${{ runner.environment }}" -ne 'github-hosted') { throw 'Disposable runner required' }
+          $root = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'com.water555.thousandponds'
+          Rename-Item -LiteralPath (Join-Path $root 'local-v1') -NewName 'ordinary-smoke-v1'
+          ./scripts/windows_update_smoke.ps1 -ConfirmDisposable

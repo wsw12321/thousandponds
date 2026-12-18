@@ -102,8 +102,14 @@ function Show-ExistingWindow {
         throw 'Second instance did not hand off to the primary process.'
     }
     if ($second.ExitCode -ne 0) { throw 'Second instance failed.' }
-    $null = Wait-Check 'same main window visible' {
-        [AppWindow]::Find($app.Id, $product) -eq $hwnd -and [AppWindow]::IsWindowVisible($hwnd)
+    try {
+        $null = Wait-Check 'same main window visible' {
+            [AppWindow]::Find($app.Id, $product) -eq $hwnd -and [AppWindow]::IsWindowVisible($hwnd)
+        }
+    } catch {
+        $now = [AppWindow]::Find($app.Id, $product)
+        Write-Host "Original HWND=$hwnd visible=$([AppWindow]::IsWindowVisible($hwnd)), found=$now"
+        throw
     }
 }
 
