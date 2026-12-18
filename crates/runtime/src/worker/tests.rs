@@ -146,7 +146,7 @@ fn three_levels_survive_a_process_crash_without_replaying_external_work() {
     const CHILD: &str = "THOUSANDPONDS_TEST_WORKER_PORT";
     if let Ok(port) = std::env::var(CHILD) {
         let app = desktop(
-            Path::new("."),
+            &std::env::current_dir().unwrap(),
             ([127, 0, 0, 1], port.parse::<u16>().unwrap()).into(),
         );
         let root = snapshot(&app)["assistants"][0].clone();
@@ -179,15 +179,15 @@ fn three_levels_survive_a_process_crash_without_replaying_external_work() {
             }
         }
     }
-    let mut child = TestProcess(
-        Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", thread::current().name().unwrap()])
-            .current_dir(dir.path())
-            .env_clear()
-            .env(CHILD, api.addr.port().to_string())
-            .spawn()
-            .unwrap(),
-    );
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", thread::current().name().unwrap()])
+        .current_dir(dir.path())
+        .env_clear()
+        .env(CHILD, api.addr.port().to_string());
+    #[cfg(windows)]
+    command.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+    let mut child = TestProcess(command.spawn().unwrap());
     api.next().call(
         "call_1",
         "delegate",
