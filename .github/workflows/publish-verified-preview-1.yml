@@ -1,0 +1,213 @@
+name: Publish verified 0.1.1-preview.1
+on:
+  push:
+    branches:
+      - release/publish-0.1.1-preview.1
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: publish-verified-0-1-1-preview-1
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.repository == 'wsw12321/thousandponds' && github.repository_id == '1500988729' && github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Verify pinned ZIP, both installers and manifests before publishing preview only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I - --publish <<'PY'
+          #!/usr/bin/env python3
+          """Verify one signed 千潭阁 build. Default is read-only. Pass --publish to publish the preview."""
+          import base64, hashlib, json, os, pathlib, re, subprocess, sys, tempfile, time, urllib.parse, zipfile
+          from pathlib import Path
+          repo = 'wsw12321/thousandponds'
+          source = 'b3084d50701426645134834a460f5592eaff02d8'
+          version = '0.1.1-preview.1'
+          tag = 'v'+version
+          channel = 'update-preview'
+          base = 'https://github.com/'+repo+'/releases/download/'
+          artifact = '17212119509'
+          ziphash = 'ea5bacc1996d68a637e0891475c62fab2b1bcbda354e738db56fb036a384479b'
+          keys = {"stable":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDY4MzQ2ODQ4Njc4RTlBQ0QKUldUTm1vNW5TR2cwYUxSTnFKR3ppY1F0TENnT204UkZibFVuNEk1V09jbkNFRFFxTCtmR1k1SkgK","preview":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQxN0EwMzYwNTMxMkJDNjkKUldScHZCSlRZQU42MFJMSWpPYy9OMXljWm5aaEZnS3JlczArYVdLQW5uZ01XSzJ4U1ZncElPSlQK"}
+          notes = "# 千潭阁 0.1.1-preview.1\n\n## 新增\n\n- Windows x64 当前用户安装版和 Linux x86_64 AppImage 可在「运行设置 → 软件更新」中选择正式版或预览版。切换渠道不会自动下载。\n- 检查更新后可以先阅读说明和查看安装包大小。确认安装后应用会下载、验证签名、安装并重启。\n\n## 升级注意\n\n- 请先保存工作，等任务完成并关闭从千潭阁打开的终端。\n- 旧预览版需手动安装第一个配置了更新签名的版本。未配置签名的构建仅提供发布页入口。\n- 从预览版切回正式版时不会自动降级。\n- Linux 用户请从自己的可写目录运行官方 AppImage。通过 DEB、RPM 或 Flatpak 安装的用户请沿用对应的软件包管理器或手动升级。macOS 仍需手动安装。\n"
+          targets = {
+              'windows': ('x64-setup.exe', 'nsis', 4908308, '7448d4366cbf546efcd1291a988efad8784d85753fea4a604bbbfedfef1d0ebd'),
+              'linux': ('amd64.AppImage', 'appimage', 87288312, 'd15ed8eba39a596e064f6a810bf1cf169a98fe84018e4080a5ba48d4ccee5196')
+          }
+          manifests = [p+'-x86_64.json' for p in targets]
+          packages = {p:'ThousandPonds_'+version+'_'+v[0] for p,v in targets.items()}
+          names = sorted(manifests + list(packages.values()) + [x+'.sig' for x in packages.values()] +
+                         ['SHA256SUMS','SHA256SUMS.sig','SOURCE.json','RELEASE_NOTES.md'])
+          
+          def check(ok, what):
+              if not ok:
+                  raise SystemExit('Check failed: '+what)
+          
+          def sha(b):
+              return hashlib.sha256(b).hexdigest()
+          
+          def pack(x):
+              return json.dumps(x, ensure_ascii=False, separators=(',',':')).encode()
+          
+          def decode(x):
+              return base64.b64decode(x, validate=True)
+          
+          def signature(data, encoded, name):
+              k = decode(decode(keys['preview']).splitlines()[1])
+              check(sha(k[10:])=='2f2032e3e8c9de7fffc2a257595289e5674e3332aae0bd851e8c85f9810f2d8c','pin')
+              header,s,comment,second = decode(encoded.strip()).splitlines()
+              s=decode(s)
+              check(len(s)==74 and s[:10]==b'ED'+k[2:10] and header.startswith(b'untrusted comment: '), name)
+              check(re.fullmatch(rb'trusted comment: timestamp:\d+\tfile:'+re.escape(name.encode())+
+                                 rb'\tversion:'+re.escape(version.encode()), comment),name+' version')
+              values = [k[10:],hashlib.blake2b(data).digest(),s[10:],comment[17:],decode(second)]
+              js = "\nconst crypto = require('node:crypto');\nconst [pub, digest, sig, comment, globalSig] = JSON.parse(require('node:fs').readFileSync(0, 'utf8'))\n    .map(data => Buffer.from(data, 'base64'));\nconst key = crypto.createPublicKey({key: {kty:'OKP', crv:'Ed25519', x:pub.toString('base64url')}, format:'jwk'});\nif (!crypto.verify(null, digest, key, sig) ||\n    !crypto.verify(null, Buffer.concat([sig, comment]), key, globalSig)) process.exit(1);\n"
+              subprocess.run(['node','-e',js],input=pack([base64.b64encode(v).decode() for v in values]),check=True)
+          
+          def verify(files):
+              check(sorted(files)==names and files['RELEASE_NOTES.md']==notes.encode(),'release notes & assets')
+              sums=''.join(sha(files[n])+'  '+n+'\n' for n in names if not n.startswith('SHA256SUMS')).encode()
+              check(files['SHA256SUMS']==sums,'checksums')
+              signature(sums,files['SHA256SUMS.sig'],'SHA256SUMS')
+              receipts={}
+              for p,(_,kind,size,digest) in targets.items():
+                  name=packages[p]
+                  data=files[name]
+                  check(len(data)==size and sha(data)==digest, name+' inspected binary')
+                  check(data[:2]==b'MZ' if p=='windows' else data[:6]==b'\x7fELF\x02\x01' and
+                        data[8:11]==b'AI\x02' and data[18:20]==b'\x3e\x00',name+' header')
+                  sig=files[name+'.sig'].decode().strip()
+                  signature(data,sig,name)
+                  target=p+'-x86_64'
+                  raw=files[target+'.json']
+                  check(len(raw)<=65536,target)
+                  envelope=json.loads(raw)
+                  check(set(envelope)=={'manifest','signature'},target)
+                  payload=decode(envelope['manifest'])
+                  expected={'version':version,'channel':'preview','notes':notes,'platforms':{target+'-'+kind:{
+                      'url':base+tag+'/'+name,'size':size,'sha256':digest,'signature':sig}}}
+                  check(payload==pack(expected),target+' signed URL and metadata')
+                  signature(payload,envelope['signature'],'payload.json')
+                  receipts[p]=dict(source=source,version=version,channel='preview',notes_sha256=sha(notes.encode()),
+                                   keys_sha256=sha(pack(keys)),platform=p,sha256=digest,size=size)
+                  print('Verified',name,size,digest,flush=True)
+              check(files['SOURCE.json']==pack(receipts),'pinned source and build receipts')
+          
+          def api(path, method='GET', body=None):
+              args=['gh','api','--method',method,'repos/'+repo+'/'+path]
+              if body is not None:
+                  args.extend(['--input','-'])
+              return json.loads(subprocess.check_output(args,input=pack(body) if body else None))
+          
+          def download(path):
+              result=subprocess.run(['gh','api','repos/'+repo+'/'+path,'-H','Accept: application/octet-stream'],
+                                    stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+              check(result.returncode==0,'GitHub attachment download '+path)
+              return result.stdout
+          
+          def obtain():
+              run=api('actions/runs/50264193770')
+              check(run['head_sha']==source and run['conclusion']=='success' and run['head_branch']=='main'
+                    and run['path']=='.github/workflows/preview-sign.yml','workflow')
+              path=Path('signed.zip')
+              if not path.exists() or sha(path.read_bytes())!=ziphash:
+                  blob=download('actions/artifacts/'+artifact+'/zip')
+                  check(sha(blob)==ziphash,'workflow archive digest')
+                  path.write_bytes(blob)
+              with zipfile.ZipFile(path) as z:
+                  check(sorted(z.namelist())==names and sum(i.file_size for i in z.infolist())<93000000,'archive')
+                  files={n:z.read(n) for n in names}
+              verify(files)
+              return files
+          
+          def fetch(path,expected):
+              url=base+path
+              for i in range(5):
+                  head=subprocess.run(['curl','-sS','--proto','=https','--max-time','90','-D','-','-o',os.devnull,url],
+                                      capture_output=True)
+                  match=re.search(rb'(?im)^location:\s*(https://release-assets\.githubusercontent\.com/github-production-release-asset/1500988729/[a-z0-9-]+(?:\?[^#\s]*)?)\r?$',head.stdout)
+                  if not head.returncode and match and re.search(rb'HTTP/[\d.]+ 30[1278]',head.stdout):
+                      link=match[1].decode()
+                      check('"' not in link and '\\' not in link,'redirect')
+                      r=subprocess.run(['curl','--config','-','-s','--proto','=https','--max-time','180','-w','%{http_code}'],
+                                       input=('url = "'+link+'"\n').encode(),capture_output=True)
+                      if not r.returncode and r.stdout[-3:]==b'200' and r.stdout[:-3]==expected:
+                          print('Verified public download',url,flush=True)
+                          return r.stdout[:-3]
+                  time.sleep(3+i*3)
+              raise SystemExit('Could not verify direct public HTTPS path '+path)
+          
+          def inspect(r,t,selected,files):
+              check(r['tag_name']==t and r['prerelease'] and r['target_commitish']==source,t+' metadata')
+              check(sorted(a['name'] for a in r['assets'])==sorted(selected),t+' assets')
+              for a in r['assets']:
+                  n=a['name']
+                  check(a['state']=='uploaded' and a['size']==len(files[n]) and
+                        a['browser_download_url']==base+t+'/'+n,t+' '+n)
+                  if a.get('digest'):
+                      check(a['digest']=='sha256:'+sha(files[n]),n+' remote checksum')
+                  else:
+                      check(download('releases/assets/'+str(a['id']))==files[n],n+' remote bytes')
+          
+          def publish(t,selected,files):
+              matches=[r for r in api('releases?per_page=100') if r['tag_name']==t]
+              check(len(matches)<=1,'ambiguous release')
+              refs=[r for r in api('git/matching-refs/tags/'+t) if r['ref']=='refs/tags/'+t]
+              check(not refs or (len(refs)==1 and refs[0]['object']['sha']==source),t+' pre-existing tag')
+              body=notes if t==tag else '千潭阁预览版更新清单。下载安装包请前往 [千潭阁 '+version+'](https://github.com/'+repo+'/releases/tag/'+tag+')。'
+              title='千潭阁 '+version if t==tag else '千潭阁预览版更新清单'
+              if matches:
+                  r=matches[0]
+              else:
+                  check(not refs,'unexpected tag')
+                  r=api('releases','POST',dict(tag_name=t,target_commitish=source,name=title,body=body,
+                       draft=True,prerelease=True,make_latest='false'))
+                  check(r['draft'] and r['tag_name']==t and r['target_commitish']==source,'draft')
+                  print('Draft',r['html_url'],flush=True)
+              check(r['body'].replace('\r\n','\n').strip()==body.strip() and r['prerelease'] and
+                    r['target_commitish']==source and r['name']==title,'unexpected release')
+              route='releases/'+str(r['id'])
+              if r['draft']:
+                  pending=set(selected)
+                  for a in r['assets']:
+                      check(a['name'] in pending and a.get('digest')=='sha256:'+sha(files[a['name']]),'conflicting asset')
+                      pending.remove(a['name'])
+                  if pending:
+                      with tempfile.TemporaryDirectory() as tmp:
+                          paths=[]
+                          for n in sorted(pending):
+                              dest=Path(tmp)/n
+                              dest.write_bytes(files[n])
+                              paths.append(str(dest))
+                          subprocess.run(['gh','release','upload',t,'--repo',repo,*paths],check=True)
+                  inspect(api(route),t,selected,files)
+                  api(route,'PATCH',dict(draft=False,prerelease=True,make_latest='false'))
+              r=api(route)
+              check(not r['draft'] and api('git/ref/tags/'+t)['object']['sha']==source,'public tag')
+              inspect(r,t,selected,files)
+              print('Published',r['html_url'],'immutable',r.get('immutable'),flush=True)
+              return r
+          
+          def main():
+              check(sys.argv[1:] in ([],['--publish']),'usage: python3 publish.py [--publish]')
+              files=obtain()
+              if not sys.argv[1:]:
+                  return
+              r=publish(tag,names,files)
+              latest=dict(files)
+              for n in list(packages.values())+[x+'.sig' for x in packages.values()]:
+                  latest[n]=fetch(tag+'/'+n,files[n])
+              verify(latest)
+              check(r.get('immutable') is False,'rolling channel needs mutable releases')
+              publish(channel,manifests,files)
+              for n in manifests:
+                  latest[n]=fetch(channel+'/'+n,files[n])
+              verify(latest)
+              print('Both signed preview update paths verified.')
+          if __name__=='__main__':
+              main()
+          PY
