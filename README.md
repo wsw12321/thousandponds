@@ -14,7 +14,9 @@ npm ci
 npm start
 ```
 
-打开后可直接创建源泉、下级助手和记忆。Responses 需要安全凭证库。三款 CLI 使用经核验的原生版本，每次只处理用户确认的文本，需要单独的 API Key。退出请使用托盘菜单，关窗会继续待命。
+本人开发项目时，从侧栏打开[交互式 CLI](docs/v1/交互式CLI使用与验收.md)，选择 Codex、Claude Code 或 OpenCode。可保留原版登录，或在终端输入本次 API 地址、模型和密钥。独立 API 配置不注销日常账号。实际计费由提供方决定。
+
+助手任务另行授权。Responses 需要安全凭证库。CLI 单次文本任务使用独立 API Key 和空目录。退出桌面后台请使用托盘菜单，独立终端需要单独结束。
 
 [桌面运行与数据位置](docs/v1/桌面运行说明.md) · [macOS 预检与实机清单](docs/v1/macOS实机清单.md) · [离线测试](desktop/README.md) · [CLI 版本与权限](docs/v1/CLI运行约定.md) · [记忆选型](docs/v1/SQLite记忆验证.md)
 
