@@ -1,5 +1,6 @@
 // Installed updater-fixture build on a disposable runner. No fake IPC, browser
 // navigation, credential input, CLI calls or use of the public releases button.
+import { readFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium, expect } from '@playwright/test'
 
@@ -75,6 +76,11 @@ async function exercise(page) {
     return
   }
   await updates.getByText('可用版本 ' + next, { exact: true }).waitFor()
+  const note = updates.getByRole('note', { name: '更新说明' })
+  const source = await readFile(new URL('../../release-notes/' + next + '.md', import.meta.url), 'utf8')
+  if ((await note.textContent()) !== source.replaceAll('\r\n', '\n')) {
+    throw Error('Installed UI did not display the exact signed release text')
+  }
   const approve = updates.getByRole('checkbox', { name: '确认退出千潭阁并安装此版本' })
   await expect(approve).not.toBeChecked()
   await expect(installed).toBeDisabled()
@@ -94,9 +100,17 @@ async function exercise(page) {
   }
 }
 
+let installedPage
 try {
-  await exercise(await connect())
+  installedPage = await connect()
+  await exercise(installedPage)
   console.log('Installed updater UI step completed', action)
+} catch (error) {
+  // Only the dedicated, locally generated fixture contains synthetic content.
+  const settings = installedPage?.getByRole('region', { name: '软件更新' })
+  const state = await settings?.textContent({ timeout: 1000 }).catch(() => '')
+  console.error('Installed update step', action, state?.slice(0, 240) ?? 'No settings panel')
+  throw error
 } finally {
   // For connectOverCDP this releases only the client-side connection.
   if (browser?.isConnected()) await browser.close()

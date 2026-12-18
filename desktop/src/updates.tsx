@@ -55,7 +55,9 @@ export function useUpdates(open: boolean) {
         void refresh()
       }
     }
-    sync()
+    // Opening settings is an explicit user action. A restored WebView2 can
+    // still report hidden before it delivers the visibility change event.
+    void refresh()
     document.addEventListener('visibilitychange', sync)
     return () => {
       revision.current++

@@ -201,3 +201,16 @@ test('失败和 IPC 中断不回显底层异常，不自动重发安装请求', 
   await expect(s.install).toBeDisabled()
   expect(attempts).toBe(2)
 })
+
+test('显式打开设置时即使 WebView 尚未报告可见也能读取本地版本', async ({ page }) => {
+  await page.addInitScript(() => {
+    document.addEventListener('click', () => {
+      Object.defineProperty(document, 'hidden', { value: true, configurable: true })
+    }, { capture: true, once: true })
+  })
+  const update: UpdateStatus = { ...initial, availability: 'unconfigured' }
+  const s = await settings(page, async () => ({ ok: true, update }))
+  await expect(s.dialog).toContainText('此版本尚未配置更新签名。')
+  await expect(s.check).toBeDisabled()
+  expect(s.calls).toEqual([{ op: 'update_status' }])
+})
