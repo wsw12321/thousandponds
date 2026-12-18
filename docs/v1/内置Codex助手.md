@@ -1,6 +1,16 @@
 # 内置 Codex 助手
 
-桌面安装包自带 Codex CLI 0.178.0。**选择 OpenAI Responses 时，内置 Codex 直接向绑定的供应商发起推理请求。** 选择 OpenAI Chat Completions 或 Claude Messages 时，千潭阁在本机转换协议。三种方式都使用助手选定的模型和供应商凭证，无需另装 Codex、登录 ChatGPT 或运行常驻服务器。
+桌面安装包自带 Codex CLI 0.178.0。**选择 OpenAI Responses 时，所选 Codex 直接向绑定的供应商发起推理请求。** 选择 OpenAI Chat Completions 或 Claude Messages 时，千潭阁在本机转换协议。三种方式都使用助手选定的模型和供应商凭证，无需另装 Codex、登录 ChatGPT 或运行常驻服务器。
+
+## 选择来源与查看进程
+
+「全局设置 → 助手 Codex 来源」默认为内置。若选择本机，需预先安装受支持平台的原版 Codex 0.178.0。后台沿用原生程序查找和校验规则，无法通过脚本、任意路径或其他版本启动。所选程序缺失、校验不通过时停止，并提示检查安装。两种来源都沿用千潭阁的授权、隔离和计费设置，均不使用个人 CLI 登录。
+
+- **助手模型服务**在每次领取任务准备启动时读取设置。正在执行的进程不变，重试和分派后恢复会启动新进程。
+- **Codex 单次文本**在提交授权时固定来源和程序，排队后改设置也不会改动这次授权。此入口在 Linux、macOS 上可用，沿用单次模型和密钥、空目录和只读沙箱。
+- **交互式 CLI**仍由用户单独选择项目、授权并启动本机程序。助手不会代开终端。Claude Code 和 OpenCode 的选择方式不变。
+
+点击侧栏「Codex 进程」查看助手正在启动、执行中的进程和最近 64 条结束记录。点击记录可展开查看来源、状态、起止时间、可用的 PID 和退出码、结束原因，再点「查看任务」回到任务详情。分派、恢复和重试会分别留下记录。启动失败时可能没有 PID。应用只在内存保留这些摘要，退出后清空。不会额外记录命令行、环境变量、服务地址、提示词、原始输出或错误流。原有任务和会话仍按原规则保存在本机。
 
 ## 供应商设置
 
@@ -13,7 +23,7 @@
 | `https://gateway.example.com/team/v1` | `https://gateway.example.com/team/v1` | `POST /team/v1/responses` |
 | `https://gateway.example.com/team/v1/responses` | `https://gateway.example.com/team/v1` | `POST /team/v1/responses` |
 
-千潭阁保留已存的服务地址、版本和凭证绑定。仅在启动内置 Codex 时去掉完整端点末尾的 `/responses`，由 Codex 追加一次。旧版已存的 `/v1` 基础地址也可沿用。若早期配置保存了无法判明用途的自定义路径、重复后缀或其他协议的端点，应用会停止并提示重新配置。请向供应商核实最终地址，再按[配置说明](桌面运行说明.md#供应商设置)调整。
+千潭阁保留已存的服务地址、版本和凭证绑定。仅在启动 Codex 时去掉完整端点末尾的 `/responses`，由 Codex 追加一次。旧版已存的 `/v1` 基础地址也可沿用。若早期配置保存了无法判明用途的自定义路径、重复后缀或其他协议的端点，应用会停止并提示重新配置。请向供应商核实最终地址，再按[配置说明](桌面运行说明.md#供应商设置)调整。
 
 ## 网关兼容性
 
@@ -43,12 +53,12 @@
 
 ## 引擎和数据边界
 
-- 桌面后台只使用随应用分发的固定程序。启动前核对摘要，缺失或不符会停止任务。程序不会切换至系统 PATH 中的 CLI、个人订阅或其他供应商。安装包构建、版本校验及许可见[打包说明](../../scripts/CODEX.md)。
+- 桌面后台默认只使用随应用分发的固定程序。显式选择本机后才查找已安装的程序。启动前核对摘要，缺失或不符会停止任务。不会自动改换来源、个人订阅或供应商。安装包构建、版本校验及许可见[打包说明](../../scripts/CODEX.md)。
 - [执行器](../../crates/runtime/src/agent.rs)每次领取任务后创建隔离的临时配置和空工作目录，启动 `codex app-server --stdio`。临时线程使用只读沙箱，禁用 shell、联网搜索、插件和内建子代理。手动打开的交互式终端和单次文本工具各自独立，无法由模型触发。
 - **Responses 直连**。运行时从系统凭证库读取密钥，核对原有地址及模型绑定，通过本次 Codex 子进程的环境变量 `PONDS_TOKEN` 传入。命令行只指定变量名。密钥不会写入用户的 Codex 配置。请保护本机账户，避免分享进程环境、崩溃转储或含敏感信息的诊断记录。
 - [直连执行器](../../crates/runtime/src/agent/native.rs)通过临时模型配置 `model_catalog_json` 原样传入模型 ID，锁定 `shell_type=disabled`。应用关闭了环境上下文和内置技能，只提供助手获准使用的工具。千潭阁提供的输入项合计上限为 2 MiB，Codex 构造请求时添加的客户端元数据等内容不计入这一上限。
 - Codex 自行组织 HTTP 请求和解析事件流。千潭阁关闭请求重试和流重试，不自动改用其他接口。直连的代理和重定向行为由 Codex 的网络客户端决定。请使用可信的最终 HTTPS 地址，并核实供应商的数据保留政策。
-- **Chat Completions 和 Claude Messages**。内置 Codex 使用本机回环地址和随机口令连接[协议转换服务](../../crates/runtime/src/agent/relay.rs)。桌面后台持有供应商密钥，按所选协议组织请求、核对返回的工具调用并处理[流式响应](../../crates/runtime/src/responses/stream.rs)。
+- **Chat Completions 和 Claude Messages**。所选 Codex 使用本机回环地址和随机口令连接[协议转换服务](../../crates/runtime/src/agent/relay.rs)。桌面后台持有供应商密钥，按所选协议组织请求、核对返回的工具调用并处理[流式响应](../../crates/runtime/src/responses/stream.rs)。
 - 千潭阁只通过[已登记的动态工具](../../crates/runtime/src/responses.rs)开放助手管理、分派和记忆操作。收到完整的 `item/tool/call` 后，后台校验调用所属线程、轮次、工具名称、调用编号和参数，在数据库事务中核对任务状态、服务权限和上下级关系。**直连模式下，工具可能在整轮响应结束前执行。** 即使随后中断，已创建的助手或已提交的分派仍可生效，重试前请先查看任务记录。
 
 ## 会话、记忆和恢复
@@ -68,7 +78,8 @@ npm --prefix desktop run agent:prepare
 export PONDS_CODEX_TEST_BINARY="$PWD/desktop/src-tauri/codex-agent/codex"
 python3 -IB research/codex/agent_probe.py "$PONDS_CODEX_TEST_BINARY"
 cargo test --locked -p thousandponds-runtime --lib discovery::tests::
-cargo test --locked -p thousandponds-runtime --lib agent::tests:: -- --include-ignored
+cargo test --locked -p thousandponds-runtime --lib agent::tests:: -- --include-ignored --test-threads=1
+PONDS_TEST_CODEX="$PONDS_CODEX_TEST_BINARY" cargo test --locked -p thousandponds-runtime --lib cli::tests::codex_sources_and_one_time_authorization -- --ignored --exact
 ```
 
 测试覆盖自定义地址和路径前缀、模型选择、三协议工具回合、文字增量、完成事件中输出列表的差异、断流、取消、鉴权失败和密钥回显。完整协作用例从桌面提交命令开始，连续创建两个下级，等两个请求都到达网关后才给出回复，再检查主助手汇总和排队追问。
