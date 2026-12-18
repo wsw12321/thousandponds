@@ -120,6 +120,38 @@ pub(super) fn environment(
 }
 
 #[cfg(test)]
+#[test]
+#[ignore = "requires the three pinned Windows distributions in an unmanaged disposable user"]
+fn installed_cli_preflight() {
+    // Run the actual desktop checks and construct the native commands. Never
+    // execute vendor code, access accounts or provide input to an approval.
+    use crate::interactive::{Api, check, prepare};
+    use crate::windows_storage::{ensure_private, private_temp_in};
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("例子 & 空格 (test) %PATH%");
+    ensure_private(&project).unwrap();
+    for tool in ["codex", "claude", "opencode"] {
+        for mode in ["login", "api"] {
+            check(tool, mode, &project).unwrap();
+            let launch = prepare(tool, mode, &project).unwrap();
+            let session = private_temp_in(&temp.path().join("private")).unwrap();
+            let api = Api {
+                root: session.path(),
+                origin: "http://127.0.0.1:1234",
+                token: "synthetic-loopback-only",
+                model: "fixture",
+            };
+            let cmd = launch.command((mode == "api").then_some(&api)).unwrap();
+            assert_eq!(cmd.get_current_dir(), Some(project.as_path()));
+            assert_eq!(cmd.get_program(), launch.executable);
+            assert!(cmd.get_program().to_str().unwrap().ends_with(".exe"));
+            assert!(!cmd.get_args().any(|a| a == api.token));
+            println!("Verified {tool} {mode} launch configuration");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{collections::BTreeMap, ffi::OsStr, fs};
