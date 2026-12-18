@@ -163,7 +163,7 @@ ul, ol { list-style: none }
 .compose .row + .row { margin-top: 14px }
 .compose .shrink { min-width: 48px }
 .compose button.primary { padding: 0 13px }
-.compose select { flex: none; font-size: 12px; height: 33px; width: auto; max-width: 145px }
+.compose select { flex: none; font-size: 12px; height: 33px; width: auto; max-width: 210px }
 .foot { text-align: center; margin: 10px; font-size: 11px }
 .details section { padding: 18px 19px 12px; margin-bottom: 14px }
 .details .row { justify-content: space-between; gap: 4px }
@@ -298,4 +298,36 @@ dialog.terminal-dialog { width: min(552px,94vw) }
   .updates .choices label { padding: 8px 12px }
   .update-candidate .box { padding: 9px 13px }
   .update-candidate .copy { max-height: 4em }
+}
+
+.providers .warning { margin-bottom: 18px }
+.provider-list {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(390px,100%), 1fr)); gap: 16px
+}
+.provider-card { padding: 21px 22px 14px; display: flex; flex-direction: column }
+.provider-icon {
+  width: 42px; height: 42px; flex: none; display: grid; place-items: center;
+  background: var(--mist); color: var(--green); border-radius: 11px
+}
+.provider-card h2 { font-size: 16px }
+.provider-card dl { margin: 20px 0; gap: 10px 20px; flex: 1; align-content: start }
+.provider-card .actions { padding-top: 12px; border-top: 1px solid var(--line) }
+dialog.provider-dialog { width: min(588px,94vw); max-height: 94vh }
+dialog.binding-dialog { width: min(536px,94vw) }
+.current-service summary { color: var(--green); cursor: pointer; font-size: 13px; overflow-wrap: anywhere }
+.current-service dl { margin-top: 10px }
+.provider-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px }
+.provider-form { gap: 13px }
+.provider-form label:not(.check) + small, .provider-form .provider-key + small { margin-top: -7px }
+.provider-form .provider-key { align-items: end }
+.provider-default .check { margin-top: 25px }
+.provider-form footer { align-items: center }
+dialog small { overflow-wrap: anywhere }
+dialog .caution { color: #8d521d }
+@media (max-height: 780px) {
+  dialog.provider-dialog, dialog.binding-dialog { padding: 18px 24px; max-height: 96vh }
+  .binding-dialog form { gap: 12px }
+  .binding-dialog footer { padding-top: 12px }
+  .provider-form { gap: 10px }
+  .provider-form footer { padding-top: 12px }
 }

@@ -10,6 +10,8 @@ const URL: &str = "https://api.example.invalid/custom/responses";
 
 fn service() -> Service {
     Service {
+        protocol: Protocol::Openai,
+        provider_id: None,
         id: Uuid::new_v4().to_string(),
         root_id: Uuid::new_v4().to_string(),
         url: URL.into(),
@@ -45,6 +47,10 @@ fn response(output: Value) -> String {
 // Exercise the real transport, including auth headers, request path and limits.
 // The mock never logs request details, even when a check fails.
 fn gateway(status: &str, body: &str) -> (SocketAddr, JoinHandle<Value>) {
+    provider_gateway(Protocol::Openai, status, body)
+}
+
+fn provider_gateway(kind: Protocol, status: &str, body: &str) -> (SocketAddr, JoinHandle<Value>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let reply = format!(
@@ -59,9 +65,15 @@ fn gateway(status: &str, body: &str) -> (SocketAddr, JoinHandle<Value>) {
         let mut reader = BufReader::new(&stream);
         let mut request_line = String::new();
         reader.read_line(&mut request_line).unwrap();
-        assert_eq!(request_line, "POST /custom/responses HTTP/1.1\r\n");
+        let path = match kind {
+            Protocol::Openai => "/custom/responses",
+            Protocol::Claude => "/v1/messages",
+            Protocol::OpenaiChat => "/v1/chat/completions",
+        };
+        assert_eq!(request_line, format!("POST {path} HTTP/1.1\r\n"));
         let mut size = None;
         let mut auth = false;
+        let mut anthropic_version = false;
         for line in reader.by_ref().lines() {
             let line = line.unwrap();
             if line.is_empty() {
@@ -69,14 +81,25 @@ fn gateway(status: &str, body: &str) -> (SocketAddr, JoinHandle<Value>) {
             }
             let (name, value) = line.split_once(':').unwrap();
             if name.eq_ignore_ascii_case("authorization") {
+                assert_ne!(kind, Protocol::Claude);
                 assert!(!auth && value.trim() == format!("Bearer {KEY}"));
                 auth = true;
+            }
+            if name.eq_ignore_ascii_case("x-api-key") {
+                assert_eq!(kind, Protocol::Claude);
+                assert!(!auth && value.trim() == KEY);
+                auth = true;
+            }
+            if name.eq_ignore_ascii_case("anthropic-version") {
+                assert_eq!(value.trim(), "2023-06-01");
+                anthropic_version = true;
             }
             if name.eq_ignore_ascii_case("content-length") {
                 size = Some(value.trim().parse::<usize>().unwrap());
             }
         }
         assert!(auth);
+        assert_eq!(anthropic_version, kind == Protocol::Claude);
         let mut data = vec![0; size.unwrap()];
         reader.read_exact(&mut data).unwrap();
         assert!(!std::str::from_utf8(&data).unwrap().contains(KEY));
@@ -312,4 +335,179 @@ fn reject_insecure_or_ambiguous_configuration() {
     );
     let forbidden = "192.0.2.1:1234".parse().unwrap();
     assert!(turn_local(&service(), &key(), &input(), forbidden).is_err());
+}
+
+fn claude(stop: &str, content: Value) -> Value {
+    json!({"type":"message","role":"assistant","stop_reason":stop,"content":content})
+}
+
+fn chat(stop: &str, text: Option<&str>, calls: Value) -> Value {
+    json!({"choices":[{"finish_reason":stop,"message":{
+        "role":"assistant","content":text,"tool_calls":calls
+    }}]})
+}
+
+#[test]
+fn message_protocols_round_trip_memory_calls_and_text_over_http() {
+    for kind in [Protocol::OpenaiChat, Protocol::Claude] {
+        let anthropic = kind == Protocol::Claude;
+        let service = Service {
+            protocol: kind,
+            allow_delegation: false,
+            url: if anthropic {
+                "https://api.example.invalid/v1/messages"
+            } else {
+                "https://api.example.invalid/v1/chat/completions"
+            }
+            .into(),
+            ..service()
+        };
+        let args = json!({"query":"笔记"});
+        let (first, last) = if anthropic {
+            (
+                claude(
+                    "tool_use",
+                    json!([
+                        {"type":"text","text":"我先查一下"},
+                        {"type":"tool_use","id":"call_1","name":"search_memory","input":args}
+                    ]),
+                ),
+                claude("end_turn", json!([{"type":"text","text":"完成"}])),
+            )
+        } else {
+            (
+                chat(
+                    "tool_calls",
+                    None,
+                    json!([
+                        {"id":"call_1","type":"function","function":{
+                            "name":"search_memory","arguments":args.to_string()
+                        }}
+                    ]),
+                ),
+                chat("stop", Some("完成"), Value::Null),
+            )
+        };
+        let mut history = input();
+        let (addr, server) = provider_gateway(kind, "200 OK", &first.to_string());
+        let Turn::Call {
+            output,
+            call_id,
+            action,
+        } = turn_local(&service, &key(), &history, addr).unwrap()
+        else {
+            panic!()
+        };
+        assert!(matches!(action,Action::SearchMemory{query} if query=="笔记"));
+        assert_eq!(call_id, "call_1");
+        assert_eq!(output[0]["type"], "function_call");
+        let request = server.join().unwrap();
+        assert_eq!(request["model"], "fixture");
+        assert_eq!(request["tools"].as_array().unwrap().len(), 2);
+        let tool = &request["tools"][0];
+        if anthropic {
+            assert_eq!(request["system"], INSTRUCTIONS);
+            assert_eq!(request["tool_choice"]["disable_parallel_tool_use"], true);
+            assert_eq!(request["messages"][0], history[0]);
+            assert_eq!(
+                tool["input_schema"]["properties"]["query"]["type"],
+                "string"
+            );
+        } else {
+            assert_eq!(
+                request["messages"][0],
+                json!({"role":"system","content":INSTRUCTIONS})
+            );
+            assert_eq!(request["messages"][1], history[0]);
+            assert_eq!(request["parallel_tool_calls"], false);
+            assert_eq!(tool["type"], "function");
+            assert_eq!(
+                tool["function"]["parameters"]["properties"]["query"]["type"],
+                "string"
+            );
+        }
+        history.extend(output);
+        history.push(json!({"type":"function_call_output","call_id":call_id,"output":"result"}));
+        assert!(parse_response(first.to_string().as_bytes(), &service, &key(), &history).is_err());
+        let (addr, server) = provider_gateway(kind, "200 OK", &last.to_string());
+        assert!(
+            matches!(turn_local(&service,&key(),&history,addr),Ok(Turn::Final(s)) if s=="完成")
+        );
+        let request = server.join().unwrap();
+        let messages = &request["messages"];
+        if anthropic {
+            assert_eq!(messages[1]["content"][0]["input"], args);
+            assert_eq!(messages[1]["content"][0]["id"], call_id);
+            assert_eq!(
+                messages[2],
+                json!({"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":call_id,"content":"result"}
+                ]})
+            );
+        } else {
+            assert_eq!(
+                messages[2]["tool_calls"][0]["function"]["arguments"],
+                args.to_string()
+            );
+            assert_eq!(messages[2]["tool_calls"][0]["id"], call_id);
+            assert_eq!(
+                messages[3],
+                json!({"role":"tool","tool_call_id":call_id,"content":"result"})
+            );
+        }
+    }
+}
+
+#[test]
+fn message_protocols_reject_unauthorized_duplicate_and_incomplete_actions() {
+    let c = json!({"type":"tool_use","id":"call_1","name":"list_children","input":{}});
+    let f = json!({"id":"call_1","type":"function","function":{"name":"list_children","arguments":"{}"}});
+    for (kind, valid, invalid) in [
+        (
+            Protocol::Claude,
+            claude("tool_use", json!([c])),
+            vec![
+                claude("tool_use", json!([c, c])),
+                claude("tool_use", json!([{"type":"text","text":KEY}, c])),
+                claude("max_tokens", json!([c])),
+                claude("end_turn", json!([c])),
+                claude("end_turn", json!([{"type":"text","text":KEY}])),
+            ],
+        ),
+        (
+            Protocol::OpenaiChat,
+            chat("tool_calls", None, json!([f])),
+            vec![
+                chat("tool_calls", None, json!([f, f])),
+                chat("tool_calls", Some(KEY), json!([f])),
+                chat("length", Some("partial"), json!([f])),
+                chat("stop", Some("ok"), json!([f])),
+                chat("stop", Some(KEY), Value::Null),
+            ],
+        ),
+    ] {
+        let mut service = Service {
+            protocol: kind,
+            ..service()
+        };
+        for bad in invalid {
+            assert!(
+                matches!(parse_response(bad.to_string().as_bytes(),&service,&key(),&[]),
+                Err(TurnError::Failed(e)) if !e.contains(KEY))
+            );
+        }
+        let raw = valid.to_string();
+        assert!(matches!(
+            parse_response(raw.as_bytes(), &service, &key(), &[]),
+            Ok(Turn::Call {
+                action: Action::ListChildren,
+                ..
+            })
+        ));
+        service.allow_delegation = false;
+        assert!(parse_response(raw.as_bytes(), &service, &key(), &[]).is_err());
+    }
+    let duplicate = br#"{"type":"message","role":"assistant","stop_reason":"tool_use","content":[
+        {"type":"tool_use","id":"call","name":"create_child","input":{"name":"A","name":"B"}}]}"#;
+    assert!(messages::claude_response(duplicate, &key()).is_err());
 }

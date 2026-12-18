@@ -5,6 +5,7 @@ mod assistants;
 mod context;
 mod db;
 mod model;
+mod providers;
 mod tasks;
 mod tools;
 
@@ -115,6 +116,7 @@ impl Store {
                  channel TEXT NOT NULL CHECK(channel IN ('stable','preview'))
              ) STRICT;",
         )?;
+        tx.execute_batch(include_str!("providers.sql"))?;
         tx.commit()?;
         Ok(store)
     }

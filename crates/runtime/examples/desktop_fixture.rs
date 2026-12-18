@@ -1,7 +1,7 @@
 //! Offline UI harness. The production executable has no fixture switch or stdin bridge.
 //! Each invocation owns an empty temporary database. Only synthetic input belongs here.
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     io::{self, BufRead, Write},
     sync::{
         Arc, Mutex,
@@ -36,7 +36,7 @@ impl Autostart for Login {
 
 #[derive(Default)]
 struct FixtureVault {
-    ids: Mutex<HashSet<String>>,
+    ids: Mutex<HashMap<String, (String, String)>>,
     locked: AtomicBool,
 }
 
@@ -44,16 +44,26 @@ impl Vault for FixtureVault {
     fn supported(&self) -> bool {
         true
     }
-    fn save(&self, _: &str, _: &str, _: ApiKey) -> Result<String, String> {
+    fn save(&self, url: &str, scope: &str, _: ApiKey) -> Result<String, String> {
         if self.locked.load(Ordering::Relaxed) {
             return Err("测试凭证库已锁定".into());
         }
         let id = Uuid::new_v4().to_string();
-        self.ids.lock().unwrap().insert(id.clone());
+        self.ids
+            .lock()
+            .unwrap()
+            .insert(id.clone(), (url.into(), scope.into()));
         Ok(id)
     }
-    fn read(&self, reference: &str, _: &str, _: &str) -> Result<ApiKey, String> {
-        if !self.ids.lock().unwrap().contains(reference) {
+    fn read(&self, reference: &str, url: &str, scope: &str) -> Result<ApiKey, String> {
+        if self.locked.load(Ordering::Relaxed)
+            || !self
+                .ids
+                .lock()
+                .unwrap()
+                .get(reference)
+                .is_some_and(|(dest, grant)| dest == url && grant == scope)
+        {
             return Err("缺少测试凭证".into());
         }
         ApiKey::new("fixture-only".into())
@@ -211,7 +221,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut output = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let request = serde_json::from_str(&line?).unwrap_or(Value::Null);
-        writeln!(output, "{}", desktop.dispatch(request))?;
+        // The offline bridge must never reach the real model directory.
+        let reply = if request["op"] == "fetch_models" {
+            match request["url"].as_str() {
+                Some(url) if url.starts_with("https://") && !url.contains("offline.invalid") => {
+                    json!({"ok":true, "models":["listed-a","listed-b"]})
+                }
+                _ => json!({"ok":false,"error":"获取模型列表失败，请检查网络或手动添加自定义模型"}),
+            }
+        } else {
+            desktop.dispatch(request)
+        };
+        writeln!(output, "{reply}")?;
         output.flush()?;
     }
     desktop.shutdown();
@@ -305,7 +326,7 @@ mod tests {
         let view = snapshot(&host);
         assert_eq!(view["services"].as_array().unwrap().len(), 1);
         assert!(!view.to_string().contains("fixture-secret"));
-        for id in vault.ids.lock().unwrap().iter() {
+        for id in vault.ids.lock().unwrap().keys() {
             assert!(!view.to_string().contains(id));
         }
         write(
@@ -331,6 +352,85 @@ mod tests {
             assert!(started.elapsed().as_secs() < 8, "{task}");
             std::thread::sleep(Duration::from_millis(40));
         }
+    }
+
+    #[test]
+    fn provider_catalog_uses_one_scoped_key_and_never_redirects_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data");
+        let vault = Arc::new(FixtureVault::default());
+        let host = app(&path, &vault);
+        let mut form = json!({
+            "op":"save_provider", "id":null, "name":"云服务", "protocol":"claude",
+            "url":"https://claude.invalid", "apiKey":"fixture-only",
+            "models":["listed"], "customModels":["manual"], "defaultModel":"listed",
+            "isDefault":false
+        });
+        let mut leaked = form.clone();
+        leaked["name"] = json!("bad-fixture-only");
+        assert_eq!(host.dispatch(leaked)["ok"], false);
+        let id = write(&host, form.clone());
+        form["id"] = id.clone();
+        form["apiKey"] = json!("");
+        let first = create(&host, Value::Null);
+        let second = create(&host, Value::Null);
+        let before = snapshot(&host);
+        let sid = &before["assistants"][0]["serviceId"];
+        assert_eq!(
+            before["providers"][0]["url"],
+            "https://claude.invalid/v1/messages"
+        );
+        assert_ne!(sid, &before["assistants"][1]["serviceId"]);
+        assert!(!before.to_string().contains("fixture-only"));
+        assert_eq!(vault.ids.lock().unwrap().len(), 1);
+        for (protocol, url) in [
+            ("claude", "https://other.invalid"),
+            ("openai", "https://claude.invalid"),
+        ] {
+            let mut edit = form.clone();
+            edit["protocol"] = json!(protocol);
+            edit["url"] = json!(url);
+            let fetch =
+                json!({"op":"fetch_models","url":url,"protocol":protocol,"id":id,"apiKey":""});
+            for request in [edit, fetch] {
+                let refused = host.dispatch(request);
+                assert_eq!(refused["ok"], false);
+                assert!(refused["error"].as_str().unwrap().contains("重新填写"));
+            }
+        }
+        assert_eq!(snapshot(&host), before);
+
+        // Expanding the approved list re-seals the key, but does not reroute an existing session.
+        form["customModels"] = json!(["manual", "extra"]);
+        form["defaultModel"] = json!("extra");
+        write(&host, form.clone());
+        assert_eq!(vault.ids.lock().unwrap().len(), 1);
+        assert_eq!(snapshot(&host)["assistants"][0]["serviceId"], *sid);
+        let task = write(
+            &host,
+            json!({"op":"submit","assistantId":first,"sessionId":null,
+            "serviceId":sid,"authorized":true,"prompt":"验证模型配置"}),
+        );
+        wait(&host, &task, "succeeded");
+
+        // A new API key changes all affected service versions in a single transaction.
+        form["apiKey"] = json!("replacement-private");
+        write(&host, form);
+        let after = snapshot(&host);
+        assert!(!after.to_string().contains("replacement-private"));
+        assert_eq!(vault.ids.lock().unwrap().len(), 1);
+        for n in 0..2 {
+            assert_ne!(
+                before["assistants"][n]["serviceId"],
+                after["assistants"][n]["serviceId"]
+            );
+        }
+        for owner in [first, second] {
+            write(&host, json!({"op":"delete_assistant","id":owner}));
+        }
+        assert_eq!(vault.ids.lock().unwrap().len(), 1);
+        write(&host, json!({"op":"delete_provider","id":id}));
+        assert!(vault.ids.lock().unwrap().is_empty());
     }
 
     #[test]

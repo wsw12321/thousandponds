@@ -35,6 +35,8 @@ row_model!(Assistant {
     deleted_at
 });
 row_model!(Service {
+    provider_id,
+    protocol,
     id,
     root_id,
     url,
@@ -109,16 +111,12 @@ pub(crate) fn leased(db: &Connection, lease: &Lease) -> Result<Task> {
 }
 
 pub(crate) fn service(db: &Connection, id: &str) -> Result<RuntimeService> {
-    db.query_row(
-        "SELECT *, credential_ref IS NOT NULL AS configured FROM bound_services WHERE id=?1",
-        [id],
-        |r| {
-            Ok(RuntimeService {
-                service: Service::read(r)?,
-                credential_ref: r.get("credential_ref")?,
-            })
-        },
-    )
+    db.query_row("SELECT * FROM active_services WHERE id=?1", [id], |r| {
+        Ok(RuntimeService {
+            service: Service::read(r)?,
+            credential_ref: r.get("credential_ref")?,
+        })
+    })
     .optional()?
     .ok_or(Error::Invalid("服务配置不可用"))
 }
@@ -170,17 +168,37 @@ impl Store {
         let mut db = self.connect()?;
         let tx = db.transaction()?;
         let snapshot = Snapshot {
-            assistants: list(&tx, "SELECT * FROM assistants ORDER BY rowid", [], Assistant::read)?,
+            providers: list(
+                &tx,
+                "SELECT * FROM providers ORDER BY rowid",
+                [],
+                Provider::read,
+            )?,
+            assistants: list(
+                &tx,
+                "SELECT * FROM assistants ORDER BY rowid",
+                [],
+                Assistant::read,
+            )?,
             services: list(
                 &tx,
-                "SELECT id,root_id,url,model,allow_delegation,credential_ref IS NOT NULL AS configured,created_at
-                FROM bound_services ORDER BY created_at,id",
+                "SELECT * FROM active_services ORDER BY created_at,id",
                 [],
                 Service::read,
             )?,
-            sessions: list(&tx, "SELECT * FROM sessions ORDER BY rowid", [], Session::read)?,
+            sessions: list(
+                &tx,
+                "SELECT * FROM sessions ORDER BY rowid",
+                [],
+                Session::read,
+            )?,
             tasks: list(&tx, "SELECT * FROM tasks ORDER BY rowid", [], Task::read)?,
-            memories: list(&tx, "SELECT * FROM memories ORDER BY rowid", [], Memory::read)?,
+            memories: list(
+                &tx,
+                "SELECT * FROM memories ORDER BY rowid",
+                [],
+                Memory::read,
+            )?,
             events: list(
                 &tx,
                 "SELECT events.*, tasks.assistant_id FROM events JOIN tasks ON tasks.id=events.task_id ORDER BY seq",

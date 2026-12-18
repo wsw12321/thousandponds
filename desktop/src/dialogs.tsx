@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
-import { AlertCircle, KeyRound, LockKeyhole, Trash2, X } from 'lucide-react'
-import { dateTime, describe, shortId, tools, unfinished, type Assistant, type Service } from './ipc'
+import { AlertCircle, KeyRound, SlidersHorizontal, Trash2, X } from 'lucide-react'
+import { dateTime, describe, protocols, shortId, tools, unfinished, type Assistant, type Service } from './ipc'
 import { useApp, type Modal } from './state'
+import { ProviderForm, ProviderChoice, useBinding } from './providers'
 import { Interactive } from './interactive'
 import { UpdateSettings } from './updates'
 
@@ -24,12 +25,13 @@ function Create({ parent }: { parent: string | null }) {
   const [selected, select] = useState(parent || '')
   const [name, setName] = useState('')
   const [deletable, permit] = useState(false)
+  const choice = useBinding()
   return (
     <form
       onSubmit={(e) => {
         e.preventDefault()
         void write(
-          { op: 'create_assistant', parentId: selected || null, name: name.trim(), deletable },
+          { op: 'create_assistant', parentId: selected || null, name: name.trim(), deletable, ...choice.binding },
           '助手已创建',
           (id) => {
             if (id) go({ name: 'assistant', id })
@@ -53,7 +55,8 @@ function Create({ parent }: { parent: string | null }) {
           ))}
         </select>
       </label>
-      <small>创建后无法移动助手。模型服务需单独配置或选择共用。</small>
+      <small>创建后无法移动助手。供应商和模型可随时调整。</small>
+      <ProviderChoice {...choice} />
       <label className="check">
         <input type="checkbox" checked={deletable} onChange={(e) => permit(e.target.checked)} />
         允许管理链中的上级助手删除
@@ -61,7 +64,7 @@ function Create({ parent }: { parent: string | null }) {
       <small>默认受保护。删除前须先处理下级助手和未结束的任务。</small>
       <Submit
         label="创建助手"
-        disabled={!name.trim() || (!!selected && !active.some((a) => a.id === selected))}
+        disabled={!name.trim() || (!!choice.binding && !choice.valid) || (!!selected && !active.some((a) => a.id === selected))}
       />
     </form>
   )
@@ -90,6 +93,10 @@ function Profile({ a }: { a: Assistant }) {
         <dt>上级删除权限</dt>
         <dd>{a.deletable ? '可删除' : '不可删除'}</dd>
       </dl>
+      <button className="outline" onClick={() => show({ name: 'service', id: a.id })}>
+        <SlidersHorizontal size={15} />
+        设置供应商和模型
+      </button>
       {a.creatorId ? (
         <small>助手创建的支流始终可删除。</small>
       ) : (
@@ -134,8 +141,12 @@ function Profile({ a }: { a: Assistant }) {
 }
 
 function ServiceInfo({ service }: { service: Service }) {
+  const { snapshot } = useApp()
+  const provider = snapshot.providers.find((p) => p.id === service.providerId)
   return (
     <dl className="box">
+      <dt>供应商</dt>
+      <dd>{provider?.name ?? '原助手配置'} · {protocols[service.protocol]}</dd>
       <dt>端点</dt>
       <dd>{service.url}</dd>
       <dt>模型</dt>
@@ -182,29 +193,20 @@ function ServiceForm({ a }: { a: Assistant }) {
   const options = snapshot.services.filter(
     (s) => s.rootId === a.rootId && s.id !== a.serviceId && active.some((owner) => owner.serviceId === s.id),
   )
-  const [mode, setMode] = useState(current ? 'current' : 'new')
+  const choice = useBinding(current)
+  const [mode, setMode] = useState('provider')
   const [id, setId] = useState(options[0]?.id ?? '')
-  const [url, setUrl] = useState(current?.url ?? '')
-  const [model, setModel] = useState(current?.model ?? '')
-  const [allow, setAllow] = useState(false)
   const next = options.find((s) => s.id === id)
   const locked = snapshot.tasks.some((t) => t.assistantId === a.id && unfinished(t))
+  const { binding } = choice
+  const unchanged = current && binding && current.providerId === binding.providerId &&
+    current.model === binding.model && current.allowDelegation === binding.allowDelegation
 
   function save(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
     if (locked) return
-    if (mode === 'new') {
-      void write(
-        {
-          op: 'configure',
-          assistantId: a.id,
-          url: url.trim(),
-          model: model.trim(),
-          apiKey: takeKey(e.currentTarget),
-          allowDelegation: allow,
-        },
-        '服务已配置，请开始新会话',
-      )
+    if (mode === 'provider' && binding && choice.valid && !unchanged) {
+      void write({ op: 'bind_provider', assistantId: a.id, ...binding }, '服务已配置，请开始新会话')
     } else if ((mode === 'share' && next) || mode === 'unbind') {
       void write(
         { op: 'bind_service', assistantId: a.id, serviceId: mode === 'share' ? id : null },
@@ -215,58 +217,24 @@ function ServiceForm({ a }: { a: Assistant }) {
   return (
     <form onSubmit={save}>
       <h2>模型服务</h2>
-      <p>{describe(a)} · Responses</p>
-      <label>
-        服务操作
-        <select value={mode} onChange={(e) => setMode(e.target.value)}>
-          {current && <option value="current">查看当前配置</option>}
-          <option value="new">{current ? '更新服务或凭证' : '配置新服务'}</option>
-          {options.length > 0 && <option value="share">共用同水系服务</option>}
-          {current && <option value="unbind">解除当前绑定</option>}
-        </select>
-      </label>
-      {mode === 'current' && current && <ServiceInfo service={current} />}
-      {mode === 'new' &&
-        (snapshot.keychainSupported ? (
-          <>
-            <label>
-              完整 HTTPS 端点
-              <input
-                type="url"
-                required
-                value={url}
-                onChange={(e) => setUrl(e.target.value)}
-                placeholder="https://api.openai.com/v1/responses"
-                autoComplete="off"
-                spellCheck={false}
-              />
-            </label>
-            <label>
-              模型名称
-              <input
-                required
-                value={model}
-                onChange={(e) => setModel(e.target.value)}
-                placeholder="填写服务支持的模型 ID"
-                spellCheck={false}
-              />
-            </label>
-            <Secret label="新 API Key" />
-            <small>
-              <LockKeyhole size={13} />
-              密钥交由系统凭证库存储。保存会为当前助手创建新版本，其他助手的配置不变。
-            </small>
-            <label className="check">
-              <input type="checkbox" checked={allow} onChange={(e) => setAllow(e.target.checked)} />
-              授权助手管理下级并分派任务
-            </label>
-            {allow && (
-              <small>可创建继承本版本的支流，查看、管理和调度同版本下级。协作可能产生多次计费。</small>
-            )}
-          </>
-        ) : (
-          <p className="warning">当前系统不支持凭证库，无法保存 API Key。</p>
-        ))}
+      <p>{describe(a)}</p>
+      {current && (
+        <details className="current-service">
+          <summary>当前配置 · {snapshot.providers.find((p) => p.id === current.providerId)?.name ?? '原助手配置'} · {current.model}</summary>
+          <ServiceInfo service={current} />
+        </details>
+      )}
+      {(current || options.length > 0) && (
+        <label>
+          服务操作
+          <select value={mode} onChange={(e) => setMode(e.target.value)}>
+            <option value="provider">选择供应商和模型</option>
+            {options.length > 0 && <option value="share">共用同水系服务</option>}
+            {current && <option value="unbind">解除当前绑定</option>}
+          </select>
+        </label>
+      )}
+      {mode === 'provider' && <ProviderChoice {...choice} />}
       {mode === 'share' && (
         <>
           <label>
@@ -287,12 +255,12 @@ function ServiceForm({ a }: { a: Assistant }) {
           <small>将共用此版本的凭证、计费和管理授权。只有同一版本的上下级才能协作。</small>
         </>
       )}
-      {mode !== 'current' && <small>切换服务后，旧会话仅供查看。无人使用的旧版本将被清理。</small>}
+      {current && <small>切换服务后，旧会话仅供查看。</small>}
       {locked && <p className="warning">请先处理此助手未结束的任务，再切换服务。</p>}
-      {mode !== 'current' && (
+      {(mode !== 'provider' || binding) && (
         <Submit
-          disabled={locked || (mode === 'new' && !snapshot.keychainSupported) || (mode === 'share' && !next)}
-          label={mode === 'share' ? '确认共用' : mode === 'new' ? '保存并绑定' : '确认解绑'}
+          disabled={locked || (mode === 'provider' && (!choice.valid || !!unchanged)) || (mode === 'share' && !next)}
+          label={mode === 'share' ? '确认共用' : mode === 'provider' ? '保存并绑定' : '确认解绑'}
           danger={mode === 'unbind'}
         />
       )}
@@ -342,7 +310,7 @@ function Send({ item }: { item: Extract<Modal, { name: 'send' }> }) {
     <form onSubmit={send}>
       <h2>{cli ? '单次文本授权' : '核对任务'}</h2>
       <p>
-        {who(item.id)} · {tools[item.backend]}
+        {who(item.id)} · {!cli && service ? protocols[service.protocol] : tools[item.backend]}
       </p>
       <section>
         <h3>发送文本</h3>
@@ -436,7 +404,7 @@ function RecordMemory({ owner }: { owner?: string }) {
           onChange={(e) => setBody(e.target.value)}
         />
       </label>
-      <small>确认后，该助手可在后续 Responses 请求中使用这条记忆。请勿填写密钥等敏感信息。</small>
+      <small>确认后，该助手可在后续模型请求中使用这条记忆。请勿填写密钥等敏感信息。</small>
       <Submit label="确认保留" disabled={!body.trim() || !active.some((a) => a.id === id)} />
     </form>
   )
@@ -471,8 +439,13 @@ function Settings() {
 }
 
 function Body({ modal }: { modal: Modal }) {
-  const { write, byId } = useApp()
+  const { write, byId, snapshot } = useApp()
   switch (modal.name) {
+    case 'provider': {
+      const provider = snapshot.providers.find((p) => p.id === modal.id)
+      if (modal.id && !provider) return <p>此供应商已删除。</p>
+      return <ProviderForm provider={provider} />
+    }
     case 'create':
       return <Create parent={modal.parent} />
     case 'send':
@@ -524,9 +497,15 @@ export function Dialogs({ modal }: { modal: Modal }) {
   }, [error])
   return (
     <dialog
-      className={modal.name === 'interactive' ? 'terminal-dialog' : undefined}
+      className={
+        modal.name === 'interactive' ? 'terminal-dialog'
+          : modal.name === 'provider' ? 'provider-dialog'
+            : modal.name === 'create' || modal.name === 'service' ? 'binding-dialog' : undefined
+      }
       aria-labelledby={
-        modal.name === 'interactive' ? 'terminal-title' : modal.name === 'settings' ? 'settings-title' : undefined
+        modal.name === 'interactive' ? 'terminal-title'
+          : modal.name === 'settings' ? 'settings-title'
+            : modal.name === 'provider' ? 'provider-title' : undefined
       }
       ref={dialog}
       onCancel={(e) => {

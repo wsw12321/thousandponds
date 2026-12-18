@@ -1,6 +1,7 @@
 pub mod app;
 pub mod cli;
 pub mod credentials;
+mod discovery;
 #[cfg(any(unix, windows))]
 pub mod interactive;
 pub mod responses;

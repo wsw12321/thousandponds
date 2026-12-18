@@ -18,14 +18,36 @@ export type UpdateStatus = {
   message: string | null
 }
 
+export const protocols = {
+  openai: 'OpenAI Responses',
+  openai_chat: 'OpenAI Chat Completions',
+  claude: 'Claude Messages',
+}
+export type Protocol = keyof typeof protocols
+export type Provider = {
+  id: ID
+  name: string
+  protocol: Protocol
+  url: string
+  models: string[]
+  customModels: string[]
+  defaultModel: string
+  isDefault: boolean
+}
+export type Binding = { providerId: ID; model: string; allowDelegation: boolean }
+
 export type Command =
   | UpdateRequest
   | { op: 'snapshot' }
   | { op: 'open_interactive'; backend: Cli; mode: ConnectionMode; authorized: true }
-  | { op: 'create_assistant'; parentId: ID | null; name: string; deletable: boolean }
+  | ({ op: 'create_assistant'; parentId: ID | null; name: string; deletable: boolean } & Partial<Binding>)
   | { op: 'set_deletable'; id: ID; deletable: boolean }
   | { op: 'delete_assistant'; id: ID }
-  | { op: 'configure'; assistantId: ID; url: string; model: string; apiKey: string; allowDelegation: boolean }
+  | { op: 'fetch_models'; id: ID | null; protocol: Protocol; url: string; apiKey: string }
+  | ({ op: 'save_provider'; id: ID | null; apiKey: string } & Omit<Provider, 'id'>)
+  | { op: 'set_default_provider'; id: ID }
+  | { op: 'delete_provider'; id: ID }
+  | ({ op: 'bind_provider'; assistantId: ID } & Binding)
   | { op: 'bind_service'; assistantId: ID; serviceId: ID | null }
   | { op: 'submit'; assistantId: ID; serviceId: ID; authorized: true; sessionId: ID | null; prompt: string }
   | {
@@ -45,12 +67,14 @@ export type Command =
   | { op: 'set_autostart'; enabled: boolean }
 
 export type Reply =
+  | { ok: true; models: string[] }
   | { ok: true; update: UpdateStatus }
   | { ok: true; snapshot: Snapshot } // 仅 snapshot
   | { ok: true; id: ID | null } // 写操作返回新建 ID，其他 null
   | { ok: false; error: string } // 可读中文。IPC 连接中断也可能 reject，不自动补发写操作
 
 export type Snapshot = {
+  providers: Provider[]
   assistants: {
     id: ID
     rootId: ID
@@ -64,6 +88,8 @@ export type Snapshot = {
   }[]
   services: {
     id: ID
+    providerId: ID | null
+    protocol: Protocol
     rootId: ID
     url: string
     model: string
@@ -107,7 +133,7 @@ export type Assistant = Snapshot['assistants'][number]
 export type Service = Snapshot['services'][number]
 export type Memory = Snapshot['memories'][number]
 export type Task = Snapshot['tasks'][number]
-export type Write = Exclude<Command, { op: 'snapshot' } | UpdateRequest>
+export type Write = Exclude<Command, { op: 'snapshot' | 'fetch_models' } | UpdateRequest>
 
 export const clients = {
   codex: { name: 'Codex', protocol: 'Responses' },
@@ -115,7 +141,7 @@ export const clients = {
   opencode: { name: 'OpenCode', protocol: 'Chat Completions' },
 } satisfies Record<Cli, { name: string; protocol: string }>
 export const tools = {
-  responses: 'Responses',
+  responses: '模型服务',
   codex: clients.codex.name + ' CLI',
   claude: clients.claude.name + ' CLI',
   opencode: clients.opencode.name + ' CLI',

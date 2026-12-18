@@ -14,11 +14,13 @@ import {
 
 export type View =
   | { name: 'home' }
+  | { name: 'providers' }
   | { name: 'assistant'; id: ID; session?: ID | null }
   | { name: 'tasks'; id?: ID; owner?: ID }
   | { name: 'memories'; owner?: ID; pending?: boolean }
 
 export type Modal =
+  | { name: 'provider'; id?: ID }
   | { name: 'create'; parent: ID | null }
   | { name: 'profile' | 'service'; id: ID }
   | { name: 'record'; owner?: ID }

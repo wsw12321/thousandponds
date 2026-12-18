@@ -1,6 +1,6 @@
 # 千潭阁
 
-面向个人用户的多助手管理产品。用户可以建立多个助手水系，由源泉持续待命并调度下级助手。首版支持 OpenAI Responses 协议服务和本机 Codex CLI、Claude Code CLI 和 OpenCode CLI。
+面向个人用户的多助手管理产品。用户可以建立多个助手水系，由源泉持续待命并调度下级助手。支持 OpenAI Responses、OpenAI Chat Completions、Claude Messages 协议和本机 Codex CLI、Claude Code CLI 和 OpenCode CLI。
 
 ## 运行本地桌面版
 
@@ -22,7 +22,9 @@ npm start
 
 本人开发项目时，从侧栏打开[交互式 CLI](docs/v1/交互式CLI使用与验收.md)，选择 Codex、Claude Code 或 OpenCode。可保留原版登录，或在终端输入本次 API 地址、模型和密钥。独立 API 配置不注销日常账号。实际计费由提供方决定。
 
-助手任务另行授权。Responses 需要安全凭证库。Windows 的助手任务仅提供 Responses，三款 CLI 须由本人从侧栏打开。支持 CLI 单次文本任务的平台使用独立 API Key 和空目录。退出桌面后台请使用托盘菜单，独立终端需要单独结束。
+在侧栏打开「供应商设置」，选择协议，填写 HTTPS 服务地址和 API Key，点击「获取模型」。可以额外输入自定义模型，但供应商不一定支持。选好默认模型和默认供应商后，新建助手会自动预选这组配置。已有助手可从「助手设置 → 设置供应商和模型」修改。详见[供应商设置与凭证](docs/v1/桌面运行说明.md#供应商设置)。
+
+助手任务另行授权。保存供应商密钥需要系统凭证库，Linux 需安装 `libsecret-tools` 并启用桌面 Secret Service。Windows 的三款 CLI 须由本人从侧栏打开。支持 CLI 单次文本任务的平台使用独立 API Key 和空目录。退出桌面后台请使用托盘菜单，独立终端需要单独结束。
 
 [桌面运行与数据位置](docs/v1/桌面运行说明.md) · [macOS 预检与实机清单](docs/v1/macOS实机清单.md) · [离线测试](desktop/README.md) · [CLI 版本与权限](docs/v1/CLI运行约定.md) · [记忆选型](docs/v1/SQLite记忆验证.md)
 
@@ -66,7 +68,7 @@ npm start
 
 ## 首版能力
 
-- 通过配置 URL 和 API Key 使用兼容 OpenAI Responses 协议的服务。
+- 集中管理供应商和模型，支持每位助手选择独立的供应商和模型。
 - 调用用户本机安装的 Codex CLI、Claude Code CLI 和 OpenCode CLI。
 - 创建多层级助手，支持助手创建、调度和管理下级助手。
 - 管理助手长期记忆，并由多个源泉保持 24 小时待命。

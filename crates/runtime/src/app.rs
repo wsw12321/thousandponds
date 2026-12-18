@@ -6,8 +6,11 @@ use std::{fs::File, path::Path, sync::Arc};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use thousandponds_core::{Backend, MemoryState, Store};
+use thousandponds_core::{Backend, MemoryState, Protocol, Store};
 use zeroize::Zeroize;
+
+mod providers;
+use providers::ProviderForm;
 
 use crate::{
     cli::{self, CliGrants},
@@ -32,6 +35,29 @@ enum Request {
         parent_id: Option<String>,
         name: String,
         deletable: bool,
+        provider_id: Option<String>,
+        model: Option<String>,
+        #[serde(default)]
+        allow_delegation: bool,
+    },
+    FetchModels {
+        id: Option<String>,
+        protocol: Protocol,
+        url: String,
+        api_key: String,
+    },
+    SaveProvider(ProviderForm),
+    SetDefaultProvider {
+        id: String,
+    },
+    DeleteProvider {
+        id: String,
+    },
+    BindProvider {
+        assistant_id: String,
+        provider_id: String,
+        model: String,
+        allow_delegation: bool,
     },
     SetDeletable {
         id: String,
@@ -327,14 +353,54 @@ impl Desktop {
                 view["keychainSupported"] = json!(self.vault.supported());
                 return Ok(json!({"ok": true, "snapshot": view}));
             }
+            FetchModels {
+                id,
+                protocol,
+                url,
+                api_key,
+            } => {
+                let models = self.fetch_models(id.as_deref(), protocol, &url, api_key)?;
+                return Ok(json!({"ok":true, "models": models}));
+            }
+            SaveProvider(form) => Some(self.save_provider(form)?),
+            SetDefaultProvider { id } => {
+                db.set_default_provider(&id).map_err(|e| e.to_string())?;
+                None
+            }
+            DeleteProvider { id } => {
+                db.delete_provider(&id).map_err(|e| e.to_string())?;
+                cleanup_credentials(db, self.vault.as_ref());
+                None
+            }
+            BindProvider {
+                assistant_id,
+                provider_id,
+                model,
+                allow_delegation,
+            } => {
+                db.bind_provider(&assistant_id, &provider_id, &model, allow_delegation)
+                    .map_err(|e| e.to_string())?;
+                cleanup_credentials(db, self.vault.as_ref());
+                None
+            }
             CreateAssistant {
                 parent_id,
                 name,
                 deletable,
+                provider_id,
+                model,
+                allow_delegation,
             } => Some(
-                db.create_assistant(parent_id.as_deref(), &name, deletable)
-                    .map_err(|e| e.to_string())?
-                    .id,
+                db.create_with_provider(
+                    parent_id.as_deref(),
+                    &name,
+                    deletable,
+                    provider_id.as_deref(),
+                    model.as_deref(),
+                    allow_delegation,
+                )
+                .map_err(|e| e.to_string())?
+                .id,
             ),
             SetDeletable { id, deletable } => {
                 db.set_deletable(&id, deletable)

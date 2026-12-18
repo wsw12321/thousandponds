@@ -1,11 +1,17 @@
-//! A single stateless Responses request. The worker owns the durable tool loop,
+//! A single stateless provider request. The worker owns the durable tool loop,
 //! and only the core may authorize actions against a live execution lease.
+mod messages;
+
 use crate::credentials::ApiKey;
-use reqwest::{Url, blocking::Client, header, redirect, retry};
-use serde::Deserialize;
+use reqwest::{
+    Url,
+    blocking::{Client, RequestBuilder},
+    header, redirect, retry,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{io::Read, time::Duration};
-use thousandponds_core::{Action, MAX_RESULT, Service};
+use thousandponds_core::{Action, MAX_RESULT, Protocol, Service};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -30,7 +36,7 @@ pub enum TurnError {
 }
 
 fn protocol() -> TurnError {
-    TurnError::Failed("服务未返回完整、受支持的 Responses 结果".into())
+    TurnError::Failed("供应商未返回完整、符合所选协议的结果".into())
 }
 
 fn interrupted() -> TurnError {
@@ -38,13 +44,17 @@ fn interrupted() -> TurnError {
 }
 
 pub fn validate_service(url: &str, model: &str) -> Result<String, String> {
-    const BAD_URL: &str = "请提供完整的 HTTPS 服务地址，不能包含账号、查询参数或片段";
     if model.is_empty()
         || model.chars().count() > 128
         || model.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err("请输入有效模型名，最多 128 字且不能含空白或控制符".into());
     }
+    validate_url(url)
+}
+
+pub(crate) fn validate_url(url: &str) -> Result<String, String> {
+    const BAD_URL: &str = "请提供完整的 HTTPS 服务地址，不能包含账号、查询参数或片段";
     if url.len() > 2048
         || url
             .chars()
@@ -130,7 +140,7 @@ fn available(management: bool) -> impl Iterator<Item = &'static Tool> {
 }
 
 impl Tool {
-    fn schema(&self) -> Value {
+    fn schema(&self, protocol: Protocol) -> Value {
         let mut properties = json!({});
         let mut required = Vec::new();
         for &(name, limit) in self.fields {
@@ -141,14 +151,26 @@ impl Tool {
             };
             required.push(name);
         }
-        json!({"type":"function","name":self.name,"description":self.description,"strict":true,
-            "parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
+        let parameters = json!({"type":"object","properties":properties,
+            "required":required,"additionalProperties":false});
+        let mut tool = json!({"name":self.name,"description":self.description});
+        if protocol == Protocol::Claude {
+            tool["input_schema"] = parameters;
+            return tool;
+        }
+        tool["parameters"] = parameters;
+        tool["strict"] = json!(true);
+        if protocol == Protocol::OpenaiChat {
+            return json!({"type":"function","function":tool});
+        }
+        tool["type"] = json!("function");
+        tool
     }
 }
 
 // Do not parse arguments into a Value first: duplicate fields would collapse
 // into a single last value. All fields must be strings, including identifiers.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Args {
     Empty {},
@@ -300,29 +322,40 @@ fn contains_key(value: &Value, needle: &str) -> bool {
     }
 }
 
+fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, TurnError> {
+    serde_json::from_slice(bytes).map_err(|e| {
+        if e.is_eof() {
+            interrupted()
+        } else {
+            protocol()
+        }
+    })
+}
+
 fn parse_response(
     bytes: &[u8],
     service: &Service,
     key: &ApiKey,
     input: &[Value],
 ) -> Result<Turn, TurnError> {
-    let response: Response = serde_json::from_slice(bytes).map_err(|e| {
-        if e.is_eof() {
-            interrupted()
-        } else {
-            protocol()
+    let output = match service.protocol {
+        Protocol::Openai => {
+            let response: Response = decode(bytes)?;
+            if response.status != "completed"
+                || response.error.is_some()
+                || response.incomplete_details.is_some()
+            {
+                return Err(protocol());
+            }
+            response.output
         }
-    })?;
-    if response.status != "completed"
-        || response.error.is_some()
-        || response.incomplete_details.is_some()
-    {
-        return Err(protocol());
-    }
+        Protocol::OpenaiChat => vec![messages::chat_response(bytes, key)?],
+        Protocol::Claude => vec![messages::claude_response(bytes, key)?],
+    };
     let mut replay = vec![];
     let mut final_text = None;
     let mut call = None;
-    for item in response.output {
+    for item in output {
         if call.is_some() || final_text.is_some() {
             return Err(protocol());
         }
@@ -444,6 +477,26 @@ pub(crate) fn turn_local_with_timeout(
     send(service, key, input, endpoint, deadline)
 }
 
+/// Both model discovery and inference authenticate with exactly one scheme.
+pub(crate) fn authorize(
+    request: RequestBuilder,
+    kind: Protocol,
+    key: &ApiKey,
+) -> Result<RequestBuilder, TurnError> {
+    if kind == Protocol::Claude {
+        let mut token = header::HeaderValue::from_str(key.expose()).map_err(|_| protocol())?;
+        token.set_sensitive(true);
+        Ok(request
+            .header("x-api-key", token)
+            .header("anthropic-version", "2023-06-01"))
+    } else {
+        let bearer = Zeroizing::new(format!("Bearer {}", key.expose()));
+        let mut authorization = header::HeaderValue::from_str(&bearer).map_err(|_| protocol())?;
+        authorization.set_sensitive(true);
+        Ok(request.header(header::AUTHORIZATION, authorization))
+    }
+}
+
 fn send(
     service: &Service,
     key: &ApiKey,
@@ -462,13 +515,16 @@ fn send(
         ));
     }
     let tools: Vec<Value> = available(service.allow_delegation)
-        .map(Tool::schema)
+        .map(|t| t.schema(service.protocol))
         .collect();
-    let body = serde_json::to_vec(&json!({
-        "model":service.model, "input":input, "instructions":INSTRUCTIONS,
-        "stream":false, "store":false, "parallel_tool_calls":false, "tools":tools
-    }))
-    .map_err(|_| protocol())?;
+    let payload = match service.protocol {
+        Protocol::Openai => json!({
+            "model":service.model, "input":input, "instructions":INSTRUCTIONS,
+            "stream":false, "store":false, "parallel_tool_calls":false, "tools":tools
+        }),
+        Protocol::OpenaiChat | Protocol::Claude => messages::request(service, input, tools)?,
+    };
+    let body = serde_json::to_vec(&payload).map_err(|_| protocol())?;
     if body.len() > MAX_REQUEST {
         return Err(TurnError::Failed(
             "会话内容超出单次请求限制，请开启新会话".into(),
@@ -482,13 +538,8 @@ fn send(
         .connect_timeout(Duration::from_secs(10))
         .build()
         .map_err(|_| TurnError::Failed("无法初始化安全连接".into()))?;
-    let bearer = Zeroizing::new(format!("Bearer {}", key.expose()));
-    let mut authorization = header::HeaderValue::from_str(&bearer).map_err(|_| protocol())?;
-    authorization.set_sensitive(true);
-    let response = client
-        .post(endpoint)
+    let response = authorize(client.post(endpoint), service.protocol, key)?
         .timeout(timeout)
-        .header(header::AUTHORIZATION, authorization)
         .header(header::CONTENT_TYPE, "application/json")
         .body(body)
         .send()

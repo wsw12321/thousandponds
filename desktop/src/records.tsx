@@ -9,6 +9,7 @@ import {
   dateTime,
   shortId,
   tools,
+  protocols,
   unfinished,
 } from './ipc'
 import { useApp, type View } from './state'
@@ -102,7 +103,7 @@ export function MemoryPage({ view }: { view: Extract<View, { name: 'memories' }>
                         show({
                           name: 'confirm',
                           title: '保留这条记忆',
-                          detail: `${who(m.assistantId)} 将可在后续 Responses 请求中使用这条记忆。\n\n${m.body}`,
+                          detail: `${who(m.assistantId)} 将可在后续模型请求中使用这条记忆。\n\n${m.body}`,
                           command: { op: 'review_memory', id: m.id, state: 'retained' },
                           label: '确认保留',
                         })
@@ -176,6 +177,7 @@ function TaskBranch({ task, selected, change }: { task: Task; selected: ID; chan
 
 function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
   const { snapshot, active, who, go, show, busy } = useApp()
+  const service = snapshot.services.find((s) => s.id === t.serviceId)
   const events = snapshot.events.filter((e) => e.taskId === t.id)
   let root = t
   const byId = new Map(snapshot.tasks.map((task) => [task.id, task]))
@@ -186,7 +188,7 @@ function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
     <div className="panel task-info">
       <div className="row">
         <Status task={t} />
-        <strong>{tools[t.backend]}</strong>
+        <strong>{service ? protocols[service.protocol] : tools[t.backend]}</strong>
         <div className="push" />
         {t.status === 'interrupted' && t.backend === 'responses' && (
           <button
@@ -296,6 +298,7 @@ export function TaskPage({ view }: { view: Extract<View, { name: 'tasks' }> }) {
   const [owner, select] = useState(view.owner ?? '')
   const [status, filter] = useState('')
   const [selected, choose] = useState(view.id)
+  const services = new Map(snapshot.services.map((s) => [s.id, protocols[s.protocol]]))
   const tasks = snapshot.tasks
     .filter(
       (t) =>
@@ -339,7 +342,7 @@ export function TaskPage({ view }: { view: Extract<View, { name: 'tasks' }> }) {
                 </div>
                 <strong className="cut">{t.prompt}</strong>
                 <small>
-                  {tools[t.backend]} · {dateTime(t.createdAt)}
+                  {(t.serviceId && services.get(t.serviceId)) || tools[t.backend]} · {dateTime(t.createdAt)}
                 </small>
               </button>
             ))}

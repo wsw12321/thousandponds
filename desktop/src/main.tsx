@@ -13,6 +13,7 @@ import {
   ListTree,
   Plus,
   RefreshCw,
+  Server,
   Settings2,
   ShieldCheck,
   SquareTerminal,
@@ -21,6 +22,7 @@ import {
 import { dateTime, describe, unfinished, type Assistant } from './ipc'
 import { AppState, useApp, useDesktop } from './state'
 import { Avatar, Empty, Jump, Landscape, Status } from './shared'
+import { ProviderPage } from './providers'
 import { Workspace } from './workspace'
 import { MemoryPage, TaskPage } from './records'
 import { Dialogs } from './dialogs'
@@ -86,6 +88,7 @@ function Sidebar() {
     ['home', '水域总览', House, 0],
     ['tasks', '任务记录', ListTree, snapshot.tasks.filter(unfinished).length],
     ['memories', '记忆库', BookOpen, snapshot.memories.filter((m) => m.state === 'pending').length],
+    ['providers', '供应商设置', Server, 0],
   ] as const
   return (
     <aside className="sidebar">
@@ -275,6 +278,8 @@ function App() {
         )}
         {current && view.name === 'assistant' ? (
           <Workspace key={current.id} assistant={current} selected={view.session} />
+        ) : view.name === 'providers' ? (
+          <ProviderPage />
         ) : view.name === 'tasks' ? (
           <TaskPage key={view.id ?? view.owner ?? '*'} view={view} />
         ) : view.name === 'memories' ? (
