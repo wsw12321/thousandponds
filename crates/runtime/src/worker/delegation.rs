@@ -1,6 +1,6 @@
 //! Model text is data, never an executable coordinator action. The only
 //! possible planning effects are validated together in Store::decide.
-use super::{Job, Phase, Runtime, TurnError, json, storage};
+use super::{Lease, Phase, State, TurnError, json, service_key, storage};
 use serde::Deserialize;
 use thousandponds_core::{Decision, Error};
 
@@ -42,16 +42,26 @@ fn decode(text: &str, key: &str) -> Result<Decision, TurnError> {
     }
 }
 
-pub(super) fn run(runtime: &dyn Runtime, job: &Job<'_>) -> Result<Option<String>, TurnError> {
-    let task = &job.lease.task;
-    let mut history = job.context()?.history;
+pub(super) fn run(state: &State, lease: &Lease) -> Result<Option<String>, TurnError> {
+    let task = &lease.task;
+    let context = state.store.context(lease).map_err(storage)?;
+    let bound = &context.service;
+    if !bound.service.allow_delegation
+        || !bound.service.configured
+        || bound.service.root_id != task.root_id
+        || task.service_id.as_ref() != Some(&bound.service.id)
+        || context.round != 0
+    {
+        return Err(TurnError::Failed("缺少有效的递归委派授权".into()));
+    }
+    let mut history = context.history;
     // The active prompt is an explicit field, separate from prior conversation.
     history.pop();
     let mut input = json!({"prompt": task.prompt, "history": history});
     let instructions = match task.phase {
         Phase::Planning => PLAN,
         Phase::Summarizing => {
-            let children = job.store.reports(job.lease).map_err(storage)?;
+            let children = state.store.reports(lease).map_err(storage)?;
             if !children.iter().any(|child| child["status"] == "succeeded") {
                 return Err(TurnError::Failed(
                     "子任务均未成功，请查看各支流的任务记录".into(),
@@ -62,18 +72,24 @@ pub(super) fn run(runtime: &dyn Runtime, job: &Job<'_>) -> Result<Option<String>
         }
         _ => return Err(TurnError::Failed("任务不在协调阶段".into())),
     };
-    job.store
-        .record(job.lease, "model", "正在请求模型服务")
+    let key = service_key(&state.store, state.vault.as_ref(), bound)
+        .map_err(|_| TurnError::Failed("无法读取此模型服务的凭证，请检查系统凭证库".into()))?;
+    state
+        .store
+        .record(lease, "model", "正在请求模型服务")
         .map_err(storage)?;
-    job.check()?;
-    let reply = runtime.coordinate(job, instructions, &input.to_string())?;
+    state.check(lease)?;
+    let reply = state
+        .runtime
+        .coordinate(&bound.service, &key, instructions, &input.to_string())?;
     // Discard late replies on cancellation or shutdown. The store checks the
     // token again under the write lock before any children can be created.
-    job.check()?;
+    state.check(lease)?;
     if task.phase == Phase::Planning {
-        let decision = decode(&reply, job.key.expose())?;
-        job.store
-            .decide(job.lease, decision)
+        let decision = decode(&reply, key.expose())?;
+        state
+            .store
+            .decide(lease, decision)
             .map_err(|err| match err {
                 Error::Invalid(message) => TurnError::Failed(message.into()),
                 other => storage(other),

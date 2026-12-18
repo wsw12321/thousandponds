@@ -568,21 +568,12 @@ fn desktop_fixture() -> (tempfile::TempDir, Desktop, Gateway, Value, Value) {
     impl Runtime for Loopback {
         fn coordinate(
             &self,
-            job: &Job<'_>,
+            service: &thousandponds_core::Service,
+            key: &ApiKey,
             instructions: &str,
             input: &str,
         ) -> Result<String, TurnError> {
-            assert!(matches!(
-                job.lease.task.phase,
-                Phase::Planning | Phase::Summarizing
-            ));
-            crate::responses::coordinate_local(
-                &job.bound.service,
-                job.key,
-                instructions,
-                input,
-                self.0,
-            )
+            crate::responses::coordinate_local(service, key, instructions, input, self.0)
         }
 
         fn agent(&self, job: &Job<'_>) -> Result<Option<String>, TurnError> {

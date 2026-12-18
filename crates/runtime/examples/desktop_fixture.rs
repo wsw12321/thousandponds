@@ -120,7 +120,13 @@ struct Fixture {
 mod turns;
 
 impl Runtime for Fixture {
-    fn coordinate(&self, _: &Job<'_>, _: &str, input: &str) -> Result<String, TurnError> {
+    fn coordinate(
+        &self,
+        _: &thousandponds_core::Service,
+        _: &ApiKey,
+        _: &str,
+        input: &str,
+    ) -> Result<String, TurnError> {
         let data: Value = serde_json::from_str(input).unwrap();
         let prompt = data["prompt"].as_str().unwrap();
         if data["children"].is_array() {

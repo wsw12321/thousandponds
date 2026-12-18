@@ -18,7 +18,7 @@ use std::{
 };
 use thousandponds_core::{
     Action, Backend, Context, Lease, MAX_RESULT, MAX_ROUNDS, MemoryState, Phase, RuntimeService,
-    Step, Store,
+    Service, Step, Store,
 };
 
 mod delegation;
@@ -31,7 +31,8 @@ const IDLE: Duration = Duration::from_millis(350);
 pub trait Runtime: Send + Sync {
     fn coordinate(
         &self,
-        _job: &Job<'_>,
+        _service: &Service,
+        _key: &ApiKey,
         _instructions: &str,
         _input: &str,
     ) -> Result<String, TurnError> {
@@ -47,11 +48,12 @@ struct Installed(CliGrants, PathBuf);
 impl Runtime for Installed {
     fn coordinate(
         &self,
-        job: &Job<'_>,
+        service: &Service,
+        key: &ApiKey,
         instructions: &str,
         input: &str,
     ) -> Result<String, TurnError> {
-        crate::responses::coordinate(&job.bound.service, job.key, instructions, input)
+        crate::responses::coordinate(service, key, instructions, input)
     }
 
     fn agent(&self, job: &Job<'_>) -> Result<Option<String>, TurnError> {
@@ -293,6 +295,10 @@ impl State {
             return self.runtime.cli(&self.store, lease).map(Some);
         }
 
+        // A coordinator never constructs a CLI job or obtains its tools.
+        if matches!(lease.task.phase, Phase::Planning | Phase::Summarizing) {
+            return delegation::run(self, lease);
+        }
         let service_id = lease
             .task
             .service_id
@@ -308,18 +314,14 @@ impl State {
         }
         let key = service_key(&self.store, self.vault.as_ref(), &bound)
             .map_err(|_| TurnError::Failed("无法读取此模型服务的凭证，请检查系统凭证库".into()))?;
-        let job = Job {
+        self.runtime.agent(&Job {
             store: &self.store,
             lease,
             bound: &bound,
             key: &key,
             stopping: &self.stopping,
             live: &self.live,
-        };
-        match lease.task.phase {
-            Phase::Standard | Phase::Leaf => self.runtime.agent(&job),
-            Phase::Planning | Phase::Summarizing => delegation::run(self.runtime.as_ref(), &job),
-        }
+        })
     }
 }
 
@@ -338,6 +340,11 @@ pub struct Job<'a> {
 
 impl Job<'_> {
     pub fn check(&self) -> Result<(), TurnError> {
+        match self.lease.task.phase {
+            Phase::Standard => (),
+            Phase::Leaf if !self.bound.service.allow_delegation => (),
+            _ => return Err(TurnError::Failed("当前递归阶段禁止启动执行器".into())),
+        }
         if self.stopping.load(Ordering::Acquire)
             || !self.store.active(self.lease).map_err(storage)?
         {
