@@ -161,6 +161,9 @@ fn environment(
         for name in [
             "CODEX_HOME",
             "CLAUDE_CONFIG_DIR",
+            "OPENCODE_CONFIG_DIR",
+            "OPENCODE_CONFIG",
+            "OPENCODE_DB",
             "XDG_CONFIG_HOME",
             "XDG_STATE_HOME",
             "XDG_DATA_HOME",
@@ -203,7 +206,16 @@ impl Launch {
         }
         let mut cmd = Command::new(&self.executable);
         cmd.current_dir(&self.dir);
-        environment(&mut cmd, api.map(|a| a.root), |name| env::var_os(name))?;
+        environment(&mut cmd, api.map(|a| a.root), |name| {
+            if (name == "CODEX_HOME" && self.backend != Backend::Codex)
+                || (name == "CLAUDE_CONFIG_DIR" && self.backend != Backend::Claude)
+                || (name.starts_with("OPENCODE_") && self.backend != Backend::Opencode)
+            {
+                None
+            } else {
+                env::var_os(name)
+            }
+        })?;
         match self.backend {
             Backend::Codex => codex::configure(&mut cmd, &self.dir, api)?,
             Backend::Claude => claude::configure(&mut cmd, &self.dir, api)?,
@@ -213,13 +225,28 @@ impl Launch {
         Ok(cmd)
     }
 
-    fn run(&self, tty: &terminal::Terminal, api: Option<&Api<'_>>) -> Result<(), String> {
-        let cmd = self.command(api)?;
+    fn run(
+        &self,
+        tty: &terminal::Terminal,
+        connection: Option<(&Path, &str, guard::Guard)>,
+    ) -> Result<(), String> {
+        let api = connection.as_ref().map(|(root, model, guard)| Api {
+            root,
+            model,
+            origin: &guard.origin,
+            token: &guard.token,
+        });
+        let cmd = self.command(api.as_ref())?;
         if directory(&self.dir)? != (self.dir.clone(), self.identity) {
             return Err("项目目录已变化，请重新选择。".into());
         }
         cli::verify_native(&self.executable, self.backend).map_err(|e| e.to_string())?;
-        tty.run(cmd, self.backend, &self.executable)
+        tty.run(
+            cmd,
+            self.backend,
+            &self.executable,
+            connection.map(|(_, _, guard)| guard),
+        )
     }
 
     fn interact(&self, tty: &terminal::Terminal) -> Result<(), String> {
@@ -271,16 +298,7 @@ impl Launch {
         let key: Zeroizing<String> = tty.read("本次 API Key（隐藏输入）  ", true)?;
         let profile = profile()?;
         let guard = guard::Guard::start(self.backend, url, &model, key)?;
-        let result = self.run(
-            tty,
-            Some(&Api {
-                root: profile.path(),
-                origin: &guard.origin,
-                token: &guard.token,
-                model: &model,
-            }),
-        );
-        drop(guard);
+        let result = self.run(tty, Some((profile.path(), &model, guard)));
         profile
             .close()
             .map_err(|_| "本次临时目录清理失败，请检查本机临时文件。")?;

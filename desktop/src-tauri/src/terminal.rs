@@ -272,10 +272,14 @@ fn launch(
         "XDG_RUNTIME_DIR",
         "CODEX_HOME",
         "CLAUDE_CONFIG_DIR",
+        "OPENCODE_CONFIG_DIR",
+        "OPENCODE_CONFIG",
+        "OPENCODE_DB",
         "XAUTHORITY",
     ] {
         if (name == "CODEX_HOME" && (backend, mode) != ("codex", "login"))
             || (name == "CLAUDE_CONFIG_DIR" && (backend, mode) != ("claude", "login"))
+            || (name.starts_with("OPENCODE_") && (backend, mode) != ("opencode", "login"))
             || (name == "XAUTHORITY" && !cfg!(target_os = "linux"))
         {
             continue;
@@ -428,6 +432,8 @@ mod tests {
                 "LC_ALL" | "LC_CTYPE" => return None,
                 "CODEX_HOME" => "/home/test/codex",
                 "CLAUDE_CONFIG_DIR" => "/home/test/claude",
+                "OPENCODE_DB" => "/home/test/open.db",
+                "OPENCODE_CONFIG" | "OPENCODE_CONFIG_DIR" => "/home/test/open",
                 "HOME" | "XDG_CONFIG_HOME" | "XDG_DATA_HOME" | "XDG_STATE_HOME"
                 | "XDG_CACHE_HOME" | "XDG_RUNTIME_DIR" | "XAUTHORITY" => "/home/test",
                 _ => "fixture-secret",
@@ -458,6 +464,14 @@ mod tests {
                 assert_eq!(vars["PATH"], "/bin:/usr/bin");
                 assert_eq!(vars.contains_key("CODEX_HOME"), mode == "login");
                 assert!(!vars.contains_key("CLAUDE_CONFIG_DIR"));
+                assert!(!vars.contains_key("OPENCODE_DB"));
+                let open = launch(terminal, &exe, "opencode", mode, dir, get).unwrap();
+                assert_eq!(
+                    open.get_envs()
+                        .any(|(k, v)| k == "OPENCODE_DB"
+                            && v.is_some_and(|p| p == "/home/test/open.db")),
+                    mode == "login"
+                );
                 assert!(!vars.values().any(|v| v.contains("fixture-secret")));
             }
         }

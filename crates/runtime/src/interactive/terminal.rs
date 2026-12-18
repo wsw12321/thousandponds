@@ -133,6 +133,7 @@ impl Terminal {
         mut command: Command,
         backend: Backend,
         executable: &Path,
+        guard: Option<super::guard::Guard>,
     ) -> Result<(), String> {
         use std::os::unix::process::CommandExt;
         if self.stopped() || unsafe { libc::tcgetpgrp(0) } != self.group {
@@ -163,7 +164,14 @@ impl Terminal {
             let mut service = None;
             let mut check = Instant::now();
             let result = loop {
-                if self.stopped() {
+                // Closing the terminal may only signal the child foreground group.
+                // Observe hangup without consuming keystrokes or capturing output.
+                let mut tty = libc::pollfd {
+                    fd: 0,
+                    events: 0,
+                    revents: 0,
+                };
+                if self.stopped() || unsafe { libc::poll(&mut tty, 1, 0) } > 0 {
                     break Err(STOPPED.into());
                 }
                 if backend == Backend::Opencode && service.is_none() && Instant::now() >= check {
@@ -194,6 +202,8 @@ impl Terminal {
                     _ => break Err(STOPPED.into()),
                 }
             };
+            // Revoke the local credential before waiting for any remaining subprocesses.
+            drop(guard);
             clean(&mut child, pid, service)
                 .await
                 .map_err(|e| e.to_string())?;

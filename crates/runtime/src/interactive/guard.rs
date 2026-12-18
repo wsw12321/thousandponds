@@ -475,6 +475,9 @@ impl Session {
         }
         let value: Value = serde_json::from_slice(bytes).ok()?;
         if !value.is_object()
+            || ["/model", "/response/model", "/message/model"]
+                .iter()
+                .any(|path| value.pointer(path).is_some_and(|id| id != &self.model))
             || self.reflects(&value)
             || !value["error"].is_null()
             || !value["response"]["error"].is_null()
@@ -934,6 +937,21 @@ mod tests {
             f.listener.accept().unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    fn reject_a_provider_reporting_a_different_billing_model() {
+        for (backend, data) in [
+            (Backend::Codex, json!({"response":{"model":"other"}})),
+            (Backend::Claude, json!({"message":{"model":"other"}})),
+            (Backend::Opencode, json!({"model":"other"})),
+        ] {
+            let f = Fixture::new(backend);
+            let provider = f.answer(200, JSON, data.to_string());
+            let response = f.request(false).send().unwrap();
+            assert_eq!(response.status(), 400);
+            provider.join().unwrap();
+        }
     }
 
     #[test]

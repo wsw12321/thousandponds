@@ -42,6 +42,7 @@ fn accounts(home: &Path) -> BTreeMap<&'static str, OsString> {
         ("CLAUDE_CONFIG_DIR", home.join("claude").into()),
         ("XDG_DATA_HOME", home.join("data").into()),
         ("PATH", "/usr/bin:.:bin::/bin".into()),
+        ("OPENCODE_DB", home.join("db").into()),
         ("ANTHROPIC_API_KEY", "fake-private".into()),
         ("ANTHROPIC_AUTH_TOKEN", "fake-private".into()),
         ("OPENAI_BASE_URL", "https://invalid.example".into()),
@@ -66,6 +67,10 @@ fn fixture_binary() {
         assert_eq!(fs::read_to_string(path).unwrap(), "daily");
         assert_eq!(env::var("PATH").unwrap(), "/usr/bin:/bin");
         assert_eq!(
+            PathBuf::from(env::var_os("OPENCODE_DB").unwrap()),
+            home.join("db")
+        );
+        assert_eq!(
             PathBuf::from(env::var_os("CODEX_HOME").unwrap()),
             home.join("codex")
         );
@@ -75,6 +80,7 @@ fn fixture_binary() {
         );
     } else {
         assert!(!path.exists());
+        assert!(env::var_os("OPENCODE_DB").is_none());
         assert!(env::var_os("CODEX_HOME").is_none() && env::var_os("CLAUDE_CONFIG_DIR").is_none());
         fs::write(path, "test-session").unwrap();
     }
