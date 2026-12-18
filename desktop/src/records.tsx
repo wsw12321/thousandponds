@@ -269,7 +269,7 @@ function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
       <h3>任务文本</h3>
       <p className="copy">{t.prompt}</p>
       <h3>执行结果</h3>
-      <p className="copy">{t.result || states[t.status]}</p>
+      <p className="copy">{t.result || (unfinished(t) && snapshot.live?.[t.id]) || states[t.status]}</p>
       {t.status === 'interrupted' && t.backend !== 'responses' && (
         <p className="warning">单次授权已失效。请取消旧任务后重新授权。</p>
       )}

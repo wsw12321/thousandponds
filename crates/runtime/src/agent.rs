@@ -1,0 +1,297 @@
+//! The sole desktop agent driver. One ephemeral Codex app-server per lease.
+//! Codex requests inference and calls the dynamic tools. A local adapter holds
+//! the real credentials and rehydrates durable context at each provider call.
+use crate::{
+    cli, interactive,
+    responses::{self, Turn, TurnError},
+    worker::Job,
+};
+use serde_json::{Value, json};
+use std::{path::Path, process::Stdio, sync::mpsc, thread, time::Duration};
+use thousandponds_core::{MAX_RESULT, MAX_ROUNDS, Step};
+use tokio::{
+    net::TcpListener,
+    process::Command,
+    sync::oneshot,
+    time::{sleep, timeout},
+};
+
+mod relay;
+mod rpc;
+#[cfg(test)]
+mod tests;
+
+type Result<T> = std::result::Result<T, TurnError>;
+type Request = oneshot::Sender<Result<Turn>>;
+
+fn stopped() -> TurnError {
+    TurnError::Interrupted("内置 Codex 连接中断或超时，请核对任务后再重试".into())
+}
+fn invalid() -> TurnError {
+    TurnError::Failed("内置 Codex 返回了不支持的事件或工具请求，已停止".into())
+}
+fn missing() -> TurnError {
+    TurnError::Failed("内置 Codex 0.178.0 缺失或校验失败，请重新安装千潭阁".into())
+}
+
+#[derive(Clone, Copy)]
+enum Destination {
+    Bound,
+    #[cfg(test)]
+    Local(std::net::SocketAddr),
+}
+
+pub(crate) fn run(binary: &Path, job: &Job<'_>) -> Result<Option<String>> {
+    start(binary, job, Destination::Bound)
+}
+
+#[cfg(test)]
+fn run_local(binary: &Path, job: &Job<'_>, addr: std::net::SocketAddr) -> Result<Option<String>> {
+    start(binary, job, Destination::Local(addr))
+}
+
+// Keep the blocking HTTPS adapter off the process/RPC event loop. The scoped
+// thread cannot outlive the lease or initiate another POST on its own.
+fn provider(job: &Job<'_>, target: Destination, requests: mpsc::Receiver<Request>) {
+    let service = &job.bound.service;
+    for reply in requests {
+        if reply.is_closed() {
+            break;
+        }
+        let result = job.input().and_then(|input| {
+            let mut first = true;
+            let mut on_text = |chunk: &str| {
+                if !reply.is_closed()
+                    && let Ok(mut live) = job.live.lock()
+                {
+                    let current = live.entry(job.lease.task.id.clone()).or_default();
+                    if first && !current.is_empty() {
+                        current.push('\n');
+                    }
+                    first = false;
+                    if current.len() + chunk.len() <= 4 * MAX_RESULT {
+                        current.push_str(chunk);
+                    }
+                }
+            };
+            job.check()?;
+            match target {
+                Destination::Bound => responses::agent_turn(service, job.key, &input, &mut on_text),
+                #[cfg(test)]
+                Destination::Local(addr) => {
+                    responses::agent_turn_local(service, job.key, &input, &mut on_text, addr)
+                }
+            }
+        });
+        if reply.send(result).is_err() {
+            break;
+        }
+    }
+}
+
+fn start(binary: &Path, job: &Job<'_>, target: Destination) -> Result<Option<String>> {
+    job.check()?;
+    if !binary.is_absolute() || !binary.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Err(missing());
+    }
+    #[cfg(unix)]
+    cli::verify_native(binary, thousandponds_core::Backend::Codex).map_err(|_| missing())?;
+    #[cfg(windows)]
+    let _pinned = cli::verify_agent(binary).map_err(|_| missing())?;
+    let profile = interactive::profile().map_err(TurnError::Failed)?;
+    let cmd = interactive::agent_command(binary, profile.path()).map_err(TurnError::Failed)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| stopped())?;
+    let result = thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        scope.spawn(move || provider(job, target, rx));
+        runtime.block_on(launch(cmd, job, tx))
+    });
+    drop(runtime);
+    profile.close().map_err(|_| {
+        TurnError::Interrupted("无法清理 Codex 临时目录，请检查本机任务记录".into())
+    })?;
+    result
+}
+
+async fn launch(
+    mut cmd: std::process::Command,
+    job: &Job<'_>,
+    tx: mpsc::Sender<Request>,
+) -> Result<Option<String>> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|_| stopped())?;
+    let host = listener.local_addr().map_err(|_| stopped())?.to_string();
+    let origin = format!("http://{host}");
+    let mut secret = [0u8; 32];
+    getrandom::fill(&mut secret).map_err(|_| stopped())?;
+    let token = secret
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let model = &job.bound.service.model;
+    cmd.env("PONDS_TOKEN", &token)
+        .env("HTTP_PROXY", &origin)
+        .env("HTTPS_PROXY", &origin)
+        .env("NO_PROXY", "127.0.0.1")
+        .args(["app-server", "--stdio", "--strict-config"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for setting in [
+        &format!("model={}", json!(model)),
+        r#"model_provider="ponds""#,
+        r#"model_providers.ponds.name="ThousandPonds""#,
+        &format!(r#"model_providers.ponds.base_url="{origin}/v1""#),
+        r#"model_providers.ponds.wire_api="responses""#,
+        r#"model_providers.ponds.env_key="PONDS_TOKEN""#,
+        "model_providers.ponds.requires_openai_auth=false",
+        "model_providers.ponds.supports_websockets=false",
+        "model_providers.ponds.request_max_retries=0",
+        "model_providers.ponds.stream_max_retries=0",
+        r#"cli_auth_credentials_store="ephemeral""#,
+        r#"mcp_oauth_credentials_store="disabled""#,
+        r#"history.persistence="none""#,
+        r#"approval_policy="never""#,
+        r#"sandbox_mode="read-only""#,
+        r#"web_search="disabled""#,
+        r#"shell_environment_policy.inherit="none""#,
+        "project_doc_max_bytes=0",
+        "analytics.enabled=false",
+        "feedback.enabled=false",
+        "check_for_update_on_startup=false",
+    ] {
+        cmd.args(["-c", setting]);
+    }
+    for feature in [
+        "shell_tool",
+        "shell_snapshot",
+        "shell_snapshot_v2",
+        "multi_agent",
+        "goals",
+        "hooks",
+        "plugins",
+        "plugin_hooks",
+        "apps",
+        "browser_use",
+        "image_generation",
+        "view_image",
+        "computer_use",
+        "code_mode_host",
+        "daemon_auto_start",
+        "daemon_updates",
+        "send_message_to_user_async",
+        "remote_control",
+        "api_key_model_discovery",
+        "chatgpt_account_switching",
+        "realtime_conversation",
+    ] {
+        cmd.args(["--disable", feature]);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    job.check()?;
+    let mut child = Command::from(cmd)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| missing())?;
+    let mut rpc = rpc::Session::attach(&mut child)?;
+    let relay = relay::Relay {
+        listener,
+        host,
+        token,
+        tx,
+    };
+    let cancelled = async {
+        loop {
+            sleep(Duration::from_millis(150)).await;
+            job.check()?;
+        }
+    };
+    let result = tokio::select! {
+        r = drive(job,&mut rpc,&relay) => r,
+        r = cancelled => r,
+    };
+    // A suspended parent releases the worker and its process. Its tool call and
+    // child IDs have already committed. Resume starts from the stored context.
+    if !matches!(result, Ok(Some(_))) {
+        let _ = timeout(Duration::from_millis(300), rpc.interrupt()).await;
+    }
+    drop(rpc);
+    drop(relay);
+    match timeout(Duration::from_secs(2), child.wait()).await {
+        Ok(Ok(status)) if status.success() => (),
+        _ => {
+            let _ = child.kill().await;
+            if matches!(result, Ok(Some(_))) {
+                return Err(stopped());
+            }
+        }
+    }
+    result
+}
+
+async fn drive(
+    job: &Job<'_>,
+    rpc: &mut rpc::Session,
+    relay: &relay::Relay,
+) -> Result<Option<String>> {
+    timeout(Duration::from_secs(20), rpc.begin(job))
+        .await
+        .map_err(|_| stopped())??;
+    let mut prior = None;
+    for _ in 0..=MAX_ROUNDS {
+        // Neither a provider tool proposal nor a server RPC on its own can
+        // cause a side effect. Both must agree on this exact call and turn.
+        let pair = async { tokio::try_join!(relay.exchange(job, prior.as_deref()), rpc.action()) };
+        let (turn, event) = timeout(Duration::from_secs(85), pair)
+            .await
+            .map_err(|_| stopped())??;
+        job.check()?;
+        match (turn, event) {
+            (Turn::Final(text), rpc::Event::Final(actual)) if text == actual => {
+                return Ok(Some(text));
+            }
+            (
+                Turn::Call {
+                    output,
+                    call_id,
+                    action,
+                },
+                rpc::Event::Call { id, params },
+            ) => {
+                let call = output.last().ok_or_else(invalid)?;
+                let args: Value =
+                    serde_json::from_str(call["arguments"].as_str().ok_or_else(invalid)?)
+                        .map_err(|_| invalid())?;
+                if params["callId"] != call_id
+                    || params["tool"] != call["name"]
+                    || params["arguments"] != args
+                    || !params["namespace"].is_null()
+                {
+                    return Err(invalid());
+                }
+                if job.apply(&output, &call_id, action)? == Step::Waiting {
+                    return Ok(None);
+                }
+                let ctx = job.store.context(job.lease).map_err(|_| stopped())?;
+                let last = ctx
+                    .history
+                    .last()
+                    .filter(|v| v["call_id"] == call_id)
+                    .ok_or_else(stopped)?;
+                let text = last["output"].as_str().ok_or_else(stopped)?;
+                rpc.respond(id, text).await?;
+                prior = Some(call_id);
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    Err(TurnError::Failed("任务已达到工具调用次数上限".into()))
+}

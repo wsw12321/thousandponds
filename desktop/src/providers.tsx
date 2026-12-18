@@ -307,12 +307,12 @@ export function ProviderForm({ provider }: { provider?: Provider }) {
 }
 
 export function useBinding(current?: Service) {
-  const { snapshot: { providers } } = useApp()
+  const { snapshot: { providers }, preferences } = useApp()
   const initial = providers.find((p) => p.id === current?.providerId) ?? providers.find((p) => p.isDefault)
   const [binding, setBinding] = useState<Binding | null>(() => initial ? {
     providerId: initial.id,
     model: current?.providerId ? current.model : initial.defaultModel,
-    allowDelegation: current?.providerId ? current.allowDelegation : false,
+    allowDelegation: current?.allowDelegation ?? preferences.defaultDelegation,
   } : null)
   const provider = providers.find((p) => p.id === binding?.providerId)
   const valid = !!provider && !!binding && [...provider.models, ...provider.customModels].includes(binding.model)
@@ -336,7 +336,7 @@ export function ProviderChoice({ binding, setBinding, provider, valid }: ReturnT
           供应商
           <select value={binding.providerId} onChange={(e) => {
             const next = snapshot.providers.find((p) => p.id === e.target.value)!
-            setBinding({ providerId: next.id, model: next.defaultModel, allowDelegation: false })
+            setBinding({ ...binding, providerId: next.id, model: next.defaultModel })
           }}>
             {snapshot.providers.map((p) => (
               <option key={p.id} value={p.id}>{p.name}{p.isDefault && '（默认）'}</option>
@@ -365,7 +365,7 @@ export function ProviderChoice({ binding, setBinding, provider, valid }: ReturnT
       </label>
       {binding.allowDelegation && (
         <small>
-          同水系内选择相同供应商、模型和授权的助手会共用服务版本。授权后可创建支流并管理、调度同版本下级。协作可能产生多次计费。
+          同水系内选择相同供应商、模型和授权的助手会共用服务版本。助手可创建支流、向同版本下级分派任务及删除未受保护的下级。协作可能产生多次计费。
         </small>
       )}
     </>

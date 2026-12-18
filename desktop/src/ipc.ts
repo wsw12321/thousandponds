@@ -74,6 +74,7 @@ export type Reply =
   | { ok: false; error: string } // 可读中文。IPC 连接中断也可能 reject，不自动补发写操作
 
 export type Snapshot = {
+  live?: Record<ID, string>
   providers: Provider[]
   assistants: {
     id: ID
@@ -135,6 +136,7 @@ export type Memory = Snapshot['memories'][number]
 export type Task = Snapshot['tasks'][number]
 export type Write = Exclude<Command, { op: 'snapshot' | 'fetch_models' } | UpdateRequest>
 
+export const agentEngine = '内置 Codex 0.178.0'
 export const clients = {
   codex: { name: 'Codex', protocol: 'Responses' },
   claude: { name: 'Claude Code', protocol: 'Messages' },

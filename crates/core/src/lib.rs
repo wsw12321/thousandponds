@@ -19,6 +19,7 @@ use std::{
 use uuid::Uuid;
 
 pub const MAX_ROUNDS: usize = 12;
+pub const MAX_BATCH_TASKS: usize = 8;
 pub const MAX_RESULT: usize = 65_536;
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -117,6 +118,18 @@ impl Store {
              ) STRICT;",
         )?;
         tx.execute_batch(include_str!("providers.sql"))?;
+        // Keep v1 single-child records untouched. For a batch, child_id
+        // identifies the first task and this table stores the whole ordered set.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS delegation_members (
+                task_id TEXT NOT NULL,
+                call_id TEXT NOT NULL,
+                position INTEGER NOT NULL CHECK(position>=0),
+                child_id TEXT NOT NULL UNIQUE REFERENCES tasks,
+                PRIMARY KEY(task_id,call_id,position),
+                FOREIGN KEY(task_id,call_id) REFERENCES tool_calls(task_id,call_id)
+             ) STRICT;",
+        )?;
         tx.commit()?;
         Ok(store)
     }
@@ -136,10 +149,13 @@ impl Store {
         Ok(db)
     }
 
-    fn write<T>(&self, action: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    fn write<T>(
+        &self,
+        action: impl FnOnce(&mut rusqlite::Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut db = self.connect()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let value = action(&tx)?;
+        let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = action(&mut tx)?;
         tx.commit()?;
         Ok(value)
     }

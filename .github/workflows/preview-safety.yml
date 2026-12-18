@@ -9,6 +9,12 @@ on:
       - scripts/preview_*
       - scripts/test_preview_*
       - scripts/prepare_release.py
+      - scripts/*codex*.py
+      - scripts/codex.json
+      - desktop/package.json
+      - desktop/src-tauri/tauri.conf.json
+      - desktop/src-tauri/tauri.linux.conf.json
+      - desktop/src-tauri/codex-agent/**
       - desktop/package-lock.json
 
 permissions:
@@ -30,6 +36,7 @@ jobs:
           package-manager-cache: false
       - name: Check both pins, build isolation, approval policy and signer integrity
         run: |
+          python3 -IB scripts/test_prepare_codex.py -v
           python3 -IB scripts/test_prepare_release.py Preflight
           for suite in common build gate tool; do
             python3 -IB "scripts/test_preview_${suite}.py" -v

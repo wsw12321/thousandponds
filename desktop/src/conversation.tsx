@@ -1,0 +1,102 @@
+import { GitBranch, Square } from 'lucide-react'
+import { useLayoutEffect, useMemo, useRef } from 'react'
+import { dateTime, unfinished, type Assistant, type ID, type Snapshot, type Task } from './ipc'
+import { Jump, Status } from './shared'
+import { useApp } from './state'
+
+function indexProgress(snapshot: Snapshot) {
+  const tools = new Map<ID, Snapshot['events']>()
+  const children = new Map<ID, Task[]>()
+  for (const event of snapshot.events) {
+    if (event.kind !== 'tool') continue
+    const group = tools.get(event.taskId)
+    if (group) group.push(event)
+    else tools.set(event.taskId, [event])
+  }
+  for (const task of snapshot.tasks) {
+    if (!task.parentId) continue
+    const group = children.get(task.parentId)
+    if (group) group.push(task)
+    else children.set(task.parentId, [task])
+  }
+  return { tools, children }
+}
+
+export function Conversation({ assistant, tasks }: { assistant: Assistant; tasks: Task[] }) {
+  const { snapshot, byId, go, write, busy } = useApp()
+  const history = useRef<HTMLDivElement>(null)
+  const following = useRef(true)
+  const { tools, children } = useMemo(() => indexProgress(snapshot), [snapshot])
+  const lastId = tasks.at(-1)?.id
+
+  // Follow live text only while the reader is at the bottom of the conversation.
+  useLayoutEffect(() => { following.current = true }, [lastId])
+  useLayoutEffect(() => {
+    const list = history.current
+    if (list && following.current) list.scrollTop = list.scrollHeight
+  }, [snapshot, lastId])
+
+  return (
+    <div
+      className="history"
+      ref={history}
+      aria-label="对话记录"
+      onScroll={(e) => {
+        const list = e.currentTarget
+        following.current = list.scrollHeight - list.scrollTop - list.clientHeight < 40
+      }}
+    >
+      {tasks.map((task) => {
+        const calls = tools.get(task.id)
+        const live = unfinished(task) && snapshot.live?.[task.id]
+        const output = task.result || live
+        return (
+          <article key={task.id}>
+            <div className="bubble">{task.prompt}</div>
+            <div className="answer">
+              <div className="row">
+                <strong className="cut">{assistant.name}</strong>
+                <small>{dateTime(task.createdAt)}</small>
+                <Status task={task} />
+                {unfinished(task) && (
+                  <button
+                    className="text red push"
+                    disabled={busy}
+                    title="同时取消尚未结束的下级任务，已发出的请求仍可能计费"
+                    onClick={() => void write({ op: 'cancel', taskId: task.id }, '任务已取消')}
+                  >
+                    <Square size={12} />
+                    {task.status === 'queued' ? '取消排队' : '取消任务'}
+                  </button>
+                )}
+              </div>
+              {calls && (
+                <details className="tool-progress">
+                  <summary>工具调用 {calls.length} 次 · {calls.at(-1)?.detail}</summary>
+                  <ol>
+                    {calls.map((call) => <li key={call.seq}>{call.detail}</li>)}
+                  </ol>
+                </details>
+              )}
+              {children.get(task.id)?.map((child) => (
+                <button
+                  key={child.id}
+                  className="subtask"
+                  title={child.prompt}
+                  onClick={() => go({ name: 'tasks', id: child.id })}
+                >
+                  <GitBranch size={14} />
+                  <span className="cut grow">{byId.get(child.assistantId)?.name} · {child.prompt}</span>
+                  <Status task={child} />
+                </button>
+              ))}
+              {output && <p className={live ? 'copy live' : 'copy'}>{output}</p>}
+              {task.status === 'interrupted' && <p>请在任务记录中重试，或取消此任务以继续处理后续消息。</p>}
+              <Jump onClick={() => go({ name: 'tasks', id: task.id })}>查看任务记录</Jump>
+            </div>
+          </article>
+        )
+      })}
+    </div>
+  )
+}

@@ -54,9 +54,11 @@ test('IPC 回执丢失时不回显秘密、不自动重试', async ({ page }) =>
   const marker = 'redaction-test-only'
   await connect(page, async (req) => {
     if (req.op === 'snapshot') return { ok: true, snapshot }
+    if (req.op === 'update_status') return { ok: false, error: '未配置更新' }
     changes++
     throw new Error(marker)
   })
+  await page.getByRole('button', { name: '全局设置' }).click()
   await page.getByRole('button', { name: '供应商设置' }).click()
   await page.getByRole('button', { name: '添加供应商' }).click()
   const dialog = page.getByRole('dialog')
@@ -81,10 +83,12 @@ test('获取模型时锁定目标，切换地址或协议后清空旧密钥和�
   const pending = new Promise<void>((resolve) => { complete = resolve })
   await connect(page, async (request) => {
     if (request.op === 'snapshot') return { ok: true, snapshot: sample() }
+    if (request.op === 'update_status') return { ok: false, error: '未配置更新' }
     requests.push(request)
     await pending
     return { ok: true, models: ['one', 'two'] }
   })
+  await page.getByRole('button', { name: '全局设置' }).click()
   await page.getByRole('button', { name: '供应商设置' }).click()
   await page.getByRole('button', { name: '添加供应商' }).click()
   const dialog = page.getByRole('dialog')
@@ -115,7 +119,64 @@ test('获取模型时锁定目标，切换地址或协议后清空旧密钥和�
   }])
 })
 
-test('用户确认期间更换服务会阻止发送', async ({ page }) => {
+test('默认 Enter 直发，中文选词、长按、空白与重复提交不发送，失败保留草稿', async ({ page }) => {
+  const requests: Command[] = []
+  let finish!: () => void
+  const pending = new Promise<void>((resolve) => { finish = resolve })
+  await connect(page, async (request) => {
+    if (request.op === 'snapshot') return { ok: true, snapshot: sample() }
+    requests.push(request)
+    await pending
+    return { ok: false, error: '服务暂时不可用' }
+  })
+  await page.locator('.tree-link').click()
+  const draft = page.getByLabel('任务文本')
+  await draft.fill('   ')
+  await draft.press('Enter')
+  await draft.fill('任务')
+  await draft.dispatchEvent('keydown', { key: 'Enter', isComposing: true })
+  await draft.dispatchEvent('keydown', { key: 'Enter', keyCode: 229 })
+  await draft.dispatchEvent('keydown', { key: 'Enter', repeat: true })
+  await draft.press('ArrowLeft')
+  await draft.press('Control+Enter')
+  await draft.press('Shift+Enter')
+  await expect(draft).toHaveValue('任\n\n务')
+  expect(requests).toEqual([])
+  await draft.press('Enter')
+  await draft.press('Enter')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '发送' })).toBeDisabled()
+  finish()
+  await expect(page.getByRole('alert')).toContainText('服务暂时不可用')
+  await expect(draft).toHaveValue('任\n\n务')
+  expect(requests).toEqual([{
+    op: 'submit', prompt: '任\n\n务', sessionId: null, assistantId: 'assistant', serviceId: 'v1', authorized: true,
+  }])
+})
+
+test('会话中展示增量输出及工具进展，任务完成后移除临时文本', async ({ page }) => {
+  const snapshot = sample()
+  snapshot.sessions.push({ id: 's', assistantId: 'assistant', serviceId: 'v1', createdAt: 0 })
+  snapshot.tasks.push({
+    id: 't', rootId: 'assistant', assistantId: 'assistant', initiatorId: null, parentId: null,
+    sessionId: 's', serviceId: 'v1', backend: 'responses', prompt: '安排协作', status: 'running',
+    result: null, createdAt: 0, updatedAt: 0,
+  })
+  snapshot.live = { t: '已有一份结果' }
+  snapshot.events.push({ seq: 1, taskId: 't', assistantId: 'assistant', kind: 'tool', detail: '列出下级助手', createdAt: 0 })
+  await connect(page, async () => ({ ok: true, snapshot }))
+  await page.locator('.tree-link').click()
+  await expect(page.locator('.tool-progress summary')).toContainText('列出下级助手')
+  await expect(page.locator('.answer .live')).toHaveText('已有一份结果')
+  snapshot.live.t += '，正在汇总'
+  await expect(page.locator('.answer .live')).toHaveText('已有一份结果，正在汇总')
+  snapshot.tasks[0].status = 'succeeded'
+  snapshot.tasks[0].result = '汇总报告'
+  await expect(page.locator('.answer .copy')).toHaveText('汇总报告')
+  await expect(page.locator('.answer .live')).toHaveCount(0)
+})
+
+test('编辑草稿期间更换服务会阻止发送', async ({ page }) => {
   const snapshot = sample()
   let writes = 0
   await connect(page, async (req) => {
@@ -125,19 +186,18 @@ test('用户确认期间更换服务会阻止发送', async ({ page }) => {
   })
   await page.locator('.tree-link').click()
   await page.getByLabel('任务文本').fill('测试授权')
-  await page.getByText('核对并发送').click()
-  const dialog = page.getByRole('dialog')
-  await dialog.getByRole('checkbox').check()
-  await expect(dialog.getByText('确认发送')).toBeEnabled()
+  const send = page.getByRole('button', { name: '发送' })
+  await expect(send).toBeEnabled()
   snapshot.assistants[0].serviceId = 'v2'
   snapshot.services[0].id = 'v2'
   await page.evaluate(() => window.dispatchEvent(new Event('focus')))
-  await expect(dialog).toContainText('当前服务已变更')
-  await expect(dialog.getByText('确认发送')).toBeDisabled()
+  await expect(page.locator('.foot')).toContainText('模型服务已变更')
+  await expect(send).toBeDisabled()
+  await page.getByLabel('任务文本').press('Enter')
   expect(writes).toBe(0)
 })
 
-test('单次授权随密钥更换和提交失败失效', async ({ page }) => {
+test('切换工具和提交失败后清空单次密钥，保留草稿，不自动重试', async ({ page }) => {
   const snapshot = sample()
   let writes = 0
   await connect(page, async (req) => {
@@ -148,23 +208,22 @@ test('单次授权随密钥更换和提交失败失效', async ({ page }) => {
   await page.locator('.tree-link').click()
   await page.getByLabel('执行方式').selectOption('opencode')
   await page.getByLabel('任务文本').fill('整理读书笔记')
-  await page.getByText('核对并发送').click()
-  const dialog = page.getByRole('dialog')
-  const confirmation = dialog.getByRole('checkbox')
-  const key = dialog.getByLabel('OpenAI 单次 API Key')
-  const send = dialog.getByText('授权并发送')
-  await dialog.getByLabel('OpenAI 模型').fill('fixture-model')
+  const key = page.getByLabel('OpenAI 单次 API Key')
+  const send = page.getByRole('button', { name: '发送' })
+  await page.getByLabel('OpenAI 模型').fill('fixture-model')
   await key.fill('local-test-only')
-  await confirmation.check()
-  await key.fill('another-local-test')
-  await expect(confirmation).not.toBeChecked()
-  await expect(send).toBeDisabled()
-  await confirmation.check()
-  await send.click()
-  await expect(dialog.getByRole('alert')).toContainText('未找到本机 CLI')
+  await expect(send).toBeEnabled()
+  await page.getByLabel('执行方式').selectOption('codex')
   await expect(key).toHaveValue('')
-  await expect(confirmation).not.toBeChecked()
   await expect(send).toBeDisabled()
+  await page.getByLabel('OpenAI 模型').fill('fixture-model')
+  await key.fill('another-local-test')
+  await page.getByLabel('任务文本').press('Enter')
+  await expect(page.getByRole('alert')).toContainText('未找到本机 CLI')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(key).toHaveValue('')
+  await expect(send).toBeDisabled()
+  await expect(page.getByLabel('任务文本')).toHaveValue('整理读书笔记')
   expect(writes).toBe(1)
 })
 
@@ -295,7 +354,7 @@ test('打开终端期间重复提交只选择一次目录，IPC 中断不回显�
   expect(calls).toHaveLength(1)
 })
 
-test('Windows 仅提供 Responses 任务，原版 CLI 由用户从侧栏打开', async ({ page }) => {
+test('Windows 仅提供内置助手引擎，原版 CLI 由用户从侧栏打开', async ({ page }) => {
   const snapshot = { ...sample(), cliTextSupported: false }
   const requests: Command[] = []
   await connect(page, async (req) => {
@@ -304,7 +363,7 @@ test('Windows 仅提供 Responses 任务，原版 CLI 由用户从侧栏打开',
     return { ok: true, id: null }
   })
   await page.locator('.tree-link').click()
-  await expect(page.getByLabel('执行方式').locator('option')).toHaveText(['Responses'])
+  await expect(page.getByLabel('执行方式').locator('option')).toHaveText(['内置 Codex 0.178.0'])
   await page.getByRole('button', { name: '交互式 CLI' }).click()
   const dialog = page.getByRole('dialog')
   await dialog.getByText('终端要求').click()

@@ -40,8 +40,8 @@ async function settings(page: Page, reply: (request: UpdateRequest) => Promise<R
         throw Error('Unexpected operation')
     }
   })
-  const open = page.getByRole('button', { name: '运行设置' })
-  const dialog = page.getByRole('dialog', { name: '运行设置' })
+  const open = page.getByRole('button', { name: '全局设置' })
+  const dialog = page.getByRole('dialog', { name: '全局设置' })
   await open.click()
   await expect(dialog).toContainText('当前版本 1.0.0')
   return {

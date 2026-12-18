@@ -126,6 +126,16 @@ if ($entry.InstallLocation.Trim('"') -ne $install -or $entry.UninstallString.Tri
     throw 'Unexpected NSIS installation layout or registration.'
 }
 Write-Host 'PASS  Current-user NSIS installation and registration'
+$pins = Get-Content -LiteralPath "$PSScriptRoot/codex.json" -Raw | ConvertFrom-Json -AsHashtable
+$files = $pins.notices
+$files['codex.exe'] = $pins.platforms['win32-x64'].sha256
+foreach ($name in $files.Keys) {
+    $path = Join-Path $install "codex-agent\$name"
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $files[$name]) {
+        throw "Unexpected bundled Codex file: $name"
+    }
+}
+Write-Host 'PASS  Bundled Codex program and license files'
 try {
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
     $start.UseShellExecute = $false

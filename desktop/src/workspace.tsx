@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import {
   ArrowUp,
   BookOpen,
@@ -12,35 +12,99 @@ import {
   SquareTerminal,
   Waves,
 } from 'lucide-react'
-import { type Assistant, type ID, type Task, clients, dateTime, protocols, shortId, unfinished } from './ipc'
+import { type Assistant, type ID, type Task, agentEngine, clients, shortId, unfinished } from './ipc'
 import { useApp } from './state'
-import { Avatar, Jump, Status } from './shared'
+import { Avatar, Jump } from './shared'
+import { Conversation } from './conversation'
 
 export function Workspace({ assistant: a, selected }: { assistant: Assistant; selected?: ID | null }) {
-  const { snapshot, active, go, show, who, serviceOf, busy } = useApp()
+  const { snapshot, active, go, show, who, serviceOf, busy, write, preferences } = useApp()
   const service = serviceOf(a)
   const sessions = snapshot.sessions.filter((s) => s.assistantId === a.id).reverse()
-  const [session, setSession] = useState<ID | null | undefined>(() =>
+  const [session, setSession] = useState<ID | null>(() =>
     selected === undefined ? (sessions.find((s) => s.serviceId === a.serviceId)?.id ?? null) : selected,
   )
   const [submitted, track] = useState<ID | null>(null)
   const [prompt, edit] = useState('')
+  const [draftService, setDraftService] = useState(a.serviceId)
   const [backend, choose] = useState<Task['backend']>('responses')
-  const history = useRef<HTMLDivElement>(null)
+  const [model, setModel] = useState('')
+  const [hasKey, setHasKey] = useState(false)
+  const secret = useRef<HTMLInputElement>(null)
   const draft = useRef<HTMLTextAreaElement>(null)
   const cli = backend !== 'responses'
+  const provider = backend === 'claude' ? 'Anthropic' : 'OpenAI'
   const tasks = session ? snapshot.tasks.filter((t) => t.sessionId === session && !t.parentId) : []
-  const last = tasks.at(-1)
   const old = !!session && sessions.find((s) => s.id === session)?.serviceId !== a.serviceId
   const waiting = tasks.some(unfinished)
+  const stale = !cli && !!prompt && draftService !== a.serviceId
+  const canSend = !busy && !submitted && snapshot.workerRunning && !!prompt.trim() &&
+    (cli ? hasKey && !!model.trim() : !old && !stale && service?.configured)
   const children = active.filter((c) => c.parentId === a.id)
   const memories = snapshot.memories.filter((m) => m.assistantId === a.id)
   const openService = () => show({ name: 'service', id: a.id })
+
+  function switchBackend(next: Task['backend']) {
+    setHasKey(false)
+    setModel('')
+    choose(next)
+  }
   function openSession(id: ID | null) {
     edit('')
-    choose('responses')
+    switchBackend('responses')
     setSession(id)
+    track(null)
     draft.current?.focus()
+  }
+
+  function updateDraft(text: string) {
+    setDraftService(a.serviceId)
+    edit(text)
+  }
+
+  function send() {
+    if (!canSend) return
+    const base = { assistantId: a.id, prompt: prompt.trim(), authorized: true } as const
+    if (backend === 'responses') {
+      if (!service) return
+      void write(
+        { op: 'submit', ...base, sessionId: session, serviceId: service.id },
+        waiting ? '已加入会话队列' : '任务已提交',
+        (id) => {
+          if (!id) return
+          edit('')
+          track(id)
+          draft.current?.focus()
+        },
+      )
+    } else {
+      // Keep one-use secrets out of React state. Consume even if the IPC response is lost.
+      const input = secret.current
+      if (!input?.value.trim()) return
+      const apiKey = input.value
+      input.value = ''
+      setHasKey(false)
+      void write(
+        { op: 'submit_cli', ...base, backend, model: model.trim(), apiKey },
+        '单次文本任务已提交',
+        (id) => { if (id) go({ name: 'tasks', id }) },
+      )
+    }
+  }
+
+  function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.altKey) return
+    const modified = e.ctrlKey || e.metaKey
+    if (!e.shiftKey && modified === preferences.ctrlToSend) {
+      e.preventDefault()
+      if (!e.repeat) send()
+    } else if (modified && !busy) {
+      // Some WebViews suppress the native newline on Ctrl + Enter.
+      e.preventDefault()
+      const field = e.currentTarget
+      field.setRangeText('\n', field.selectionStart, field.selectionEnd, 'end')
+      updateDraft(field.value)
+    }
   }
 
   useEffect(() => {
@@ -51,10 +115,6 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
       track(null)
     }
   }, [submitted, snapshot.tasks])
-
-  useEffect(() => {
-    if (history.current) history.current.scrollTop = history.current.scrollHeight
-  }, [last?.id, last?.status, session])
 
   return (
     <div className="page workspace">
@@ -82,6 +142,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
             <select
               className="plain grow"
               aria-label="选择会话"
+              disabled={busy}
               value={session || ''}
               onChange={(e) => openSession(e.target.value || null)}
             >
@@ -96,13 +157,15 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                 )
               })}
             </select>
-            <button className="text" onClick={() => openSession(null)}>
+            <button className="text" disabled={busy} onClick={() => openSession(null)}>
               <Plus size={15} />
               新会话
             </button>
           </div>
-          <div className="history" ref={history} aria-label="对话记录">
-            {tasks.length === 0 && (
+          {tasks.length ? (
+            <Conversation key={session} assistant={a} tasks={tasks} />
+          ) : (
+            <div className="history" aria-label="对话记录">
               <div className="welcome">
                 <div className="ripples">
                   <Waves size={27} />
@@ -112,7 +175,9 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                   {cli
                     ? '只处理本次文本。需要操作自己的项目时，请在终端打开原版 CLI。'
                     : service
-                      ? '同一会话可继续追问。已保留的相关记忆可跨会话使用。'
+                      ? service.allowDelegation
+                        ? '可创建支流、分派子任务并汇总结果。执行期间可以继续发送，消息会按顺序处理。'
+                        : '可连续执行任务并使用已保留的记忆。执行期间发送的消息会依次处理。'
                       : snapshot.cliTextSupported
                         ? '配置模型服务，或在下方选择单次文本任务。'
                         : '配置模型服务即可发送任务。要操作项目，请从侧栏打开交互式 CLI。'}
@@ -123,27 +188,40 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                   </button>
                 )}
               </div>
-            )}
-            {tasks.map((t) => (
-              <article key={t.id}>
-                <div className="bubble">{t.prompt}</div>
-                <div className="answer">
-                  <div className="row">
-                    <strong className="cut">{a.name}</strong>
-                    <small>{dateTime(t.createdAt)}</small>
-                    <Status task={t} />
-                  </div>
-                  {t.result && <p className="copy">{t.result}</p>}
-                  <Jump onClick={() => go({ name: 'tasks', id: t.id })}>查看任务记录</Jump>
-                </div>
-              </article>
-            ))}
-          </div>
+            </div>
+          )}
           <div className="compose">
-            {!cli && (old || waiting) ? (
+            {cli && (
+              <div key={backend} className="provider-fields cli-key">
+                <label>
+                  {provider} 模型
+                  <input
+                    value={model}
+                    disabled={busy}
+                    placeholder="模型 ID"
+                    spellCheck={false}
+                    onChange={(e) => setModel(e.currentTarget.value)}
+                  />
+                </label>
+                <label>
+                  {provider} 单次 API Key
+                  <input
+                    ref={secret}
+                    type="password"
+                    disabled={busy}
+                    placeholder="仅供本次使用"
+                    autoComplete="new-password"
+                    spellCheck={false}
+                    autoCapitalize="none"
+                    onInput={(e) => setHasKey(!!e.currentTarget.value.trim())}
+                  />
+                </label>
+              </div>
+            )}
+            {!cli && old ? (
               <div className="row">
-                <p className="grow">{old ? '服务已变更，旧会话仅供查看。' : '本会话还有未结束的任务。'}</p>
-                <button className="text" onClick={() => openSession(null)}>
+                <p className="grow">服务已变更，旧会话仅供查看。</p>
+                <button className="text" disabled={busy} onClick={() => openSession(null)}>
                   另开会话
                 </button>
               </div>
@@ -151,9 +229,11 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
               <textarea
                 rows={3}
                 aria-label="任务文本"
-                placeholder={cli ? '填写本次要发送给 CLI 的文本…' : '输入任务，或继续提问…'}
+                placeholder={cli ? '填写本次要发送给 CLI 的文本…' : waiting ? '继续发送，消息将在当前任务结束后处理…' : '输入任务，或继续提问…'}
                 value={prompt}
-                onChange={(e) => edit(e.target.value)}
+                readOnly={busy}
+                onChange={(e) => updateDraft(e.currentTarget.value)}
+                onKeyDown={onKeyDown}
                 ref={draft}
               />
             )}
@@ -161,16 +241,19 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
               <select
                 aria-label="执行方式"
                 value={backend}
-                onChange={(e) => choose(e.target.value as Task['backend'])}
+                disabled={busy}
+                onChange={(e) => switchBackend(e.target.value as Task['backend'])}
               >
-                <option value="responses">
-                  {service ? (service.providerId ? protocols[service.protocol] : 'Responses') : '模型服务'}
-                </option>
-                {snapshot.cliTextSupported && Object.entries(clients).map(([key, client]) => (
-                  <option key={key} value={key}>
-                    {client.name} · 单次文本
-                  </option>
-                ))}
+                <option value="responses">{agentEngine}</option>
+                {snapshot.cliTextSupported && (
+                  <optgroup label="本机单次文本工具">
+                    {Object.entries(clients).map(([key, client]) => (
+                      <option key={key} value={key}>
+                        {client.name} · 单次文本
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
               </select>
               {backend !== 'responses' ? (
                 <button
@@ -187,41 +270,20 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                   <span className="cut">{service?.model ?? '配置服务'}</span>
                 </button>
               )}
-              <button
-                className="primary push"
-                disabled={
-                  busy ||
-                  !snapshot.workerRunning ||
-                  !prompt.trim() ||
-                  (!cli && (waiting || old || !service?.configured))
-                }
-                onClick={() =>
-                  show({
-                    name: 'send',
-                    id: a.id,
-                    session: session ?? null,
-                    service: a.serviceId,
-                    backend,
-                    prompt: prompt.trim(),
-                    sent: (id) => {
-                      edit('')
-                      if (cli) go({ name: 'tasks', id })
-                      else track(id)
-                    },
-                  })
-                }
-              >
-                核对并发送
+              <button className="primary push" disabled={!canSend} onClick={send}>
+                发送
                 <ArrowUp size={16} />
               </button>
             </div>
           </div>
           <small className="foot">
-            {!snapshot.workerRunning
-              ? '后台已停止，恢复运行后再提交。'
-              : cli
-                ? '单次文本在空目录运行。打开交互式终端不会传入本页文本。'
-                : '发送前可核对内容、授权范围与计费提示。'}
+            {!snapshot.workerRunning ? '后台已停止，恢复运行后再提交。'
+              : stale && !old ? '模型服务已变更，请核对并重新编辑草稿。'
+              : cli ? '在空目录运行，不附带历史或记忆。API 可能收费，文本和结果将保留在本机。'
+              : <>
+                {preferences.ctrlToSend ? 'Ctrl + Enter 发送，Enter 或 Shift + Enter 换行' : 'Enter 发送，Ctrl + Enter 或 Shift + Enter 换行'}
+                {service && ' · ' + (service.allowDelegation ? '已授权管理下级' : '未授权管理下级') + '，可能多次计费'}
+              </>}
           </small>
         </div>
         <aside className="details">

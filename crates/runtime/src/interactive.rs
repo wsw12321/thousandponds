@@ -122,7 +122,17 @@ pub fn check(backend: &str, mode: &str, dir: &Path) -> Result<(), String> {
     prepare(backend, mode, dir).map(drop)
 }
 
-fn profile() -> Result<tempfile::TempDir, String> {
+pub(crate) fn agent_command(binary: &Path, root: &Path) -> Result<Command, String> {
+    let work = root.join("work");
+    fs::create_dir(&work).map_err(|_| BAD_PROFILE)?;
+    codex::check_policy(&work)?;
+    let mut cmd = Command::new(binary);
+    environment(&mut cmd, Some(root), |_| None)?;
+    cmd.current_dir(work).env("CODEX_HOME", root.join("config"));
+    Ok(cmd)
+}
+
+pub(crate) fn profile() -> Result<tempfile::TempDir, String> {
     // Do not allow a caller's TMPDIR to put API state inside a repository.
     #[cfg(windows)]
     let root = crate::windows_storage::private_temp()?;

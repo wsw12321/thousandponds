@@ -1,6 +1,6 @@
 # 千潭阁桌面 IPC 契约
 
-唯一入口 `invoke<Reply>('dispatch', { request })`。Rust 从一个 JSON 值严格反序列化为内部标签 `op` 的 Request 枚举，拒绝未知字段并将解析失败统一映射为通用提示，避免反射输入。仅打包的本地主窗口 main 有该能力，拒绝远端、新窗口、任意路径、原始 SQL、shell、启动参数、读取密钥和调用者身份。UI 渲染纯文本。测试进程 `cargo run --locked -p thousandponds-runtime --example desktop_fixture` 在临时目录创建 SQLite，覆盖助手业务请求。交互式终端由桌面外壳单独处理，测试夹具不具备启动能力。stdin 每行一个 request（不包 {request}），stdout 每行一个 Reply；退出时清理。仅限测试替身，禁用真实网络、CLI、登录启动和钥匙串。
+唯一入口 `invoke<Reply>('dispatch', { request })`。Rust 从一个 JSON 值严格反序列化为内部标签 `op` 的 Request 枚举，拒绝未知字段并将解析失败统一映射为通用提示，避免反射输入。仅打包的本地主窗口 main 有该能力，拒绝远端、新窗口、任意路径、原始 SQL、shell、启动参数、读取密钥和调用者身份。UI 渲染纯文本。测试进程 `cargo run --locked -p thousandponds-runtime --example desktop_fixture` 在临时目录创建 SQLite，覆盖助手业务请求。交互式终端由桌面外壳单独处理，测试夹具不具备启动能力。stdin 每行一个 request（不包 {request}），stdout 每行一个 Reply。退出时清理。仅限测试替身，禁用真实网络、CLI、登录启动和钥匙串。
 
 ```ts
 type ID = string
@@ -58,6 +58,7 @@ type Snapshot = {
   tasks: {id: ID, rootId: ID, assistantId: ID, initiatorId: ID|null, parentId: ID|null, sessionId: ID|null, serviceId: ID|null, backend: 'responses'|Cli, prompt: string, status: 'queued'|'running'|'waiting'|'succeeded'|'failed'|'cancelled'|'interrupted', result: string|null, createdAt: number, updatedAt: number}[]
   memories: {id: ID, assistantId: ID, taskId: ID|null, body: string, state: 'pending'|'retained'|'retired', createdAt: number, confirmedAt: number|null}[]
   events: {seq: number, taskId: ID, assistantId: ID, kind: string, detail: string, createdAt: number}[]
+  live?: Record<ID, string> // 按任务 ID 返回当前执行中的文本预览
   workerRunning: boolean
   autostart: boolean|null    // null 表示不可查询
   cliTextSupported: boolean // 当前平台能否接受单次 CLI 文本任务，不表示已安装原版程序
@@ -67,11 +68,16 @@ type Snapshot = {
 
 - [软件更新](桌面更新.md)由主进程单独处理。自动读取 `update_status` 只获取进程内状态。检查、切换、下载并安装、打开固定发布页都需用户操作。通道切换清除旧候选。安装须匹配已经验签的候选。网络或校验失败会返回 `phase: 'failed'`，非法请求返回 `ok: false`。成功交给 Windows NSIS 或重启 Linux AppImage 后，原进程不再应答。界面不得依赖成功回执或自动补发。主窗口没有 updater 或 opener 插件权限。
 - 仅 `availability: 'ready'` 允许检查和安装。Linux 的 `linux_manual` 表示安装方式或架构不支持，提示使用原包管理器或手动升级。`appimage_unavailable` 表示无法确认 AppImage 的运行方式、路径或权限安全。两种情况都保留发布页入口，禁止显示“已是最新版本”。WebView 不接收或指定安装路径、更新地址、公钥或启动参数。
-- Windows 主窗口仅允许 WebView2 内置文档 `http://tauri.localhost/` 或其 `index.html`。Windows 原生后端返回 `cliTextSupported: false` 并拒绝 `submit_cli`，不会因此查找程序或创建任务。
+- Windows 主窗口仅允许 WebView2 内置文档 `http://tauri.localhost/` 或其 `index.html`。Windows 原生后端返回 `cliTextSupported: false` 并拒绝单次文本任务 `submit_cli`。此限制不影响 `submit` 使用[内置 Codex 助手](内置Codex助手.md)。
 - [交互式 CLI](交互式CLI使用与验收.md)仅由本人点击启动。本次选择或更改工具、模式后均需确认。主进程仅接收上列四个字段。选目录由 Rust 调用原生对话框，WebView 不获得文件系统、终端或对话框插件权限。返回 `{ok:true,id:null}` 只表示启动请求已提交。取消或失败返回非敏感提示，不自动重试。目录、服务、密钥、模型、开发内容和结果不经此 IPC，也不产生数据库事件。
-- 初始化、写后及窗口恢复刷新 snapshot。可见时串行轮询，防止旧结果覆盖新状态。时间戳 Unix 毫秒。数组顺序、字段意义见[核心接口契约](核心接口契约.md)。已删除助手保留历史身份。历史会话不可跨助手或版本继续。
+- 初始化、写后及窗口恢复时刷新 `snapshot`。窗口可见且有排队、运行或等待任务时，约每 300 毫秒轮询一次，其他可见时段约每 2.5 秒一次。读请求串行，写操作等待在途读结束。时间戳为 Unix 毫秒，数组顺序及字段含义见[核心接口契约](核心接口契约.md)。
+- `snapshot.live` 映射任务 ID 到当前累计的可见输出。前端按任务 ID 替换预览内容，优先显示 `task.result`。工作线程结束本次执行时清理预览，包含挂起等待子任务的情形。网关返回普通 JSON 或任务快速结束时可能没有中间文本。工具进度从 `events` 中的 `kind='tool'` 读取，子任务按 `parentId` 关联。预览不作为工具授权或持久化结果。
+- 「全局设置」中的发送快捷键和新助手默认管理授权保存在 WebView 本地存储 `thousandponds.preferences.v1`。初始值为 `ctrlToSend=false` 和 `defaultDelegation=true`。这两项偏好无独立 IPC。供应商、登录和更新仍经各自的请求处理。
 - `fetch_models` 仅在用户点击时发起 GET 请求，成功返回去重后的模型 ID。新建时 `id: null`，编辑时传已有供应商 ID。仅当协议和标准化后的端点都不变时，才可传空密钥复用该供应商的凭证。保存前由后端检查默认模型在列表中、所有在用模型仍可选。快照不含密钥和凭证引用。
-- `save_provider` 返回供应商 ID。创建助手省略供应商或模型时使用相应默认值，下级管理权限默认关闭。修改全局默认值不影响已有绑定。`bind_provider` 在同水系内按供应商、模型和授权复用活动版本。更换地址、协议或密钥时轮换所有受影响的服务版本。
-- 创建助手返回助手 ID，兼容旧版的 configure 返回服务 ID，submit / submit_cli 返回任务 ID，add_memory 返回记忆 ID。通过返回的任务 ID 查 sessionId。供应商请求确认时一并提交用户审阅过的 serviceId，入队事务内再次核验绑定；若此时已切换服务则要求重新确认。服务切换显式选择同水系的活动绑定版本。旧配置中无人使用的版本会回收凭证。全局供应商凭证则在删除或轮换后回收。
+- `save_provider` 返回供应商 ID。创建助手省略供应商或模型时使用相应默认值。创建或首次绑定模型时，界面按全局偏好预选管理授权并显式传入 `allowDelegation`，用户可取消。兼容旧调用方，`create_assistant` 缺少此字段时宿主仍按 `false` 处理。未配置供应商可先创建未绑定助手。更改全局默认值不影响已有绑定。`bind_provider` 在同水系内按供应商、模型和授权复用活动版本。更换地址、协议或密钥时轮换受影响的服务版本。
+- `create_assistant` 返回助手 ID，兼容旧版的 `configure` 返回服务 ID，`submit` 和 `submit_cli` 返回任务 ID，`add_memory` 返回记忆 ID。点击「发送」或使用发送快捷键即提交 `authorized: true`，不再逐条弹窗。宿主拒绝缺少标记或标记为假的提交。
+- `submit` 一并发送当前的 `serviceId` 和 `sessionId`，入队事务复核助手、服务版本和会话归属。传 `sessionId: null` 创建新会话，再按返回的任务 ID 查询实际会话 ID。已有任务时可向同一会话追加消息，须等前序任务结束再执行。中断任务阻塞后续消息，用户可重试或取消。已删除助手保留历史身份，历史会话不可跨助手或版本继续。
+- 使用 `bind_service` 共用服务时须显式选择同水系的活动版本。旧配置中无人使用的版本会回收凭证。全局供应商凭证则在删除或轮换后回收。
 - 登录启动默认不主动注册，需用户切换。关窗隐藏，托盘/再次启动恢复，明确退出终止进程。UI 只显示 worker 实际状态，不声称连续在线时长。
-- fetch_models、save_provider、旧版 configure 和 submit_cli 接收 apiKey，输入使用 password，不记录日志或浏览器持久化。获取模型后密钥暂留在同一密码框，保存时清空。submit_cli 的用户输入仅限逐次同意的文本。调用前说明工具还可能附带内置指令、临时目录等运行信息，固定工具及参数和新建空临时目录，禁止自动调用、重试和复用供应商凭证/记忆/历史。提交后任务含此次 prompt，须在确认前提示可能计费和本地留存。取消/领取均消耗一次性授权，重启不重发。
+- `fetch_models`、`save_provider`、旧版 `configure` 和 `submit_cli` 接收 `apiKey`，输入使用密码框，不写入日志或浏览器持久化存储。获取模型后密钥暂留在同一密码框，保存时清空。
+- `submit_cli` 仅供用户手动选择单次文本工具。发送前须填写模型和本次专用密钥。界面提示可能计费、输入和结果会在本地保留。发送时立即清空密码框，丢失回执也不复用密钥。工具使用固定参数和空临时目录，不读取供应商凭证、记忆或历史。任务被取消或领取时，一次性授权即失效。重启后不会自动重发。

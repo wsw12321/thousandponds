@@ -98,7 +98,14 @@ class PreviewBuild(unittest.TestCase):
         directory.mkdir(parents=True)
         (directory / f"千潭阁_{self.version}{suffix}").write_bytes(self.package)
 
-    def desktop(self, command, limit):
+    def desktop(self, command, limit, *, digest=None):
+        if digest:
+            prefix = "codex-agent\\" if self.target == "windows" else "usr/lib/千潭阁/codex-agent/"
+            binary = (prefix + "codex.exe" if self.target == "windows"
+                      else "usr/libexec/thousandponds/codex-agent/codex")
+            self.assertIn(command[-1], [binary, prefix + "LICENSE", prefix + "NOTICE", prefix + "RATATUI-LICENSE"])
+            self.assertRegex(digest, "^[0-9a-f]{64}$")
+            return
         self.assertIn(command[-1], ("thousandponds.exe", "usr/bin/thousandponds"))
         if self.target == "windows":
             header = b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0d\x86"

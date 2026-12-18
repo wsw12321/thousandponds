@@ -1,0 +1,3 @@
+# Keep the upstream notices byte-identical on Windows builds.
+desktop/src-tauri/codex-agent/*LICENSE text eol=lf
+desktop/src-tauri/codex-agent/NOTICE text eol=lf

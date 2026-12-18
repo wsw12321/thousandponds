@@ -13,7 +13,6 @@ import {
   ListTree,
   Plus,
   RefreshCw,
-  Server,
   Settings2,
   ShieldCheck,
   SquareTerminal,
@@ -88,7 +87,6 @@ function Sidebar() {
     ['home', '水域总览', House, 0],
     ['tasks', '任务记录', ListTree, snapshot.tasks.filter(unfinished).length],
     ['memories', '记忆库', BookOpen, snapshot.memories.filter((m) => m.state === 'pending').length],
-    ['providers', '供应商设置', Server, 0],
   ] as const
   return (
     <aside className="sidebar">
@@ -137,10 +135,13 @@ function Sidebar() {
           </p>
         )}
       </div>
-      <button className="settings" aria-label="运行设置" onClick={() => show({ name: 'settings' })}>
-        <i className={!offline && snapshot.workerRunning ? 'online' : ''} />
-        {offline ? '连接已断开' : snapshot.workerRunning ? '后台运行中' : '后台已停止'}
+      <button className="settings" aria-label="全局设置" aria-haspopup="dialog" onClick={() => show({ name: 'settings' })}>
         <Settings2 size={17} />
+        全局设置
+        <small className="push">
+          <i className={!offline && snapshot.workerRunning ? 'online' : ''} />
+          {offline ? '已断开' : snapshot.workerRunning ? '运行中' : '已停止'}
+        </small>
       </button>
     </aside>
   )

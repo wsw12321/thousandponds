@@ -8,6 +8,18 @@
     }
   },
   "bundle": {
-    "targets": ["appimage"]
+    "targets": ["appimage"],
+    "resources": [
+      "codex-agent/LICENSE",
+      "codex-agent/NOTICE",
+      "codex-agent/RATATUI-LICENSE"
+    ],
+    "linux": {
+      "appimage": {
+        "files": {
+          "usr/libexec/thousandponds/codex-agent/codex": "codex-agent/codex"
+        }
+      }
+    }
   }
 }

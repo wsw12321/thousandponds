@@ -85,8 +85,8 @@ ul, ol { list-style: none }
 .tree-link svg[aria-label] { margin-left: auto; color: #6e8983 }
 .fold { position: absolute; left: 1px; width: 19px; height: 29px; color: #496c63 }
 .fold[aria-expanded=true] svg { transform: rotate(90deg) }
-.settings { margin: 18px 0; font-size: 13px; gap: 10px }
-.settings svg { margin-left: auto }
+.settings { margin: 18px 0; gap: 9px }
+.settings small { display: flex; align-items: center; gap: 6px }
 .settings i { display: block; width: 7px; height: 7px; border-radius: 50%; background: #9d735a; margin-left: 3px }
 .settings i.online { background: #27876b; box-shadow: 0 0 0 4px #d8eae1 }
 .content { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; overflow: auto }
@@ -149,7 +149,17 @@ ul, ol { list-style: none }
   border-radius: 15px 15px 4px 15px; padding: 12px 17px; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere }
 .answer .copy { margin-top: 10px }
 .answer small { flex-shrink: 0 }
-.answer button { margin-top: 12px }
+.answer > .text { margin-top: 12px }
+.answer .red { white-space: nowrap }
+.live::after { content: ""; display: inline-block; background: var(--green); margin-left: 4px; width: 2px; height: 1em; vertical-align: middle }
+.tool-progress, .subtask {
+  margin-top: 9px; background: #f2f7f5; color: #3f6863; padding: 8px 12px;
+  border-radius: 8px; font-size: 12px; line-height: 1.7; overflow-wrap: anywhere;
+}
+.tool-progress summary { cursor: pointer }
+.tool-progress ol { list-style: decimal; padding-left: 18px; margin-top: 6px }
+.subtask { width: 100%; text-align: left }
+.subtask:hover { background: var(--mist) }
 .welcome { min-height: 100%; padding: 34px 0; gap: 9px }
 .welcome h2 { font: 600 22px/1.5 var(--serif); color: var(--ink); max-width: 90%; overflow-wrap: anywhere }
 .welcome button { margin-top: 9px }
@@ -234,8 +244,7 @@ dialog button.close { position: absolute; top: 21px; right: 20px; color: var(--m
 dialog form { margin: 0; flex: none }
 dialog .warning, dialog small, dialog p { flex: none }
 dialog footer { border-top: 1px solid var(--line); display: flex; justify-content: end; gap: 10px; margin-top: 4px; padding-top: 17px }
-.box, .preview { border-radius: 9px; background: #f1f6f4; padding: 13px 15px }
-.preview { margin-top: 10px; max-height: 190px; overflow: auto }
+.box { border-radius: 9px; background: #f1f6f4; padding: 13px 15px }
 .warning { color: #845329; border-radius: 8px; font-size: 13px; line-height: 1.65; display: flex; align-items: center; gap: 8px;
   background: #fff4e3; padding: 12px 14px; overflow-wrap: anywhere }
 .content > .warning { align-self: center; margin-top: 10px; flex: none }
@@ -278,13 +287,21 @@ dialog.terminal-dialog { width: min(552px,94vw) }
 .terminal footer small { margin-right: auto; flex: 1 }
 .compose select:has(option:checked:not([value=responses])) { max-width: 183px }
 .compose .open-terminal { white-space: nowrap }
+.cli-key { border-bottom: 1px solid var(--line); padding-bottom: 12px; margin-bottom: 12px }
 @media (max-height: 680px) {
   dialog.terminal-dialog { max-height: 96vh; padding: 20px 24px }
   .terminal { gap: 12px }
   .terminal footer { padding-top: 12px }
 }
 
-.updates, .update-candidate { display: flex; flex: none; flex-direction: column; gap: 10px; min-width: 0 }
+dialog[aria-labelledby=settings-title] { width: min(552px,94vw); gap: 12px }
+.preferences, .updates, .update-candidate { display: flex; flex: none; flex-direction: column; gap: 10px; min-width: 0 }
+.preferences { border-bottom: 1px solid var(--line) }
+.preferences .row { margin-top: 6px }
+.preferences .check + small { margin-top: -7px }
+.preferences .rail-action { height: 46px; white-space: nowrap }
+.preferences .rail-action small { margin-left: auto }
+.preferences .rail-action svg:last-child { margin-left: 0 }
 .updates { border-top: 1px solid var(--line); padding-top: 16px; overflow-wrap: anywhere }
 .updates progress { width: 100%; height: 10px; accent-color: var(--green) }
 .update-candidate .copy { margin-top: 7px; font-size: 13px; max-height: 8em; overflow: auto }

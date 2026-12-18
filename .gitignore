@@ -12,3 +12,6 @@
 *.db
 *.db-shm
 *.db-wal
+/desktop/src-tauri/codex-agent/codex
+/desktop/src-tauri/codex-agent/codex.exe
+/desktop/src-tauri/.codex-prepare-*/

@@ -40,7 +40,7 @@ try {
     await expect(button('选择项目目录')).toBeDisabled({ timeout: remaining() })
     await button('取消').click({ timeout: remaining() })
   } else if (action === 'enable' || action === 'disable') {
-    await button('运行设置').click({ timeout: remaining() })
+    await button('全局设置').click({ timeout: remaining() })
     await expect(page.getByText('此版本尚未配置更新签名。', { exact: true })).toBeVisible({ timeout: remaining() })
     await expect(button('检查更新')).toBeDisabled({ timeout: remaining() })
     await expect(button('打开发布页')).toBeEnabled({ timeout: remaining() })
