@@ -1,0 +1,155 @@
+//! Owner-initiated model discovery. Both destinations are derived from one
+//! validated URL. Pagination can supply a cursor, never a URL to follow.
+use crate::{
+    credentials::ApiKey,
+    responses::{authorize, validate_url},
+};
+use reqwest::{Url, blocking::Client, redirect, retry};
+use serde::Deserialize;
+use std::{
+    collections::BTreeSet,
+    io::Read,
+    time::{Duration, Instant},
+};
+use thousandponds_core::Protocol;
+use zeroize::Zeroizing;
+
+const MAX_MODELS: usize = 2048;
+const MAX_BYTES: usize = 4 * 1024 * 1024;
+const INVALID: &str = "供应商返回的模型列表无效，请检查协议和地址，或手动添加自定义模型";
+const NETWORK: &str = "获取模型列表失败，请检查网络、证书和供应商地址";
+const LIMIT: &str = "模型列表过大，请手动添加需要的自定义模型";
+
+/// Accept an origin, an API base (including a gateway prefix), or the
+/// protocol's full inference endpoint. Keep a custom base path intact.
+pub(crate) fn endpoints(protocol: Protocol, url: &str) -> Result<(String, String), String> {
+    let suffix = match protocol {
+        Protocol::Openai => "/responses",
+        Protocol::OpenaiChat => "/chat/completions",
+        Protocol::Claude => "/messages",
+    };
+    let canonical = validate_url(url)?;
+    let parsed = Url::parse(&canonical).map_err(|_| INVALID)?;
+    let path = parsed.path().trim_end_matches('/');
+    let base = canonical.trim_end_matches('/');
+    let base = if path.is_empty() {
+        format!("{base}/v1")
+    } else if path.ends_with(suffix) {
+        base[..base.len() - suffix.len()].to_owned()
+    } else if ["/responses", "/messages", "/chat/completions", "/models"]
+        .iter()
+        .any(|known| path.ends_with(known))
+    {
+        return Err("请求端点与协议不匹配，请填写 API 基础地址或相应的完整请求端点".into());
+    } else {
+        base.to_owned()
+    };
+    Ok((
+        validate_url(&format!("{base}{suffix}"))?,
+        validate_url(&format!("{base}/models"))?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct Page {
+    data: Vec<Model>,
+    error: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    has_more: bool,
+    last_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Model {
+    id: String,
+}
+
+fn valid_id(id: &str, key: &ApiKey) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= 128
+        && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !id.contains(key.expose())
+}
+
+pub(crate) fn fetch(protocol: Protocol, url: &str, key: &ApiKey) -> Result<Vec<String>, String> {
+    let (inference, models) = endpoints(protocol, url)?;
+    if [url, &inference, &models]
+        .iter()
+        .any(|s| s.contains(key.expose()))
+    {
+        return Err("供应商地址不能包含凭证".into());
+    }
+    pages(protocol, Url::parse(&models).map_err(|_| INVALID)?, key)
+}
+
+fn pages(protocol: Protocol, endpoint: Url, key: &ApiKey) -> Result<Vec<String>, String> {
+    let client = Client::builder()
+        .https_only(!cfg!(test))
+        .redirect(redirect::Policy::none())
+        .retry(retry::never())
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|_| NETWORK)?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut remaining = MAX_BYTES;
+    let mut models = BTreeSet::new();
+    let mut cursors = BTreeSet::new();
+    let mut url = endpoint;
+    if protocol == Protocol::Claude {
+        url.query_pairs_mut().append_pair("limit", "100");
+    }
+    let first = url.clone();
+    for _ in 0..32 {
+        let timeout = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(NETWORK)?;
+        let response = authorize(client.get(url), protocol, key)
+            .map_err(|_| INVALID)?
+            .timeout(timeout)
+            .send()
+            .map_err(|_| NETWORK)?;
+        match response.status().as_u16() {
+            200 => (),
+            300..=399 => return Err("供应商返回重定向，请填写最终服务地址".into()),
+            401 | 403 => return Err("供应商拒绝授权，请检查 API Key 和模型列表权限".into()),
+            429 => return Err("供应商请求受限，请稍后重试".into()),
+            _ => return Err("无法获取模型列表，请检查协议和地址，或手动添加自定义模型".into()),
+        }
+        let mut bytes = Zeroizing::new(Vec::new());
+        response
+            .take((remaining + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| NETWORK)?;
+        remaining = remaining.checked_sub(bytes.len()).ok_or(LIMIT)?;
+        let page: Page = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+        if page.error.is_some() {
+            return Err(INVALID.into());
+        }
+        for model in page.data {
+            if !valid_id(&model.id, key) {
+                return Err(INVALID.into());
+            }
+            models.insert(model.id);
+            if models.len() > MAX_MODELS {
+                return Err(LIMIT.into());
+            }
+        }
+        if !page.has_more {
+            return Ok(models.into_iter().collect());
+        }
+        let cursor = page.last_id.ok_or(INVALID)?;
+        if protocol != Protocol::Claude
+            || !valid_id(&cursor, key)
+            || !cursors.insert(cursor.clone())
+        {
+            return Err(INVALID.into());
+        }
+        url = first.clone();
+        url.query_pairs_mut().append_pair("after_id", &cursor);
+    }
+    Err(LIMIT.into())
+}
+
+#[cfg(test)]
+mod tests;

@@ -59,7 +59,7 @@ pub(crate) fn subordinate(db: &Connection, actor: &Task, target: &str) -> Result
     assistant(db, target)
 }
 
-fn idle(db: &Connection, id: &str) -> Result<()> {
+pub(crate) fn idle(db: &Connection, id: &str) -> Result<()> {
     let busy: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM unfinished WHERE assistant_id=?1)",
         [id],
@@ -87,7 +87,7 @@ pub(crate) fn archive(db: &Connection, target: &Assistant, by_assistant: bool) -
     Ok(())
 }
 
-fn valid_endpoint(value: &str) -> bool {
+pub(crate) fn valid_endpoint(value: &str) -> bool {
     value.len() <= 2048
         && value.starts_with("https://")
         && !value.starts_with("https:///")
@@ -112,7 +112,7 @@ impl Store {
         name: &str,
         deletable: bool,
     ) -> Result<Assistant> {
-        self.write(|db| create(db, parent_id, name, deletable, false))
+        self.create_with_provider(parent_id, name, deletable, None, None, false)
     }
 
     pub fn set_deletable(&self, id: &str, deletable: bool) -> Result<()> {
@@ -196,13 +196,21 @@ impl Store {
     // An unbound version cannot become active again. Keychain removal is safe
     // outside the transaction, and a failed removal remains visible on restart.
     pub fn unbound_credentials(&self) -> Result<Vec<String>> {
-        list(
-            &self.connect()?,
+        let db = self.connect()?;
+        let mut keys = list(
+            &db,
             "SELECT credential_ref FROM services WHERE credential_ref IS NOT NULL
             AND id NOT IN (SELECT id FROM bound_services) ORDER BY rowid",
             [],
             |r| r.get(0),
-        )
+        )?;
+        keys.extend(list(
+            &db,
+            "SELECT credential_ref FROM retired_provider_keys",
+            [],
+            |r| r.get::<_, String>(0),
+        )?);
+        Ok(keys)
     }
 
     pub fn forget_credential(&self, credential_ref: &str) -> Result<()> {
@@ -212,7 +220,11 @@ impl Store {
                 AND id NOT IN (SELECT id FROM bound_services)",
                 [credential_ref],
             )?;
-            require(changed == 1, "凭证引用仍在使用或已移除")
+            let removed = db.execute(
+                "DELETE FROM retired_provider_keys WHERE credential_ref=?1",
+                [credential_ref],
+            )?;
+            require(changed + removed == 1, "凭证引用仍在使用或已移除")
         })
     }
 }

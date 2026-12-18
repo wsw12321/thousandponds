@@ -205,7 +205,7 @@ impl Store {
         require(
             matches!(
                 (kind, detail),
-                ("model", "正在请求 Responses 服务") | ("cli", "正在调用本机工具")
+                ("model", "正在请求模型服务") | ("cli", "正在调用本机工具")
             ),
             "不允许记录此事件",
         )?;

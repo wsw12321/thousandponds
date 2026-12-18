@@ -28,6 +28,7 @@ macro_rules! text_enum {
     };
 }
 
+text_enum!(Protocol { Openai => "openai", OpenaiChat => "openai_chat", Claude => "claude" });
 text_enum!(Backend { Responses => "responses", Codex => "codex", Claude => "claude", Opencode => "opencode" });
 text_enum!(Status { Queued => "queued", Running => "running", Waiting => "waiting", Succeeded => "succeeded", Failed => "failed", Cancelled => "cancelled", Interrupted => "interrupted" });
 text_enum!(MemoryState { Pending => "pending", Retained => "retained", Retired => "retired" });
@@ -48,7 +49,31 @@ pub struct Assistant {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct Provider {
+    pub id: String,
+    pub name: String,
+    pub protocol: Protocol,
+    pub url: String,
+    pub models: Vec<String>,
+    pub custom_models: Vec<String>,
+    pub default_model: String,
+    pub is_default: bool,
+}
+
+impl Provider {
+    pub fn has_model(&self, model: &str) -> bool {
+        self.models
+            .iter()
+            .chain(&self.custom_models)
+            .any(|m| m == model)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Service {
+    pub provider_id: Option<String>,
+    pub protocol: Protocol,
     pub id: String,
     pub root_id: String,
     pub url: String,
@@ -110,6 +135,7 @@ pub struct Event {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Snapshot {
+    pub providers: Vec<Provider>,
     pub assistants: Vec<Assistant>,
     pub services: Vec<Service>,
     pub sessions: Vec<Session>,
@@ -123,6 +149,11 @@ pub struct Snapshot {
 pub struct Lease {
     pub task: Task,
     pub(crate) token: String,
+}
+
+pub struct RuntimeProvider {
+    pub provider: Provider,
+    pub credential_ref: String,
 }
 
 pub struct RuntimeService {

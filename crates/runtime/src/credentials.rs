@@ -1,6 +1,7 @@
-//! The host supplies a new key for each service version. Only the opaque
-//! reference enters SQLite, including when several assistants share a version.
+//! The host binds a vault entry to an endpoint and a model (legacy) or an
+//! approved provider catalog. Only opaque credential references enter SQLite.
 use crate::responses::validate_service;
+use thousandponds_core::{Provider, RuntimeService, Store};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -53,6 +54,58 @@ pub trait Vault: Send + Sync {
     fn delete(&self, credential_ref: &str) -> Result<(), String>;
 }
 
+// Bind the key to the whole approved model set without exceeding the Windows
+// credential size limit. Changing the display name or default needs no new key.
+pub(crate) fn provider_scope(p: &Provider) -> String {
+    use aws_lc_rs::digest::{Context, SHA256};
+    use std::fmt::Write;
+    let mut hash = Context::new(&SHA256);
+    let mut models: Vec<_> = p
+        .models
+        .iter()
+        .chain(&p.custom_models)
+        .map(String::as_str)
+        .collect();
+    models.sort_unstable();
+    for value in [p.id.as_str(), p.protocol.as_str()]
+        .into_iter()
+        .chain(models)
+    {
+        hash.update(value.as_bytes());
+        hash.update(&[0]);
+    }
+    let mut scope = String::from("provider-v1-");
+    for b in hash.finish().as_ref() {
+        write!(&mut scope, "{b:02x}").unwrap();
+    }
+    scope
+}
+
+pub(crate) fn service_key(
+    store: &Store,
+    vault: &dyn Vault,
+    bound: &RuntimeService,
+) -> Result<ApiKey, String> {
+    let service = &bound.service;
+    let Some(id) = &service.provider_id else {
+        return vault.read(&bound.credential_ref, &service.url, &service.model);
+    };
+    let current = store.runtime_provider(id).map_err(|_| INVALID)?;
+    let p = current.provider;
+    if bound.credential_ref != current.credential_ref
+        || p.url != service.url
+        || p.protocol != service.protocol
+        || !p.has_model(&service.model)
+    {
+        return Err(INVALID.into());
+    }
+    let mut key = vault.read(&bound.credential_ref, &p.url, &provider_scope(&p))?;
+    // Narrow this worker's copy to the selected model for the transport.
+    key.destination = Some((service.url.clone(), service.model.clone()));
+    key.check_destination(&service.url, &service.model)?;
+    Ok(key)
+}
+
 pub struct Keychain;
 
 fn check_reference(reference: &str) -> Result<(), String> {
@@ -93,7 +146,14 @@ fn unseal(bytes: &[u8], url: &str, model: &str) -> Result<ApiKey, String> {
 
 impl Vault for Keychain {
     fn supported(&self) -> bool {
-        cfg!(any(target_os = "macos", windows))
+        #[cfg(target_os = "linux")]
+        {
+            platform::supported()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            cfg!(any(target_os = "macos", windows))
+        }
     }
 
     fn save(&self, url: &str, model: &str, key: ApiKey) -> Result<String, String> {
@@ -221,7 +281,11 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(target_os = "linux")]
+#[path = "credentials/linux.rs"]
+mod platform;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod platform {
     use super::UNAVAILABLE;
 
@@ -268,6 +332,42 @@ mod tests {
     }
 
     #[test]
+    fn provider_credentials_are_bound_to_identity_protocol_and_approved_models() {
+        use thousandponds_core::Protocol;
+        let mut provider = Provider {
+            id: Uuid::new_v4().to_string(),
+            name: "供应商".into(),
+            protocol: Protocol::Openai,
+            url: URL.into(),
+            models: vec!["a".into(), "b".into()],
+            custom_models: vec!["c".into()],
+            default_model: "a".into(),
+            is_default: true,
+        };
+        let key = ApiKey::new(SECRET.into()).unwrap();
+        let bytes = seal(URL, &provider_scope(&provider), &key).unwrap();
+        provider.models.reverse();
+        provider.default_model = "c".into();
+        assert!(unseal(&bytes, URL, &provider_scope(&provider)).is_ok());
+        for modified in [
+            Provider {
+                id: Uuid::new_v4().to_string(),
+                ..provider.clone()
+            },
+            Provider {
+                protocol: Protocol::Claude,
+                ..provider.clone()
+            },
+            Provider {
+                custom_models: vec!["untrusted".into()],
+                ..provider.clone()
+            },
+        ] {
+            assert!(unseal(&bytes, URL, &provider_scope(&modified)).is_err());
+        }
+    }
+
+    #[test]
     fn invalid_secrets_and_references_fail_without_reflection() {
         for s in ["", "a b", "a\rb", "a\nb", "a\0b", "密钥", &"a".repeat(4097)] {
             assert!(ApiKey::new(s.into()).is_err());
@@ -309,6 +409,10 @@ mod tests {
     #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
     fn unsupported_platform_never_uses_a_plaintext_or_mock_fallback() {
+        #[cfg(target_os = "linux")]
+        if platform::supported() {
+            return;
+        }
         assert!(!Keychain.supported());
         let key = ApiKey::new(SECRET.into()).unwrap();
         assert_eq!(Keychain.save(URL, "model", key).unwrap_err(), UNAVAILABLE);

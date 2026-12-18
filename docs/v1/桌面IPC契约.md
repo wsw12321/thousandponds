@@ -4,6 +4,10 @@
 
 ```ts
 type ID = string
+type Protocol = 'openai' | 'openai_chat' | 'claude'
+type Provider = {id: ID, protocol: Protocol, name: string, url: string, models: string[],
+                 customModels: string[], defaultModel: string, isDefault: boolean}
+type Binding = {providerId: ID, model: string, allowDelegation: boolean}
 type Cli = 'codex' | 'claude' | 'opencode'
 type UpdateChannel = 'stable' | 'preview'
 type UpdateStatus = {
@@ -21,7 +25,11 @@ type Request =
   | { op: 'install_update', channel: UpdateChannel, version: string, authorized: true }
   | { op: 'snapshot' }
   | { op: 'open_interactive', backend: Cli, mode: 'login'|'api', authorized: true } // 仅原生主窗口
-  | { op: 'create_assistant', parentId: ID|null, name: string, deletable: boolean }
+  | ({ op: 'create_assistant', parentId: ID|null, name: string, deletable: boolean } & Partial<Binding>)
+  | { op: 'fetch_models', id: ID|null, protocol: Protocol, url: string, apiKey: string }
+  | ({ op: 'save_provider', id: ID|null, apiKey: string } & Omit<Provider,'id'>)
+  | { op: 'set_default_provider'|'delete_provider', id: ID }
+  | ({ op: 'bind_provider', assistantId: ID } & Binding)
   | { op: 'set_deletable', id: ID, deletable: boolean }
   | { op: 'delete_assistant', id: ID }
   | { op: 'configure', assistantId: ID, url: string, model: string, apiKey: string, allowDelegation: boolean }
@@ -36,14 +44,16 @@ type Request =
   | { op: 'set_autostart', enabled: boolean }
 
 type Reply =
+  | { ok: true, models: string[] } // 仅 fetch_models
   | { ok: true, update: UpdateStatus }
   | { ok: true, snapshot: Snapshot } // 仅 snapshot
   | { ok: true, id: ID|null }        // 写操作返回新建 ID，其他 null
   | { ok: false, error: string }     // 可读中文。IPC 连接中断也可能 reject，不自动补发写操作
 
 type Snapshot = {
+  providers: Provider[]
   assistants: {id: ID, rootId: ID, parentId: ID|null, creatorId: ID|null, name: string, deletable: boolean, serviceId: ID|null, createdAt: number, deletedAt: number|null}[]
-  services: {id: ID, rootId: ID, url: string, model: string, allowDelegation: boolean, configured: boolean, createdAt: number}[]
+  services: {id: ID, providerId: ID|null, protocol: Protocol, rootId: ID, url: string, model: string, allowDelegation: boolean, configured: boolean, createdAt: number}[]
   sessions: {id: ID, assistantId: ID, serviceId: ID, createdAt: number}[]
   tasks: {id: ID, rootId: ID, assistantId: ID, initiatorId: ID|null, parentId: ID|null, sessionId: ID|null, serviceId: ID|null, backend: 'responses'|Cli, prompt: string, status: 'queued'|'running'|'waiting'|'succeeded'|'failed'|'cancelled'|'interrupted', result: string|null, createdAt: number, updatedAt: number}[]
   memories: {id: ID, assistantId: ID, taskId: ID|null, body: string, state: 'pending'|'retained'|'retired', createdAt: number, confirmedAt: number|null}[]
@@ -60,6 +70,8 @@ type Snapshot = {
 - Windows 主窗口仅允许 WebView2 内置文档 `http://tauri.localhost/` 或其 `index.html`。Windows 原生后端返回 `cliTextSupported: false` 并拒绝 `submit_cli`，不会因此查找程序或创建任务。
 - [交互式 CLI](交互式CLI使用与验收.md)仅由本人点击启动。本次选择或更改工具、模式后均需确认。主进程仅接收上列四个字段。选目录由 Rust 调用原生对话框，WebView 不获得文件系统、终端或对话框插件权限。返回 `{ok:true,id:null}` 只表示启动请求已提交。取消或失败返回非敏感提示，不自动重试。目录、服务、密钥、模型、开发内容和结果不经此 IPC，也不产生数据库事件。
 - 初始化、写后及窗口恢复刷新 snapshot。可见时串行轮询，防止旧结果覆盖新状态。时间戳 Unix 毫秒。数组顺序、字段意义见[核心接口契约](核心接口契约.md)。已删除助手保留历史身份。历史会话不可跨助手或版本继续。
-- 创建助手返回助手 ID，configure 返回服务 ID，submit / submit_cli 返回任务 ID，add_memory 返回记忆 ID。通过返回的任务 ID 查 sessionId。Responses 确认时一并提交用户审阅过的 serviceId，入队事务内再次核验绑定；若此时已切换服务则要求重新确认。服务切换显式选择同水系的活动绑定版本。切换后旧版本无人使用才由 Rust 回收钥匙串引用。
+- `fetch_models` 仅在用户点击时发起 GET 请求，成功返回去重后的模型 ID。新建时 `id: null`，编辑时传已有供应商 ID。仅当协议和标准化后的端点都不变时，才可传空密钥复用该供应商的凭证。保存前由后端检查默认模型在列表中、所有在用模型仍可选。快照不含密钥和凭证引用。
+- `save_provider` 返回供应商 ID。创建助手省略供应商或模型时使用相应默认值，下级管理权限默认关闭。修改全局默认值不影响已有绑定。`bind_provider` 在同水系内按供应商、模型和授权复用活动版本。更换地址、协议或密钥时轮换所有受影响的服务版本。
+- 创建助手返回助手 ID，兼容旧版的 configure 返回服务 ID，submit / submit_cli 返回任务 ID，add_memory 返回记忆 ID。通过返回的任务 ID 查 sessionId。供应商请求确认时一并提交用户审阅过的 serviceId，入队事务内再次核验绑定；若此时已切换服务则要求重新确认。服务切换显式选择同水系的活动绑定版本。旧配置中无人使用的版本会回收凭证。全局供应商凭证则在删除或轮换后回收。
 - 登录启动默认不主动注册，需用户切换。关窗隐藏，托盘/再次启动恢复，明确退出终止进程。UI 只显示 worker 实际状态，不声称连续在线时长。
-- 仅 configure 和 submit_cli 接收 apiKey，输入使用 password，不记录日志或浏览器持久化，提交后清空。submit_cli 的用户输入仅限逐次同意的文本。调用前说明工具还可能附带内置指令、临时目录等运行信息，固定工具及参数和新建空临时目录，禁止自动调用、重试和复用 Responses 凭证/记忆/历史。提交后任务含此次 prompt，须在确认前提示可能计费和本地留存。取消/领取均消耗一次性授权，重启不重发。
+- fetch_models、save_provider、旧版 configure 和 submit_cli 接收 apiKey，输入使用 password，不记录日志或浏览器持久化。获取模型后密钥暂留在同一密码框，保存时清空。submit_cli 的用户输入仅限逐次同意的文本。调用前说明工具还可能附带内置指令、临时目录等运行信息，固定工具及参数和新建空临时目录，禁止自动调用、重试和复用供应商凭证/记忆/历史。提交后任务含此次 prompt，须在确认前提示可能计费和本地留存。取消/领取均消耗一次性授权，重启不重发。

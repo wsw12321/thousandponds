@@ -1,7 +1,7 @@
 //! Local queue runner. The desktop host holds the single-instance lock for its lifetime.
 use crate::{
     cli::CliGrants,
-    credentials::{ApiKey, Vault},
+    credentials::{ApiKey, Vault, service_key},
     responses::{self, Turn, TurnError},
 };
 use serde_json::{Value, json};
@@ -259,13 +259,7 @@ impl State {
             .as_deref()
             .ok_or_else(|| TurnError::Failed("助手未配置模型服务".into()))?;
         let bound = self.store.runtime_service(service_id).map_err(storage)?;
-        let key = self
-            .vault
-            .read(
-                &bound.credential_ref,
-                &bound.service.url,
-                &bound.service.model,
-            )
+        let key = service_key(&self.store, self.vault.as_ref(), &bound)
             .map_err(|_| TurnError::Failed("无法读取此模型服务的凭证，请检查系统凭证库".into()))?;
         // A slot stays occupied across short tool calls but never while a child runs.
         for _ in 0..=MAX_ROUNDS {
@@ -283,7 +277,7 @@ impl State {
             }
             let input = request_input(ctx, &lease.task.assistant_id);
             self.store
-                .record(lease, "model", "正在请求 Responses 服务")
+                .record(lease, "model", "正在请求模型服务")
                 .map_err(storage)?;
             self.check(lease)?;
             let turn = self.runtime.turn(&bound.service, &key, &input)?;

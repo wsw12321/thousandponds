@@ -12,7 +12,7 @@ import {
   SquareTerminal,
   Waves,
 } from 'lucide-react'
-import { type Assistant, type ID, type Task, clients, dateTime, shortId, unfinished } from './ipc'
+import { type Assistant, type ID, type Task, clients, dateTime, protocols, shortId, unfinished } from './ipc'
 import { useApp } from './state'
 import { Avatar, Jump, Status } from './shared'
 
@@ -114,8 +114,8 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                     : service
                       ? '同一会话可继续追问。已保留的相关记忆可跨会话使用。'
                       : snapshot.cliTextSupported
-                        ? '配置 Responses 服务，或在下方选择单次文本任务。'
-                        : '配置 Responses 服务即可发送任务。要操作项目，请从侧栏打开交互式 CLI。'}
+                        ? '配置模型服务，或在下方选择单次文本任务。'
+                        : '配置模型服务即可发送任务。要操作项目，请从侧栏打开交互式 CLI。'}
                 </p>
                 {!cli && !service && (
                   <button className="outline" onClick={openService}>
@@ -163,7 +163,9 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                 value={backend}
                 onChange={(e) => choose(e.target.value as Task['backend'])}
               >
-                <option value="responses">Responses</option>
+                <option value="responses">
+                  {service ? (service.providerId ? protocols[service.protocol] : 'Responses') : '模型服务'}
+                </option>
                 {snapshot.cliTextSupported && Object.entries(clients).map(([key, client]) => (
                   <option key={key} value={key}>
                     {client.name} · 单次文本

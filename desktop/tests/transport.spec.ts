@@ -4,6 +4,7 @@ import { connect } from './fixture'
 
 function sample(): Snapshot {
   return {
+    providers: [],
     assistants: [
       {
         id: 'assistant',
@@ -20,6 +21,8 @@ function sample(): Snapshot {
     services: [
       {
         id: 'v1',
+        providerId: null,
+        protocol: 'openai',
         rootId: 'assistant',
         url: 'https://example.invalid/v1/responses',
         model: 'sample',
@@ -54,18 +57,62 @@ test('IPC 回执丢失时不回显秘密、不自动重试', async ({ page }) =>
     changes++
     throw new Error(marker)
   })
-  await page.locator('.tree-link').click()
-  await page.getByLabel('模型服务', { exact: true }).click()
+  await page.getByRole('button', { name: '供应商设置' }).click()
+  await page.getByRole('button', { name: '添加供应商' }).click()
   const dialog = page.getByRole('dialog')
-  await dialog.getByLabel('服务操作').selectOption('new')
-  const input = dialog.getByLabel('新 API Key')
+  await dialog.getByLabel('协议').selectOption('openai_chat')
+  await dialog.getByLabel('供应商名称').fill('测试')
+  await dialog.getByLabel('服务 URL').fill('https://example.invalid/v1')
+  await dialog.getByLabel('自定义模型').fill('example')
+  await dialog.getByLabel('默认模型').selectOption('example')
+  const input = dialog.getByLabel('API Key')
   await input.fill(marker)
-  await dialog.getByText('保存并绑定').click()
+  await dialog.getByText('保存供应商').click()
   await expect(dialog.getByRole('alert')).toContainText('未收到操作回执')
   await expect(dialog).not.toContainText(marker)
   await expect(input).toHaveValue('')
   await page.evaluate(() => window.dispatchEvent(new Event('focus')))
   await expect.poll(() => changes).toBe(1)
+})
+
+test('获取模型时锁定目标，切换地址或协议后清空旧密钥和获取结果', async ({ page }) => {
+  const requests: Command[] = []
+  let complete!: () => void
+  const pending = new Promise<void>((resolve) => { complete = resolve })
+  await connect(page, async (request) => {
+    if (request.op === 'snapshot') return { ok: true, snapshot: sample() }
+    requests.push(request)
+    await pending
+    return { ok: true, models: ['one', 'two'] }
+  })
+  await page.getByRole('button', { name: '供应商设置' }).click()
+  await page.getByRole('button', { name: '添加供应商' }).click()
+  const dialog = page.getByRole('dialog')
+  const protocol = dialog.getByLabel('协议')
+  const url = dialog.getByLabel('服务 URL')
+  const key = dialog.getByLabel('API Key')
+  const models = dialog.getByLabel('默认模型')
+  const marker = 'fixture-key'
+  await protocol.selectOption('claude')
+  await url.fill('https://example.invalid/v1')
+  await key.fill(marker)
+  await dialog.getByRole('button', { name: '获取模型' }).click()
+  await expect(key).toBeDisabled()
+  await expect(protocol).toBeDisabled()
+  await expect(url).toBeDisabled()
+  await expect(dialog.getByRole('button', { name: '保存供应商' })).toBeDisabled()
+  complete()
+  await expect(models.locator('option')).toHaveText(['one', 'two'])
+  await url.fill('https://another.invalid/v1')
+  await expect(key).toHaveValue('')
+  await expect(models).toBeDisabled()
+  await key.fill(marker)
+  await protocol.selectOption('openai')
+  await expect(key).toHaveValue('')
+  await expect(dialog.getByRole('button', { name: '获取模型' })).toBeDisabled()
+  expect(requests).toEqual([{
+    op: 'fetch_models', id: null, protocol: 'claude', url: 'https://example.invalid/v1', apiKey: marker,
+  }])
 })
 
 test('用户确认期间更换服务会阻止发送', async ({ page }) => {
