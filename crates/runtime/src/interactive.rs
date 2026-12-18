@@ -6,7 +6,6 @@ use std::{
     ffi::OsString,
     fs,
     io::IsTerminal,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -17,10 +16,25 @@ mod claude;
 mod codex;
 mod guard;
 mod opencode;
+#[cfg(unix)]
 mod terminal;
-#[cfg(test)]
+#[cfg(windows)]
+#[path = "interactive/windows_terminal.rs"]
+mod terminal;
+#[cfg(windows)]
+mod windows_environment;
+#[cfg(windows)]
+mod windows_policy;
+#[cfg(windows)]
+use crate::windows_storage::directory;
+#[cfg(windows)]
+use windows_environment::environment;
+#[cfg(windows)]
+pub use windows_environment::windows_helper_environment;
+#[cfg(all(test, unix))]
 mod tests;
 
+#[cfg(unix)]
 const BAD_DIR: &str = "请选择本人拥有、非公开可写的本机项目目录。";
 const BAD_REQUEST: &str = "请明确选择交互工具、连接方式与工作目录。";
 const BAD_PROFILE: &str = "无法建立本次私有配置，已停止。";
@@ -54,7 +68,9 @@ fn safe_text(name: &str) -> bool {
     })
 }
 
+#[cfg(unix)]
 fn directory(dir: &Path) -> Result<(PathBuf, (u64, u64)), String> {
+    use std::os::unix::fs::MetadataExt;
     if !dir.is_absolute() || !dir.to_str().is_some_and(safe_text) {
         return Err(BAD_DIR.into());
     }
@@ -106,6 +122,9 @@ pub fn check(backend: &str, mode: &str, dir: &Path) -> Result<(), String> {
 
 fn profile() -> Result<tempfile::TempDir, String> {
     // Do not allow a caller's TMPDIR to put API state inside a repository.
+    #[cfg(windows)]
+    let root = crate::windows_storage::private_temp()?;
+    #[cfg(unix)]
     let root = tempfile::Builder::new()
         .prefix("thousandponds-tui-")
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
@@ -117,6 +136,7 @@ fn profile() -> Result<tempfile::TempDir, String> {
     Ok(root)
 }
 
+#[cfg(unix)]
 fn local_path(value: &Path) -> bool {
     value.is_absolute()
         && value.to_str().is_some_and(safe_text)
@@ -127,6 +147,7 @@ fn local_path(value: &Path) -> bool {
 
 // Copy only terminal conventions and native profile locations. Do not forward the
 // desktop environment wholesale, especially provider secrets, proxy or preload flags.
+#[cfg(unix)]
 fn environment(
     cmd: &mut Command,
     root: Option<&Path>,
@@ -240,7 +261,11 @@ impl Launch {
         if directory(&self.dir)? != (self.dir.clone(), self.identity) {
             return Err("项目目录已变化，请重新选择。".into());
         }
+        #[cfg(unix)]
         cli::verify_native(&self.executable, self.backend).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let _verified_files =
+            cli::verify_native(&self.executable, self.backend).map_err(|e| e.to_string())?;
         tty.run(
             cmd,
             self.backend,
@@ -309,6 +334,10 @@ impl Launch {
 /// Entry point for the terminal child, before Tauri, single-instance, database or worker setup.
 /// Only non-secret tool/mode/path arguments are accepted. Never accept piped confirmations.
 pub fn terminal_main(args: Vec<OsString>) -> i32 {
+    #[cfg(windows)]
+    if terminal::allocate_console().is_err() {
+        return 2;
+    }
     if !std::io::stdin().is_terminal()
         || !std::io::stdout().is_terminal()
         || !std::io::stderr().is_terminal()

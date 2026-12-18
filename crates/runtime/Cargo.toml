@@ -18,9 +18,9 @@ tempfile = "3.27.0"
 getrandom = "0.4.4"
 aws-lc-rs = { version = "1.20.0", default-features = false }
 zeroize = "1.9.2"
-toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 
 [target.'cfg(unix)'.dependencies]
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 libc = "0.2"
 signal-hook = "0.3.18"
 
@@ -48,4 +48,5 @@ core-foundation = "0.10.1"
 core-foundation-sys = "0.8.7"
 
 [dev-dependencies]
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }

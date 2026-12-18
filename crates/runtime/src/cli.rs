@@ -287,3 +287,8 @@ pub(crate) fn verified_native(backend: Backend) -> Result<PathBuf> {
 pub(crate) fn verify_native(path: &Path, backend: Backend) -> Result<()> {
     command::verify(path, backend)
 }
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{verified_native, verify_native};

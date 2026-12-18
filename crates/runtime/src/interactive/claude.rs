@@ -2,7 +2,6 @@
 //! checks the model and owns the private profile and Messages relay.
 use super::Api;
 use std::{
-    io,
     net::{Ipv4Addr, SocketAddrV4},
     path::Path,
     process::Command,
@@ -11,8 +10,9 @@ use std::{
 // A custom base URL prevents Claude Code fetching server-managed settings.
 // The launcher also requires the user's explicit non-managed confirmation.
 // Never open a policy file or treat an unreadable or dangling one as absent.
+#[cfg(any(unix, test))]
 fn absent(path: &Path) -> bool {
-    matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -75,7 +75,11 @@ fn unmanaged() -> bool {
     {
         absent(Path::new("/etc/claude-code"))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        super::windows_policy::claude()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     false
 }
 
@@ -164,15 +168,14 @@ mod tests {
 
     #[test]
     fn api_sessions_keep_their_own_config_and_credential_out_of_arguments() {
-        for (root, token) in [
-            ("/private/first user", "first"),
-            ("/private/第二次", "second"),
-        ] {
+        let temp = tempfile::tempdir().unwrap();
+        for (name, token) in [("first user", "first"), ("第二次", "second")] {
+            let root = temp.path().join(name);
             let mut cmd = Command::new("claude");
             cmd.env_clear();
             let api = Api {
                 token,
-                ..fixture(Path::new(root))
+                ..fixture(&root)
             };
             configure_api(&mut cmd, &api).unwrap();
             let env: HashMap<_, _> = cmd.get_envs().map(|(k, v)| (k, v.unwrap())).collect();
@@ -206,7 +209,8 @@ mod tests {
 
     #[test]
     fn reject_non_relay_or_missing_auth_before_setting_the_endpoint() {
-        let mut api = fixture(Path::new("/private/session"));
+        let temp = tempfile::tempdir().unwrap();
+        let mut api = fixture(temp.path());
         for origin in [
             "http://localhost:1234",
             "http://127.0.0.1:0",

@@ -17,6 +17,11 @@ pub(super) fn configure(
     if has_forced_preferences() {
         return Err(POLICY_ERROR.into());
     }
+    #[cfg(windows)]
+    if !super::windows_policy::codex() {
+        return Err(POLICY_ERROR.into());
+    }
+    #[cfg(not(windows))]
     check_policy_files(Path::new("/etc/codex"))?;
     check_project(dir)?;
     configure_api(cmd, dir, api)
@@ -30,6 +35,7 @@ fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
+#[cfg(any(not(windows), test))]
 fn check_policy_files(system: &Path) -> Result<(), String> {
     // Codex resolves required providers and credential stores *before* session
     // flags. Never attempt to override or disable an administrator's policy.
@@ -92,7 +98,11 @@ fn check_project(dir: &Path) -> Result<(), String> {
         }
     }
     for ancestor in dir.ancestors() {
-        if exists(&ancestor.join(".codex/config.toml")).map_err(|_| PROJECT_ERROR)? {
+        #[cfg(windows)]
+        let clear = super::windows_policy::files_absent(ancestor, &[".codex"], &["config.toml"]);
+        #[cfg(not(windows))]
+        let clear = !exists(&ancestor.join(".codex/config.toml")).map_err(|_| PROJECT_ERROR)?;
+        if !clear {
             return Err(PROJECT_ERROR.into());
         }
         if ancestor == root {
@@ -100,6 +110,35 @@ fn check_project(dir: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn windows_shell_env(root: &Path) -> Result<String, String> {
+    use windows_sys::Win32::UI::Shell::FOLDERID_Windows;
+    let windows = crate::windows_storage::known_folder(&FOLDERID_Windows)?;
+    let path = super::windows_environment::system_path()?;
+    // Match the launcher's disposable home. Native shell tools need the
+    // system directory, but must not inherit Codex's relay credential or a
+    // user's profile paths. Serialize each value separately for TOML.
+    let mut entries = Vec::new();
+    for (key, value) in [
+        ("HOME", root.join("home")),
+        ("USERPROFILE", root.join("home")),
+        ("APPDATA", root.join("config")),
+        ("LOCALAPPDATA", root.join("data")),
+        ("TMP", root.join("tmp")),
+        ("TEMP", root.join("tmp")),
+        ("SystemRoot", windows.clone()),
+        ("WINDIR", windows),
+        ("PATH", path.into()),
+    ] {
+        let value = serde_json::to_string(&value).map_err(|_| "Codex 临时目录路径无法编码。")?;
+        entries.push(format!("{key}={value}"));
+    }
+    Ok(format!(
+        "shell_environment_policy.set={{{}}}",
+        entries.join(",")
+    ))
 }
 
 fn configure_api(cmd: &mut Command, dir: &Path, api: &Api<'_>) -> Result<(), String> {
@@ -120,14 +159,19 @@ fn configure_api(cmd: &mut Command, dir: &Path, api: &Api<'_>) -> Result<(), Str
     }
     // Dynamic TOML string values must be quoted independently of argv. Only a
     // disposable loopback token is given to Codex, never the provider secret.
-    let path = |name: &str| {
-        serde_json::to_string(&api.root.join(name)).map_err(|_| "Codex 临时目录路径无法编码。")
+    #[cfg(windows)]
+    let shell_env = windows_shell_env(api.root)?;
+    #[cfg(not(windows))]
+    let shell_env = {
+        let path = |name: &str| {
+            serde_json::to_string(&api.root.join(name)).map_err(|_| "Codex 临时目录路径无法编码。")
+        };
+        format!(
+            r#"shell_environment_policy.set={{HOME={},TMPDIR={},PATH="/usr/bin:/bin"}}"#,
+            path("home")?,
+            path("tmp")?
+        )
     };
-    let shell_env = format!(
-        r#"shell_environment_policy.set={{HOME={},TMPDIR={},PATH="/usr/bin:/bin"}}"#,
-        path("home")?,
-        path("tmp")?
-    );
     cmd.env("CODEX_HOME", api.root.join("config"))
         .env("PONDS_RELAY_TOKEN", api.token)
         .args(["--no-daemon", "--strict-config", "--cd"])
@@ -193,7 +237,14 @@ fn configure_api(cmd: &mut Command, dir: &Path, api: &Api<'_>) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{ffi::OsStr, os::unix::fs::symlink};
+    use std::ffi::OsStr;
+
+    fn policy_marker(path: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("missing", path).unwrap();
+        #[cfg(windows)]
+        fs::write(path, "").unwrap();
+    }
 
     fn fixture(root: &Path) -> Api<'_> {
         Api {
@@ -218,7 +269,14 @@ mod tests {
 
     #[test]
     fn api_uses_one_isolated_responses_provider_and_no_input_or_approval_bypass() {
+        #[cfg(windows)]
+        let (project, api) = (
+            Path::new(r"C:\项目 ; --demo"),
+            fixture(Path::new(r"C:\Users\用户 1\AppData\Local\临时目录")),
+        );
+        #[cfg(not(windows))]
         let project = Path::new("/项目 ; --demo");
+        #[cfg(not(windows))]
         let api = fixture(Path::new("/private/with \"quotes\""));
         let mut cmd = Command::new("codex");
         cmd.env_clear();
@@ -285,6 +343,21 @@ mod tests {
             shell["set"]["HOME"].as_str(),
             api.root.join("home").to_str()
         );
+        #[cfg(windows)]
+        {
+            for (key, name) in [
+                ("USERPROFILE", "home"),
+                ("APPDATA", "config"),
+                ("LOCALAPPDATA", "data"),
+                ("TEMP", "tmp"),
+                ("TMP", "tmp"),
+            ] {
+                assert_eq!(shell["set"][key].as_str(), api.root.join(name).to_str());
+            }
+            let path = shell["set"]["PATH"].as_str().unwrap();
+            assert!(std::env::split_paths(path).all(|p| p.is_absolute()));
+            assert!(!path.contains("/usr/bin"));
+        }
         let key = provider["env_key"].as_str().unwrap();
         assert!(shell["set"].get(key).is_none());
         let vars = cmd.get_envs().collect::<std::collections::BTreeMap<_, _>>();
@@ -333,7 +406,7 @@ mod tests {
         check_policy_files(system.path()).unwrap();
         for name in ["requirements.toml", "managed_config.toml"] {
             let managed = system.path().join(name);
-            symlink("missing", &managed).unwrap();
+            policy_marker(&managed);
             assert!(check_policy_files(system.path()).is_err());
             fs::remove_file(managed).unwrap();
         }
@@ -351,7 +424,7 @@ mod tests {
         fs::write(repo.path().join(".git"), "gitdir: ../worktree").unwrap();
         check_project(&project).unwrap();
         fs::create_dir(repo.path().join(".codex")).unwrap();
-        symlink("missing", repo.path().join(".codex/config.toml")).unwrap();
+        policy_marker(&repo.path().join(".codex/config.toml"));
         assert!(check_project(&project).is_err());
         assert!(check_project(repo.path()).is_err());
     }

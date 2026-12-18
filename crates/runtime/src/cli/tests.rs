@@ -62,11 +62,15 @@ fn refuses_unknown_binaries_bad_models_and_stale_runs() {
         assert!(!valid_model(model));
     }
     assert!(valid_model("model-x.1"));
-    let binary = root.path().join("fake");
+    let binary = root.path().join("fake.exe");
     for backend in [Codex, Claude, Opencode] {
-        assert_eq!(command::verify(&binary, backend), Err(CliError::Missing));
+        #[cfg(unix)]
+        let verify = command::verify;
+        #[cfg(windows)]
+        let verify = |p: &Path, b| verify_native(p, b).map(drop);
+        assert_eq!(verify(&binary, backend), Err(CliError::Missing));
         fs::write(&binary, b"untrusted").unwrap();
-        assert_eq!(command::verify(&binary, backend), Err(CliError::Version));
+        assert_eq!(verify(&binary, backend), Err(CliError::Version));
         fs::remove_file(&binary).unwrap();
     }
 }
