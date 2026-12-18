@@ -104,10 +104,22 @@ jobs:
               return json.loads(subprocess.check_output(args,input=pack(body) if body else None))
           
           def download(path):
-              result=subprocess.run(['gh','api','repos/'+repo+'/'+path,'-H','Accept: application/octet-stream'],
-                                    stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-              check(result.returncode==0,'GitHub attachment download '+path)
-              return result.stdout
+              args=['gh','api','repos/'+repo+'/'+path]
+              if path.startswith('releases/'):
+                  args.extend(['-H','Accept: application/octet-stream'])
+              for i in range(3):
+                  result=subprocess.run(args,capture_output=True)
+                  if result.returncode==0:
+                      return result.stdout
+                  print('Download status',re.findall(rb'HTTP [0-9]{3}',result.stderr),flush=True)
+                  time.sleep(2+i)
+              check(path.startswith('actions/') and 'GH_TOKEN' in os.environ,'GitHub attachment download '+path)
+              r=subprocess.run(['curl','--config','-','--proto','=https','--proto-redir','=https','--location',
+                                '--silent','--fail','--max-redirs','2','--max-time','180','--write-out','%{http_code}',
+                                'https://api.github.com/repos/'+repo+'/'+path],
+                               input=('header = "Authorization: Bearer '+os.environ['GH_TOKEN']+'"\n').encode(),capture_output=True)
+              check(r.returncode==0 and r.stdout[-3:]==b'200','GitHub attachment download '+str(r.stdout[-3:]))
+              return r.stdout[:-3]
           
           def obtain():
               run=api('actions/runs/50264193770')
