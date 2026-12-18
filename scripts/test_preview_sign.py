@@ -26,7 +26,7 @@ def temporary_key(root, name):
     # Known non-secret fixture password. No production key or input is accepted.
     key = root / name
     cmd = "require(process.argv[1]).run(process.argv.slice(2),'tauri',e=>{if(e)process.exit(1)})"
-    proc = subprocess.run([release.node(), "-e", cmd, TOOL / "tauri.node", "signer", "generate",
+    proc = subprocess.run([shutil.which("node"), "-e", cmd, TOOL / "tauri.node", "signer", "generate",
                            "--ci", "-p", "local-fixture-only", "-w", key],
                           cwd=root, env=release.tool_env(), stdin=subprocess.DEVNULL,
                           capture_output=True, timeout=120)
