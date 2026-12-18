@@ -763,33 +763,40 @@ fn desktop_parallel_delegation_and_queued_follow_up() {
 }
 
 #[cfg(unix)]
-#[test]
-#[ignore = "requires the packaged Codex executable"]
-fn explicit_local_codex_uses_native_discovery_when_bundle_is_missing() {
+fn with_local_codex(name: &str, verify: impl FnOnce()) {
     // Give only the child test a simulated local installation. The native
     // resolver, binary verification and actual app-server protocol all run.
     let binary = PathBuf::from(env::var_os("PONDS_CODEX_TEST_BINARY").unwrap());
     if env::var_os("PONDS_TEST_DISCOVER_LOCAL").is_none() {
         let status = std::process::Command::new(env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "agent::tests::explicit_local_codex_uses_native_discovery_when_bundle_is_missing",
-            ])
+            .args(["--ignored", "--exact", name])
             .env("PONDS_TEST_DISCOVER_LOCAL", "1")
             .env("PATH", binary.parent().unwrap())
             .status()
             .unwrap();
         assert!(status.success());
-        return;
+    } else {
+        verify();
     }
-    let (dir, store, lease) = prepare(Protocol::Openai, false);
-    store
-        .set_codex_source(thousandponds_core::CodexSource::Local)
-        .unwrap();
-    let result = run_with_binary(&dir.path().join("no-bundle"), &store, &lease, |gateway| {
-        let (socket, _) = gateway.next();
-        native::text(socket, RESULT);
-    });
-    assert_eq!(result, Ok(Some(RESULT.into())));
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires the packaged Codex executable"]
+fn explicit_local_codex_uses_native_discovery_when_bundle_is_missing() {
+    with_local_codex(
+        "agent::tests::explicit_local_codex_uses_native_discovery_when_bundle_is_missing",
+        || {
+            let (dir, store, lease) = prepare(Protocol::Openai, false);
+            store
+                .set_codex_source(thousandponds_core::CodexSource::Local)
+                .unwrap();
+            let result =
+                run_with_binary(&dir.path().join("no-bundle"), &store, &lease, |gateway| {
+                    let (socket, _) = gateway.next();
+                    native::text(socket, RESULT);
+                });
+            assert_eq!(result, Ok(Some(RESULT.into())));
+        },
+    );
 }

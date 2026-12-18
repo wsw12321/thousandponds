@@ -61,8 +61,26 @@ fn coordination_input(request: &Value) -> Value {
 #[test]
 #[ignore = "requires the packaged Codex executable"]
 fn recursive_desktop_only_runs_leaves_and_delivers_a_private_follow_up() {
+    verify_recursive_desktop("bundled");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires the packaged Codex executable"]
+fn recursive_leaves_use_the_selected_local_codex() {
+    super::with_local_codex(
+        "agent::tests::recursive::recursive_leaves_use_the_selected_local_codex",
+        || verify_recursive_desktop("local"),
+    );
+}
+
+fn verify_recursive_desktop(source: &str) {
     let (_dir, desktop, gateway, assistant, service) = desktop_fixture();
     let snapshot = || send(&desktop, json!({"op":"snapshot"}))["snapshot"].take();
+    if source == "local" {
+        send(&desktop, json!({"op":"set_codex_source","source":source}));
+    }
+    assert_eq!(snapshot()["codexSource"], source);
     send(
         &desktop,
         json!({"op":"submit","assistantId":assistant["id"],"sessionId":null,
@@ -123,6 +141,12 @@ fn recursive_desktop_only_runs_leaves_and_delivers_a_private_follow_up() {
                 let view = snapshot();
                 let target = task(&view, PAGES);
                 assert_eq!(target["status"], "running");
+                assert!(view["codexProcesses"].as_array().unwrap().iter().any(|p| {
+                    p["taskId"] == target["id"]
+                        && p["status"] == "running"
+                        && p["source"] == source
+                        && p["pid"].is_number()
+                }));
                 assert_eq!(target["initiatorId"], task(&view, CHECK)["assistantId"]);
                 assert_eq!(target["parentId"], task(&view, CHECK)["id"]);
                 assert!(target["sessionId"].is_string());
@@ -161,6 +185,23 @@ fn recursive_desktop_only_runs_leaves_and_delivers_a_private_follow_up() {
         if tasks.iter().all(|t| t["status"] == "succeeded") {
             assert_eq!(task(&view, PROMPT)["result"], RESULT);
             assert_eq!(task(&view, FOLLOW)["result"], PRIVATE);
+            // Each leaf gets exactly one attempt. Planning and joining must
+            // never start a process, regardless of the selected source.
+            let rows = view["codexProcesses"].as_array().unwrap();
+            assert_eq!(rows.len(), 4);
+            for prompt in [LAYOUT, INDEX, PAGES, FOLLOW] {
+                let leaf = task(&view, prompt);
+                assert_eq!(leaf["phase"], "leaf");
+                let row = rows.iter().find(|p| p["taskId"] == leaf["id"]).unwrap();
+                assert_eq!(row["source"], source);
+                assert_eq!(row["status"], "succeeded");
+                assert_eq!(row["exitCode"], 0);
+                assert!(row["pid"].is_number() && row["endedAt"].is_number());
+            }
+            let visible = view["codexProcesses"].to_string();
+            for private in [PROMPT, RESULT, CHECK, PAGES, FOLLOW, PRIVATE] {
+                assert!(!visible.contains(private));
+            }
             break;
         }
         assert!(start.elapsed() < DEADLINE, "{tasks:?}");
@@ -205,6 +246,7 @@ fn cancelling_parallel_planners_blocks_late_execution_and_new_assignments() {
     }
     desktop.shutdown();
     let view = snapshot();
+    assert_eq!(view["codexProcesses"], json!([]));
     assert_eq!(view["assistants"].as_array().unwrap().len(), 3);
     let tasks = view["tasks"].as_array().unwrap();
     assert_eq!(tasks.len(), 3);

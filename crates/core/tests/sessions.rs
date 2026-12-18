@@ -1,5 +1,5 @@
 use rusqlite::Connection;
-use thousandponds_core::{Phase, Status, Store};
+use thousandponds_core::{CodexSource, Phase, Status, Store};
 
 fn legacy(path: &std::path::Path) -> Connection {
     let db = Connection::open(path).unwrap();
@@ -80,6 +80,24 @@ fn v1_assignment_becomes_a_durable_session_and_blocks_early_delivery() {
             .iter()
             .all(|t| t.status == Status::Succeeded)
     );
+}
+
+#[test]
+fn upgrading_sessions_preserves_the_existing_desktop_codex_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("desktop-v1.db");
+    legacy(&path)
+        .execute_batch(
+            "CREATE TABLE desktop_codex (
+                 id INTEGER PRIMARY KEY CHECK(id=1),
+                 source TEXT NOT NULL CHECK(source IN ('bundled','local'))
+             ) STRICT;
+             INSERT INTO desktop_codex VALUES(1,'local');",
+        )
+        .unwrap();
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.codex_source().unwrap(), CodexSource::Local);
+    assert_eq!(store.snapshot().unwrap().sessions.len(), 3);
 }
 
 #[test]

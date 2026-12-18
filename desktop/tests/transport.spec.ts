@@ -416,6 +416,45 @@ test('Windows 不提供单次文本任务，交互式 CLI 由用户从侧栏打�
   expect(requests).toEqual([])
 })
 
+test('递归会话中仅叶子任务展示关联的 Codex 进程和实际运行来源', async ({ page }) => {
+  const snapshot = sample()
+  snapshot.services[0].allowDelegation = true
+  const root = snapshot.assistants[0]
+  snapshot.sessions.push({ id: 'main', assistantId: root.id, serviceId: 'v1', createdAt: 0 })
+  snapshot.tasks.push({
+    id: 'plan', rootId: root.id, assistantId: root.id, initiatorId: null, parentId: null,
+    sessionId: 'main', serviceId: 'v1', backend: 'responses', prompt: '编校书稿', phase: 'summarizing',
+    status: 'waiting', result: null, createdAt: 0, updatedAt: 0,
+  })
+  for (const [index, name] of ['校对员', '排版员'].entries()) {
+    const assistantId = `leaf-${index}`, sessionId = `session-${index}`, taskId = `task-${index}`
+    snapshot.assistants.push({ ...root, id: assistantId, name, parentId: root.id, creatorId: root.id, deletable: true })
+    snapshot.sessions.push({ id: sessionId, assistantId, serviceId: 'v1', createdAt: 0 })
+    snapshot.tasks.push({
+      ...snapshot.tasks[0], id: taskId, assistantId, sessionId, initiatorId: root.id, parentId: 'plan',
+      prompt: index ? '排版正文' : '校对目录', phase: 'leaf', status: 'running',
+    })
+    snapshot.codexProcesses.push({
+      id: index + 1, taskId, source: index ? 'bundled' : 'local', pid: 417 + index,
+      startedAt: 1000, endedAt: null, exitCode: null, status: 'running', reason: null,
+    })
+  }
+  await connect(page, async () => ({ ok: true, snapshot }))
+  await page.getByRole('button', { name: root.name, exact: true }).click()
+  await page.locator('.subtask').filter({ hasText: '校对员' }).click()
+  await expect(page.locator('.assignment')).toContainText('来自助手 · 测试对象')
+  await page.getByRole('button', { name: '查看任务记录' }).click()
+  const task = page.locator('.task-info')
+  await expect(task).toContainText('叶子执行')
+  const run = task.locator('.process-list details')
+  await expect(run.locator('summary')).toContainText('本机 Codex · 模型服务')
+  await run.locator('summary').click()
+  await expect(run.getByText('417', { exact: true })).toBeVisible()
+  await task.locator('.task-tree').getByText(/编校书稿/).click()
+  await expect(task).toContainText('协调汇总')
+  await expect(run).toHaveCount(0)
+})
+
 test('Codex 进程详情实时显示退出码和失败原因，不带入任务正文或当前草稿', async ({ page }) => {
   const snapshot = sample()
   snapshot.tasks.push({
