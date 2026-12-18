@@ -36,14 +36,14 @@ async fn drain(mut reader: impl AsyncRead + Unpin, capture: bool) -> Result<Vec<
 }
 
 // Only identify OpenCode's direct private service. Never signal a process by name.
-struct Service {
+pub(crate) struct Service {
     pid: i32,
     #[cfg(target_os = "linux")]
     fd: std::os::fd::OwnedFd,
 }
 
 #[cfg(target_os = "linux")]
-fn private_service(parent: i32, executable: &Path) -> Option<Service> {
+pub(crate) fn private_service(parent: i32, executable: &Path) -> Option<Service> {
     use std::os::fd::{FromRawFd, OwnedFd};
     let query = || {
         std::process::Command::new("/usr/bin/ps")
@@ -85,7 +85,7 @@ fn private_service(parent: i32, executable: &Path) -> Option<Service> {
 }
 
 #[cfg(target_os = "macos")]
-fn private_service(parent: i32, executable: &Path) -> Option<Service> {
+pub(crate) fn private_service(parent: i32, executable: &Path) -> Option<Service> {
     use std::os::unix::ffi::OsStrExt;
     let mut children = [0_i32; 64];
     // SAFETY: libproc is given the exact byte size of each output buffer.
@@ -110,7 +110,7 @@ fn private_service(parent: i32, executable: &Path) -> Option<Service> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn private_service(_: i32, _: &Path) -> Option<Service> {
+pub(crate) fn private_service(_: i32, _: &Path) -> Option<Service> {
     None
 }
 
@@ -122,7 +122,7 @@ fn signal(pid: i32, sig: i32) -> bool {
 }
 
 #[cfg(unix)]
-async fn clean(child: &mut Child, group: i32, service: Option<Service>) -> Result<()> {
+pub(crate) async fn clean(child: &mut Child, group: i32, service: Option<Service>) -> Result<()> {
     if child.try_wait().map_err(|_| Cleanup)?.is_none() {
         signal(-group, libc::SIGTERM);
         if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
@@ -194,7 +194,7 @@ async fn clean(child: &mut Child, group: i32, service: Option<Service>) -> Resul
 }
 
 #[cfg(not(unix))]
-async fn clean(child: &mut Child, _: i32, _: Option<Service>) -> Result<()> {
+pub(crate) async fn clean(child: &mut Child, _: i32, _: Option<Service>) -> Result<()> {
     child.kill().await.map_err(|_| Cleanup)
 }
 

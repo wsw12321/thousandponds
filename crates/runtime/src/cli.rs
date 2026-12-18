@@ -14,7 +14,7 @@ use thousandponds_core::{Backend, Lease, Store, Task};
 use zeroize::Zeroizing;
 
 mod command;
-mod process;
+pub(crate) mod process;
 mod protocol;
 mod relay;
 #[cfg(test)]
@@ -274,4 +274,14 @@ impl CliGrants {
             .map_err(|_| CliError::Interrupted)?;
         result
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn verified_native(backend: Backend) -> Result<PathBuf> {
+    command::discover(backend, &State::default())
+}
+
+#[cfg(unix)]
+pub(crate) fn verify_native(path: &Path, backend: Backend) -> Result<()> {
+    command::verify(path, backend)
 }
