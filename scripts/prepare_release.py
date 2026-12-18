@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate release notes or prepare one local signed Windows update. No network or publication."""
+"""Check release notes or prepare a signed NSIS or AppImage update locally. No publication."""
 import argparse
 import base64
 import ctypes
@@ -19,6 +19,7 @@ CLI = ROOT / "desktop/node_modules/@tauri-apps/cli/tauri.js"
 NOTES = ROOT / "release-notes"
 MAX_NOTES = 16_384
 MAX_INSTALLER = 128 * 1024 * 1024
+MAX_APPIMAGE = 256 * 1024 * 1024
 PRODUCT = "千潭阁"
 APP_ID = "com.water555.thousandponds"
 DOWNLOAD = "https://github.com/wsw12321/thousandponds/releases/download"
@@ -146,12 +147,29 @@ def check_program(app, keys, *, local_fixture=False):
     pe, = struct.unpack_from("<I", app, 60)
     require(app[pe:pe + 6] == b"PE\0\0\x64\x86" and APP_ID.encode() in app,
             "Expected the ThousandPonds x86_64 executable")
+    check_updater(app, keys, b"update-fixture", local_fixture)
+
+
+def check_updater(app, keys, fixture_marker, local_fixture):
     # These are the distinct runtime constants for the two mutually exclusive
     # transports. Refuse a test build even if both expected keys are present.
     require((b"ThousandPonds-Updater" in app) != local_fixture and
-            (b"update-fixture" in app) == local_fixture, "Unexpected updater transport")
+            (fixture_marker in app) == local_fixture, "Unexpected updater transport")
     require(all(value.encode("ascii") in app for value in keys.values()),
             "Packaged application is missing one or both channel public keys")
+
+
+def read_member(command, limit):
+    # Extract only the named member to memory, never write paths chosen by the archive.
+    with subprocess.Popen(command, env=tool_env(), stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        try:
+            program = process.stdout.read(limit + 1)
+            require(len(program) <= limit and process.wait(timeout=30) == 0, "Invalid installer contents")
+            return program
+        finally:
+            if process.poll() is None:
+                process.kill()
 
 
 def check_installer(path, version, keys, *, local_fixture=False):
@@ -167,17 +185,8 @@ def check_installer(path, version, keys, *, local_fixture=False):
     verify_resources(path, version)
     seven = Path(os.environ["ProgramFiles"]) / "7-Zip/7z.exe"
     require(seven.is_absolute() and seven.is_file(), "Install 7-Zip under Program Files to inspect NSIS")
-    # Extract only the named member to memory, never write paths chosen by the archive.
-    limit = 2 * MAX_INSTALLER
-    with subprocess.Popen([seven, "x", "-tnsis", "-so", "--", path, "thousandponds.exe"],
-                          env=tool_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL) as process:
-        try:
-            program = process.stdout.read(limit + 1)
-            require(len(program) <= limit and process.wait(timeout=30) == 0, "Invalid NSIS contents")
-        finally:
-            if process.poll() is None:
-                process.kill()
+    program = read_member([seven, "x", "-tnsis", "-so", "--", path, "thousandponds.exe"],
+                          2 * MAX_INSTALLER)
     check_program(program, keys, local_fixture=local_fixture)
     # GetFileVersionInfoW reads metadata without loading executable code.
     # Use a fixed filename in our new staging directory, outside the output.
@@ -185,6 +194,60 @@ def check_installer(path, version, keys, *, local_fixture=False):
     with desktop.open("xb") as f:
         f.write(program)
     verify_resources(desktop, version, desktop=True)
+
+
+def x86_64_elf(data):
+    return (len(data) >= 64 and data.startswith(b"\x7fELF\x02\x01\x01")
+            and data[16:18] in (b"\x02\0", b"\x03\0") and data[18:20] == b"\x3e\0")
+
+
+def squashfs_offset(path):
+    # Match AppImage type2-runtime's read_elf64 without executing --appimage-offset.
+    with path.open("rb") as image:
+        header = image.read(64)
+        require(x86_64_elf(header) and header[8:11] == b"AI\x02",
+                "Expected a type 2 x86_64 AppImage")
+        shoff, = struct.unpack_from("<Q", header, 40)
+        entsize, count = struct.unpack_from("<HH", header, 58)
+        table_end = shoff + count * entsize
+        size = path.stat().st_size
+        require(shoff >= 64 and entsize == 64 and count > 0 and table_end < size,
+                "Invalid AppImage section table")
+        image.seek(table_end - entsize + 24)
+        start, length = struct.unpack("<QQ", image.read(16))
+        offset = max(table_end, start + length)
+        require(offset < size, "Invalid AppImage offset")
+        image.seek(offset)
+        require(image.read(4) == b"hsqs", "Expected an embedded SquashFS filesystem")
+        return offset
+
+
+def check_appimage_program(program, version, keys, *, local_fixture=False):
+    marker = b"ThousandPonds-AppImage-v1:" + version.encode("ascii") + b"\0"
+    require(x86_64_elf(program) and APP_ID.encode() in program and marker in program,
+            "Expected the ThousandPonds x86_64 Linux application at the requested version")
+    # Tauri replaces its unknown bundle token at packaging time. This is a
+    # sanity check for a missed bundling step, not proof of build provenance.
+    require(b"__TAURI_BUNDLE_TYPE_VAR_APP" in program and b"__TAURI_BUNDLE_TYPE_VAR_UNK" not in program,
+            "Expected a desktop binary packaged by the Tauri AppImage bundler")
+    check_updater(program, keys, b"ThousandPonds-Fixture-HTTPS", local_fixture)
+
+
+def check_appimage(path, version, keys, *, local_fixture=False):
+    offset = squashfs_offset(path)
+    config = ROOT / "desktop/src-tauri"
+    app = json.loads((config / "tauri.conf.json").read_bytes())
+    linux = json.loads((config / "tauri.linux.conf.json").read_bytes())
+    updater = linux["plugins"]["updater"]
+    require(app["identifier"] == APP_ID and app["productName"] == PRODUCT
+            and linux["bundle"]["targets"] == ["appimage"]
+            and updater["requireSignedVersion"] is True and updater["allowDowngrades"] is False,
+            "Expected the AppImage configuration with signed versions and downgrades disabled")
+    tool = shutil.which("unsquashfs")
+    require(tool and Path(tool).is_absolute(), "Install squashfs-tools to inspect the AppImage")
+    program = read_member([tool, "-cat", "-no-wildcards", "-offset", str(offset), path,
+                           "usr/bin/thousandponds"], MAX_APPIMAGE)
+    check_appimage_program(program, version, keys, local_fixture=local_fixture)
 
 
 # The pinned Tauri CLI signs only. Use Node's built-in Ed25519 verifier with
@@ -240,7 +303,9 @@ def encode(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
-def build_files(folder, installer, version, channel, notes, pub):
+def build_files(folder, installer, version, channel, notes, pub, *, appimage=False):
+    target = "linux-x86_64-appimage" if appimage else "windows-x86_64-nsis"
+    manifest = "linux-x86_64.json" if appimage else "windows-x86_64.json"
     signature = sign(installer, version, pub)
     with installer.open("rb") as data:
         digest = hashlib.file_digest(data, "sha256").hexdigest()
@@ -251,17 +316,27 @@ def build_files(folder, installer, version, channel, notes, pub):
         "signature": signature,
     }
     payload = encode({"version": version, "channel": channel, "notes": notes,
-                      "platforms": {"windows-x86_64-nsis": asset}})
+                      "platforms": {target: asset}})
     raw = folder.parent / "payload.json"
     raw.write_bytes(payload)
     envelope = {"manifest": b64(payload), "signature": sign(raw, version, pub)}
-    (folder / "windows-x86_64.json").write_bytes(encode(envelope))
+    (folder / manifest).write_bytes(encode(envelope))
     (folder / "RELEASE_NOTES.md").write_bytes(notes.encode("utf-8"))
 
 
+def finish_linux(folder, output):
+    # A plain POSIX rename can silently replace an empty directory created during signing.
+    rename = getattr(ctypes.CDLL(None), "renameat2", None)
+    at_fdcwd, noreplace = -100, 1
+    require(rename and rename(at_fdcwd, os.fsencode(folder), at_fdcwd, os.fsencode(output), noreplace) == 0,
+            "Cannot finalize the output directory without overwriting")
+
+
 def prepare(installer, output, version, channel, notes, *, local_fixture=False):
-    require(sys.platform == "win32", "Signing requires a Windows build environment")
-    require(installer.name == f"{PRODUCT}_{version}_x64-setup.exe", "Unexpected NSIS filename")
+    require(sys.platform in ("win32", "linux"), "Signing requires Windows or Linux")
+    appimage = sys.platform == "linux"
+    suffix = "_amd64.AppImage" if appimage else "_x64-setup.exe"
+    require(installer.name == f"{PRODUCT}_{version}{suffix}", "Unexpected installer name, version or platform")
     require(not output.exists() and not output.is_symlink() and output.parent.is_dir(),
             "Choose a fresh output directory under an existing parent")
     keys = configured_keys()
@@ -271,12 +346,16 @@ def prepare(installer, output, version, channel, notes, *, local_fixture=False):
     with tempfile.TemporaryDirectory(dir=output.parent) as work:
         folder = Path(work) / "result"
         folder.mkdir()
-        target = folder / f"ThousandPonds_{version}_x64-setup.exe"
-        target.write_bytes(read_file(installer, MAX_INSTALLER))
-        check_installer(target, version, keys, local_fixture=local_fixture)
-        build_files(folder, target, version, channel, notes, keys[channel])
-        # Windows rename refuses to replace an output that appeared during signing.
-        folder.rename(output)
+        target = folder / f"ThousandPonds_{version}{suffix}"
+        target.write_bytes(read_file(installer, MAX_APPIMAGE if appimage else MAX_INSTALLER))
+        check = check_appimage if appimage else check_installer
+        check(target, version, keys, local_fixture=local_fixture)
+        build_files(folder, target, version, channel, notes, keys[channel], appimage=appimage)
+        if appimage:
+            finish_linux(folder, output)
+        else:
+            # Windows rename refuses to replace an output that appeared during signing.
+            folder.rename(output)
 
 
 def main():
