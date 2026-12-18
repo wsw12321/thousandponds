@@ -9,9 +9,10 @@ import {
   Plus,
   Settings2,
   SlidersHorizontal,
+  SquareTerminal,
   Waves,
 } from 'lucide-react'
-import { type Assistant, type ID, type Task, dateTime, shortId, tools, unfinished } from './ipc'
+import { type Assistant, type ID, type Task, clients, dateTime, shortId, unfinished } from './ipc'
 import { useApp } from './state'
 import { Avatar, Jump, Status } from './shared'
 
@@ -109,10 +110,10 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                 <h2>{cli ? '单次文本任务' : '交给' + a.name + '一项任务'}</h2>
                 <p>
                   {cli
-                    ? '工具会附带自身说明和临时目录等信息。下一步核对工具、模型和计费授权。'
+                    ? '只处理本次文本。需要操作自己的项目时，请在终端打开原版 CLI。'
                     : service
                       ? '同一会话可继续追问。已保留的相关记忆可跨会话使用。'
-                      : '先连接 Responses 服务，或在下方切换至本机 CLI。'}
+                      : '配置 Responses 服务，或在下方选择单次文本任务。'}
                 </p>
                 {!cli && !service && (
                   <button className="outline" onClick={openService}>
@@ -160,13 +161,23 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                 value={backend}
                 onChange={(e) => choose(e.target.value as Task['backend'])}
               >
-                {Object.entries(tools).map(([key, label]) => (
+                <option value="responses">Responses</option>
+                {Object.entries(clients).map(([key, client]) => (
                   <option key={key} value={key}>
-                    {label}
+                    {client.name} · 单次文本
                   </option>
                 ))}
               </select>
-              {!cli && (
+              {backend !== 'responses' ? (
+                <button
+                  className="text open-terminal"
+                  aria-haspopup="dialog"
+                  onClick={() => show({ name: 'interactive', backend })}
+                >
+                  <SquareTerminal size={15} />
+                  在终端打开
+                </button>
+              ) : (
                 <button className="text shrink" aria-label="模型服务" onClick={openService}>
                   <SlidersHorizontal size={15} />
                   <span className="cut">{service?.model ?? '配置服务'}</span>
@@ -205,7 +216,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
             {!snapshot.workerRunning
               ? '后台已停止，恢复运行后再提交。'
               : cli
-                ? '一次性指定模型和 API Key，不读取会话或记忆。'
+                ? '单次文本在空目录运行。打开交互式终端不会传入本页文本。'
                 : '发送前可核对内容、授权范围与计费提示。'}
           </small>
         </div>

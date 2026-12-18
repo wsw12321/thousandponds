@@ -1,7 +1,9 @@
 export type ID = string
 export type Cli = 'codex' | 'claude' | 'opencode'
+export type ConnectionMode = 'login' | 'api'
 export type Command =
   | { op: 'snapshot' }
+  | { op: 'open_interactive'; backend: Cli; mode: ConnectionMode; authorized: true }
   | { op: 'create_assistant'; parentId: ID | null; name: string; deletable: boolean }
   | { op: 'set_deletable'; id: ID; deletable: boolean }
   | { op: 'delete_assistant'; id: ID }
@@ -87,11 +89,16 @@ export type Memory = Snapshot['memories'][number]
 export type Task = Snapshot['tasks'][number]
 export type Write = Exclude<Command, { op: 'snapshot' }>
 
+export const clients = {
+  codex: { name: 'Codex', protocol: 'Responses' },
+  claude: { name: 'Claude Code', protocol: 'Messages' },
+  opencode: { name: 'OpenCode', protocol: 'Chat Completions' },
+} satisfies Record<Cli, { name: string; protocol: string }>
 export const tools = {
   responses: 'Responses',
-  codex: 'Codex CLI',
-  claude: 'Claude Code CLI',
-  opencode: 'OpenCode CLI',
+  codex: clients.codex.name + ' CLI',
+  claude: clients.claude.name + ' CLI',
+  opencode: clients.opencode.name + ' CLI',
 }
 export const states = {
   queued: '排队中',

@@ -3,6 +3,7 @@ import mark from '../src-tauri/icons/logo.svg?no-inline'
 import { useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
+  ArrowUpRight,
   BookOpen,
   Check,
   ChevronRight,
@@ -14,6 +15,7 @@ import {
   RefreshCw,
   Settings2,
   ShieldCheck,
+  SquareTerminal,
   X,
 } from 'lucide-react'
 import { dateTime, describe, unfinished, type Assistant } from './ipc'
@@ -100,6 +102,11 @@ function Sidebar() {
             {count > 0 && <b>{count}</b>}
           </button>
         ))}
+        <button aria-haspopup="dialog" onClick={() => show({ name: 'interactive' })}>
+          <SquareTerminal size={18} />
+          交互式 CLI
+          <ArrowUpRight size={15} className="push" />
+        </button>
       </nav>
       <div className="tree-title">
         我的水系
@@ -219,7 +226,7 @@ function Home() {
           <div>
             <ListTree />
             <h2>追踪任务</h2>
-            <p>连接 Responses 服务或单次授权本机 CLI，查看每一步的进度与结果。</p>
+            <p>在助手中跟进任务。想亲自操作本地项目，可从侧栏打开交互式 CLI。</p>
           </div>
           <div>
             <BookOpen />

@@ -9,6 +9,8 @@ use tauri::{
 use tauri_plugin_autostart::ManagerExt;
 use thousandponds_runtime::app::{Autostart, Desktop};
 
+mod terminal;
+
 struct Login(AppHandle);
 
 impl Autostart for Login {
@@ -31,15 +33,23 @@ impl Autostart for Login {
 }
 
 #[tauri::command]
-async fn dispatch(request: Value, desktop: tauri::State<'_, Arc<Desktop>>) -> Result<Value, ()> {
+async fn dispatch<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    request: Value,
+    desktop: tauri::State<'_, Arc<Desktop>>,
+) -> Result<Value, ()> {
     let host = desktop.inner().clone();
-    Ok(
-        tauri::async_runtime::spawn_blocking(move || host.dispatch(request))
-            .await
-            .unwrap_or_else(
-                |_| json!({"ok": false, "error": "本地服务未能完成操作，请刷新检查。"}),
-            ),
-    )
+    Ok(tauri::async_runtime::spawn_blocking(move || {
+        if request["op"] == "open_interactive" {
+            return match terminal::open(&app, request) {
+                Ok(()) => json!({"ok": true, "id": null}),
+                Err(error) => json!({"ok": false, "error": error}),
+            };
+        }
+        host.dispatch(request)
+    })
+    .await
+    .unwrap_or_else(|_| json!({"ok": false, "error": "本地服务未能完成操作，请刷新检查。"})))
 }
 
 fn show(app: &AppHandle) {
@@ -88,8 +98,13 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() {
+    // Child terminals never initialize the GUI, single-instance plugin, database or worker.
+    if let Some(status) = terminal::run_helper(std::env::args_os().skip(1).collect()) {
+        std::process::exit(status);
+    }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
+        .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_autostart::Builder::new()
                 .app_name("com.water555.thousandponds")
@@ -185,6 +200,7 @@ mod tests {
         let host = Arc::new(Desktop::open(&data.path().join("private"), NoLogin).unwrap());
         let app = mock_builder()
             .manage(host.clone())
+            .plugin(tauri_plugin_dialog::init())
             .plugin(
                 tauri_plugin_autostart::Builder::new()
                     .app_name("com.water555.test")
@@ -207,6 +223,23 @@ mod tests {
         assert!(invoke(&other, local, "dispatch", create.clone()).is_err());
         assert!(invoke(&main, "https://example.org/", "dispatch", create.clone()).is_err());
         assert!(invoke(&main, local, "plugin:autostart|is_enabled", Value::Null).is_err());
+        let denied = invoke(&main, local, "plugin:dialog|open", Value::Null).unwrap_err();
+        assert!(denied.to_string().contains("not allowed"), "{denied}");
+        let unauthorized =
+            json!({"op":"open_interactive","backend":"codex","mode":"api","authorized":false});
+        assert!(invoke(&other, local, "dispatch", unauthorized.clone()).is_err());
+        assert!(
+            invoke(
+                &main,
+                "https://example.org/",
+                "dispatch",
+                unauthorized.clone()
+            )
+            .is_err()
+        );
+        let refused = invoke(&main, local, "dispatch", unauthorized).unwrap();
+        assert_eq!(refused["ok"], false);
+        assert!(refused["error"].is_string());
         let saved = invoke(&main, local, "dispatch", create).unwrap();
         assert_eq!(saved["ok"], true);
         let response = invoke(&main, local, "dispatch", json!({"op":"snapshot"})).unwrap();

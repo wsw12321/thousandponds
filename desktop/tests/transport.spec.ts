@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import type { Snapshot } from '../src/ipc'
+import type { Command, Snapshot } from '../src/ipc'
 import { connect } from './fixture'
 
 function sample(): Snapshot {
@@ -118,4 +118,131 @@ test('单次授权随密钥更换和提交失败失效', async ({ page }) => {
   await expect(confirmation).not.toBeChecked()
   await expect(send).toBeDisabled()
   expect(writes).toBe(1)
+})
+
+// This transport fixture does not run a native picker, terminal, CLI or model.
+test('交互式 CLI 可独立打开，六种选择只传本次用户确认的工具和连接方式', async ({ page }) => {
+  const snapshot = { ...sample(), assistants: [], services: [], keychainSupported: false }
+  const calls: Command[] = []
+  await connect(page, async (req) => {
+    if (req.op === 'snapshot') return { ok: true, snapshot }
+    calls.push(req)
+    return { ok: true, id: null }
+  })
+  await page.setViewportSize({ width: 880, height: 620 })
+  const dialog = page.getByRole('dialog', { name: '交互式 CLI' })
+  const launch = dialog.getByRole('button', { name: '选择项目目录' })
+  const confirm = dialog.getByRole('checkbox')
+  for (const [backend, name, protocol] of [
+    ['codex', 'Codex', 'Responses'],
+    ['claude', 'Claude Code', 'Messages'],
+    ['opencode', 'OpenCode', 'Chat Completions'],
+  ] as const) {
+    for (const mode of ['login', 'api'] as const) {
+      await page.getByRole('button', { name: '交互式 CLI' }).click()
+      await expect(dialog.getByRole('radio', { name: '保留登录' })).toBeChecked()
+      await expect(dialog.getByRole('radio', { name: 'Codex', exact: true })).toBeFocused()
+      await expect(launch).toBeDisabled()
+      await expect(confirm).not.toBeChecked()
+      await dialog.getByRole('radio', { name, exact: true }).check()
+      if (mode === 'api') {
+        await dialog.getByRole('radio', { name: '独立 API' }).check()
+        await expect(dialog).toContainText(protocol)
+        await expect(dialog).toContainText('不注销日常账号')
+      } else {
+        await expect(dialog).toContainText('不保证使用订阅额度')
+      }
+      await expect(
+        dialog.locator('input:not([type=checkbox]):not([type=radio]),textarea,select'),
+      ).toHaveCount(0)
+      await expect(dialog).toContainText('多次发送项目内容')
+      await expect(dialog).toContainText('不会创建任务或记忆')
+      await confirm.check()
+      await expect(launch).toBeInViewport({ ratio: 1 })
+      const before = calls.length
+      await launch.click()
+      await expect(dialog).toHaveCount(0)
+      await expect(page.getByRole('button', { name: '交互式 CLI' })).toBeFocused()
+      await expect(page.getByRole('status')).toContainText('已提交终端启动请求')
+      expect(calls.slice(before)).toEqual([{ op: 'open_interactive', backend, mode, authorized: true }])
+    }
+  }
+  await page.getByRole('navigation').getByText('任务记录').click()
+  await expect(page.getByText(/还没有任务/)).toBeVisible()
+  await page.getByRole('navigation').getByText('记忆库').click()
+  await expect(page.locator('.memory-list article')).toHaveCount(0)
+})
+
+test('切换工具或模式会撤销本次确认，取消目录和缺程序时不启动单次任务', async ({ page }) => {
+  const snapshot = sample()
+  const calls: Command[] = []
+  await connect(page, async (req) => {
+    if (req.op === 'snapshot') return { ok: true, snapshot }
+    calls.push(req)
+    return { ok: false, error: calls.length === 1 ? '已取消选择工作目录，未打开终端。' : '找不到指定终端。' }
+  })
+  await page.locator('.tree-link').click()
+  await page.getByLabel('执行方式').selectOption('claude')
+  const draft = page.getByLabel('任务文本')
+  await draft.fill('仅用于单次文本任务的草稿')
+  await page.getByRole('button', { name: '在终端打开' }).click()
+  const dialog = page.getByRole('dialog')
+  const confirm = dialog.getByRole('checkbox')
+  const launch = dialog.getByRole('button', { name: '选择项目目录' })
+  const selected = dialog.getByRole('radio', { name: 'Claude Code' })
+  await expect(selected).toBeChecked()
+  await expect(selected).toBeFocused()
+  await expect(dialog).not.toContainText('草稿')
+  await confirm.check()
+  await selected.press('ArrowLeft')
+  await expect(dialog.getByRole('radio', { name: 'Codex', exact: true })).toBeChecked()
+  await expect(confirm).not.toBeChecked()
+  await confirm.check()
+  await dialog.getByRole('radio', { name: '独立 API' }).check()
+  await expect(launch).toBeDisabled()
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('button', { name: '在终端打开' })).toBeFocused()
+  expect(calls).toEqual([])
+  await page.getByRole('button', { name: '在终端打开' }).click()
+  for (const why of ['已取消选择工作目录', '找不到指定终端']) {
+    await confirm.check()
+    await launch.click()
+    await expect(dialog.getByRole('alert')).toContainText(why)
+    await expect(confirm).not.toBeChecked()
+    await expect(launch).toBeDisabled()
+  }
+  await dialog.getByText('取消', { exact: true }).click()
+  await expect(draft).toHaveValue('仅用于单次文本任务的草稿')
+  expect(calls).toEqual(
+    Array(2).fill({ op: 'open_interactive', backend: 'claude', mode: 'login', authorized: true }),
+  )
+})
+
+test('打开终端期间重复提交只选择一次目录，IPC 中断不回显或重试', async ({ page }) => {
+  const snapshot = sample()
+  const calls: Command[] = []
+  let finish!: () => void
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve
+  })
+  await connect(page, async (req) => {
+    if (req.op === 'snapshot') return { ok: true, snapshot }
+    calls.push(req)
+    await pending
+    throw new Error('synthetic-private-marker')
+  })
+  await page.getByRole('button', { name: '交互式 CLI' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('checkbox').check()
+  await dialog.locator('form').evaluate((node: HTMLFormElement) => {
+    node.requestSubmit()
+    node.requestSubmit()
+  })
+  await expect.poll(() => calls.length).toBe(1)
+  await expect(dialog.getByRole('radio').first()).toBeDisabled()
+  finish()
+  await expect(dialog.getByRole('alert')).toContainText('请先检查是否已有终端窗口')
+  await expect(dialog).not.toContainText('synthetic-private-marker')
+  await expect(dialog.getByRole('checkbox')).not.toBeChecked()
+  expect(calls).toHaveLength(1)
 })

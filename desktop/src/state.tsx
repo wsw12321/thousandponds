@@ -1,6 +1,15 @@
 import { invoke } from '@tauri-apps/api/core'
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
-import { describe, type ID, type Assistant, type Reply, type Snapshot, type Task, type Write } from './ipc'
+import {
+  describe,
+  type ID,
+  type Assistant,
+  type Cli,
+  type Reply,
+  type Snapshot,
+  type Task,
+  type Write,
+} from './ipc'
 
 export type View =
   | { name: 'home' }
@@ -13,6 +22,7 @@ export type Modal =
   | { name: 'profile' | 'service'; id: ID }
   | { name: 'record'; owner?: ID }
   | { name: 'settings' }
+  | { name: 'interactive'; backend?: Cli }
   | {
       name: 'send'
       id: ID
@@ -107,11 +117,15 @@ function usePonds(data: Snapshot | null) {
         setError(reply.error)
         return
       }
-      if (!('id' in reply)) throw Error()
+      if (!('id' in reply) || (request.op === 'open_interactive' && reply.id !== null)) throw Error()
       id = reply.id
       await refresh()
     } catch {
-      setError('未收到操作回执。请先查看最新记录，确认结果后再操作。')
+      setError(
+        request.op === 'open_interactive'
+          ? '未收到启动回执。请先检查是否已有终端窗口，避免重复打开。'
+          : '未收到操作回执。请先查看最新记录，确认结果后再操作。',
+      )
       await refresh()
       return
     } finally {

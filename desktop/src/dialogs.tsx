@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { AlertCircle, KeyRound, LockKeyhole, Trash2, X } from 'lucide-react'
 import { dateTime, describe, shortId, tools, unfinished, type Assistant, type Service } from './ipc'
 import { useApp, type Modal } from './state'
+import { Interactive } from './interactive'
 
 function Submit({ label, disabled, danger }: { label: string; disabled?: boolean; danger?: boolean }) {
   const { busy, show } = useApp()
@@ -338,7 +339,7 @@ function Send({ item }: { item: Extract<Modal, { name: 'send' }> }) {
   }
   return (
     <form onSubmit={send}>
-      <h2>{cli ? '单次 CLI 授权' : '核对任务'}</h2>
+      <h2>{cli ? '单次文本授权' : '核对任务'}</h2>
       <p>
         {who(item.id)} · {tools[item.backend]}
       </p>
@@ -384,7 +385,12 @@ function Send({ item }: { item: Extract<Modal, { name: 'send' }> }) {
         </>
       )}
       <label className="check">
-        <input type="checkbox" disabled={busy} checked={approved} onChange={(e) => approve(e.target.checked)} />
+        <input
+          type="checkbox"
+          disabled={busy}
+          checked={approved}
+          onChange={(e) => approve(e.target.checked)}
+        />
         {cli ? '同意仅为本次任务授权此工具和模型' : '同意本次请求的授权范围和可能产生的费用'}
       </label>
       <Submit
@@ -469,6 +475,8 @@ function Body({ modal }: { modal: Modal }) {
       return <Create parent={modal.parent} />
     case 'send':
       return <Send item={modal} />
+    case 'interactive':
+      return <Interactive initial={modal.backend} />
     case 'settings':
       return <Settings />
     case 'record':
@@ -498,10 +506,15 @@ function Body({ modal }: { modal: Modal }) {
 export function Dialogs({ modal }: { modal: Modal }) {
   const { show, error, offline } = useApp()
   const dialog = useRef<HTMLDialogElement>(null)
-  useEffect(() => {
+  // Close before unmount so the browser can return focus to the trigger.
+  useLayoutEffect(() => {
     const node = dialog.current!
     node.showModal()
-    node.querySelector<HTMLElement>('input:not([type=checkbox]),textarea,select')?.focus()
+    node
+      .querySelector<HTMLElement>(
+        'input[type=radio]:checked,input:not([type=checkbox]):not([type=radio]),textarea,select',
+      )
+      ?.focus()
     return () => node.close()
   }, [])
   useEffect(() => {
@@ -509,6 +522,8 @@ export function Dialogs({ modal }: { modal: Modal }) {
   }, [error])
   return (
     <dialog
+      className={modal.name === 'interactive' ? 'terminal-dialog' : undefined}
+      aria-labelledby={modal.name === 'interactive' ? 'terminal-title' : undefined}
       ref={dialog}
       onCancel={(e) => {
         e.preventDefault()
