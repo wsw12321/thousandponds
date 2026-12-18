@@ -126,26 +126,51 @@ fn installed_cli_preflight() {
     // Run the actual desktop checks and construct the native commands. Never
     // execute vendor code, access accounts or provide input to an approval.
     use crate::interactive::{Api, check, prepare};
-    use crate::windows_storage::{ensure_private, private_temp_in};
+    use crate::windows_storage::ensure_private;
+    // Re-run the same test in the exact filtered helper environment, so
+    // known-folder lookup is verified without the runner's inherited PATH.
+    const TOOL: &str = "THOUSANDPONDS_TEST_TOOL";
+    const MODE: &str = "THOUSANDPONDS_TEST_MODE";
+    if let Ok(tool) = env::var(TOOL) {
+        let mode = env::var(MODE).unwrap();
+        let project = env::current_dir().unwrap();
+        let launch = prepare(&tool, &mode, &project).unwrap();
+        let session = crate::interactive::profile().unwrap();
+        let api = Api {
+            root: session.path(),
+            origin: "http://127.0.0.1:1234",
+            token: "synthetic-loopback-only",
+            model: "fixture",
+        };
+        let cmd = launch.command((mode == "api").then_some(&api)).unwrap();
+        assert_eq!(cmd.get_current_dir(), Some(project.as_path()));
+        assert_eq!(cmd.get_program(), launch.executable);
+        assert!(cmd.get_program().to_str().unwrap().ends_with(".exe"));
+        assert!(!cmd.get_args().any(|a| a == api.token));
+        session.close().unwrap();
+        std::process::exit(73);
+    }
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("例子 & 空格 (test) %PATH%");
     ensure_private(&project).unwrap();
     for tool in ["codex", "claude", "opencode"] {
         for mode in ["login", "api"] {
             check(tool, mode, &project).unwrap();
-            let launch = prepare(tool, mode, &project).unwrap();
-            let session = private_temp_in(&temp.path().join("private")).unwrap();
-            let api = Api {
-                root: session.path(),
-                origin: "http://127.0.0.1:1234",
-                token: "synthetic-loopback-only",
-                model: "fixture",
-            };
-            let cmd = launch.command((mode == "api").then_some(&api)).unwrap();
-            assert_eq!(cmd.get_current_dir(), Some(project.as_path()));
-            assert_eq!(cmd.get_program(), launch.executable);
-            assert!(cmd.get_program().to_str().unwrap().ends_with(".exe"));
-            assert!(!cmd.get_args().any(|a| a == api.token));
+            let mut child = Command::new(env::current_exe().unwrap());
+            windows_helper_environment(&mut child, tool, mode).unwrap();
+            let status = child
+                .args([
+                    "--ignored",
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .current_dir(&project)
+                .env(TOOL, tool)
+                .env(MODE, mode)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(73), "{tool} {mode}");
             println!("Verified {tool} {mode} launch configuration");
         }
     }

@@ -13,6 +13,21 @@ const CLAUDE: &str = "75202132ee12f652d018d711092243bbfce75c36b450b3d705ade897f6
 const OPEN: &str = "721a50a74930e6a51b15b149e53d610bf3e6f85bad5f7db87ad357852f30a463";
 const BASELINE: &str = "7226cc2a3b2cc156233fe49dec70692f53328efb5fff924839d338c701203a4d";
 
+fn supports_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+// The postinstall copy and the portable release use the same file name for
+// both builds. Check the actual digest against the CPU, regardless of path.
+fn opencode_digests(avx2: bool) -> &'static [&'static str] {
+    if avx2 { &[OPEN, BASELINE] } else { &[BASELINE] }
+}
+
 fn candidates(backend: Backend) -> Result<Vec<PathBuf>> {
     let home = known_folder(&FOLDERID_Profile).map_err(|_| CliError::Sandbox)?;
     let local = local_app_data().map_err(|_| CliError::Sandbox)?;
@@ -56,8 +71,24 @@ fn candidates(backend: Backend) -> Result<Vec<PathBuf>> {
     };
     if let Ok(roaming) = known_folder(&FOLDERID_RoamingAppData) {
         let modules = roaming.join(r"npm\node_modules");
-        paths.push(modules.join(package));
-        paths.push(modules.join(launcher).join("node_modules").join(package));
+        let wrapper = modules.join(launcher);
+        // Claude and OpenCode replace their npm placeholders with a native
+        // hardlink or copy. Codex's launcher is JavaScript and never eligible.
+        match backend {
+            Backend::Claude => paths.push(wrapper.join("bin/claude.exe")),
+            Backend::Opencode => paths.push(wrapper.join("bin/opencode.exe")),
+            _ => {}
+        }
+        let mut add_package = |name: &str| {
+            paths.push(modules.join(name));
+            paths.push(wrapper.join("node_modules").join(name));
+        };
+        if backend != Backend::Opencode || supports_avx2() {
+            add_package(package);
+        }
+        if backend == Backend::Opencode {
+            add_package("@opencode/cli-windows-x64-baseline/bin/opencode.exe");
+        }
     }
     Ok(paths)
 }
@@ -121,7 +152,7 @@ pub(crate) fn verify_native(path: &Path, backend: Backend) -> Result<Vec<fs::Fil
     let executable = match backend {
         Backend::Codex => pinned(path, 400_628_016, &[CODEX])?,
         Backend::Claude => pinned(path, 319_077_536, &[CLAUDE])?,
-        Backend::Opencode => pinned(path, 271_539_592, &[OPEN, BASELINE])?,
+        Backend::Opencode => pinned(path, 271_539_592, opencode_digests(supports_avx2()))?,
         Backend::Responses => return Err(CliError::Invalid),
     };
     let mut files = vec![executable];
@@ -174,6 +205,12 @@ pub(crate) fn verify_native(path: &Path, backend: Backend) -> Result<Vec<fs::Fil
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_requires_baseline_without_avx2_even_for_the_postinstall_copy() {
+        assert_eq!(opencode_digests(false), &[BASELINE]);
+        assert_eq!(opencode_digests(true), &[OPEN, BASELINE]);
+    }
 
     #[test]
     fn pinned_handle_blocks_replacement_and_fails_on_changed_bytes() {

@@ -18,10 +18,13 @@ PACKAGES = (
      "mmG7/OsMRturMyFpJQZ1EcTpXwWSLLoEnFI69XGgtcyR9S9Hl7xsAQwyh7BE1nuYv19BOA2J08o6mIpNm/7QfA=="),
     ("@opencode/cli-windows-x64", "2.6.1", "@opencode/cli-windows-x64",
      "mBlGRDzvbJ1w07r+dA3Ar3ir3RfipujLcR0uPX+GMqtLCN/ik4cXMPv3PIXGmDqXA4AEB6YBEEVBu5ErUeSuzw=="),
+    ("@opencode/cli-windows-x64-baseline", "2.6.1", "@opencode/cli-windows-x64-baseline",
+     "CH7X7eDcpJZ3tfvF6Irizk0cQFbFiWf5J640lo2Uig/Try7CMK7T3Ws7vjqsv1qFbCdWZrFquGClaBSTUvX7Og=="),
 )
 
 
 def unpack(archive, root, expected):
+    archive.seek(0)
     if hashlib.file_digest(archive, "sha512").digest() != base64.b64decode(expected):
         raise ValueError("unexpected package digest")
     archive.seek(0)
