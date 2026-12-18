@@ -44,6 +44,7 @@ fn grant(backend: Backend) -> Grant {
         model: "fixture".into(),
         key: Zeroizing::new(KEY.into()),
         executable: PathBuf::new(),
+        source: None,
         prompt_hash: digest::digest(&SHA256, INPUT.as_bytes()),
         expires: Instant::now() + Duration::from_secs(5),
     }
@@ -56,7 +57,7 @@ fn refuses_unknown_binaries_bad_models_and_stale_runs() {
     fs::create_dir(&stale).unwrap();
     let other = root.path().join("run-keep");
     fs::create_dir(&other).unwrap();
-    CliGrants::new(root.path()).unwrap();
+    CliGrants::new(root.path(), PathBuf::new()).unwrap();
     assert!(!stale.exists() && other.exists());
     for model in ["", "--flag", "bad/other", "x?key=oops", "a\nb", "x y"] {
         assert!(!valid_model(model));
@@ -209,7 +210,7 @@ fn provider(listener: TcpListener, kind: Backend, case: &str, cancel: impl FnOnc
     assert!(listener.accept().is_err(), "repeated upstream request");
 }
 
-fn installed(kind: Backend, case: &'static str) {
+fn installed(kind: Backend, case: &'static str, source: CodexSource) {
     let root = tempfile::tempdir().unwrap();
     let db = Store::open(root.path().join("db")).unwrap();
     let id = db.create_assistant(None, "验收", true).unwrap().id;
@@ -220,7 +221,15 @@ fn installed(kind: Backend, case: &'static str) {
     )
     .canonicalize()
     .unwrap();
-    let mut grants = CliGrants::new(root.path().join("runs")).unwrap();
+    // Make the other source unusable so a silent fallback cannot pass.
+    let unavailable = root.path().join("missing");
+    let (bundle, binary) = if kind == Codex && source == CodexSource::Bundled {
+        (binary, unavailable)
+    } else {
+        db.set_codex_source(source).unwrap();
+        (unavailable, binary)
+    };
+    let mut grants = CliGrants::new(root.path().join("runs"), bundle).unwrap();
     let limit = Duration::from_secs(20);
     let request_timeout = if case == "timeout" {
         Duration::from_millis(500)
@@ -239,6 +248,11 @@ fn installed(kind: Backend, case: &'static str) {
     let task = grants
         .submit(&db, &id, kind, "fixture", INPUT, KEY.into())
         .unwrap();
+    db.set_codex_source(match source {
+        CodexSource::Bundled => CodexSource::Local,
+        CodexSource::Local => CodexSource::Bundled,
+    })
+    .unwrap();
     let lease = db.claim(1, 1).unwrap().unwrap();
     assert_eq!(task.id, lease.task.id);
     let other = db.clone();
@@ -254,6 +268,32 @@ fn installed(kind: Backend, case: &'static str) {
     };
     assert_eq!(result, expected, "{kind:?} {case}");
     upstream.join().unwrap();
+    let records = grants.processes().snapshot();
+    if kind == Codex {
+        let row = &records[0];
+        assert_eq!(row["source"], source.as_str());
+        assert!(row["pid"].is_number());
+        assert!(row["startedAt"].is_number() && row["endedAt"].is_number());
+        assert_eq!(
+            row["status"],
+            match case {
+                "ok" => "succeeded",
+                "timeout" => "interrupted",
+                "cancel" => "cancelled",
+                _ => "failed",
+            }
+        );
+        if case == "ok" {
+            assert_eq!(row["exitCode"], 0);
+        }
+        assert!(row["reason"].is_string());
+        let raw = records.to_string();
+        for private in [KEY, INPUT, TEXT, root.path().to_str().unwrap()] {
+            assert!(!raw.contains(private));
+        }
+    } else {
+        assert_eq!(records, json!([]));
+    }
     assert_eq!(grants.run(&db, &lease), Err(CliError::Denied));
     assert_eq!(fs::read_dir(root.path().join("runs")).unwrap().count(), 0);
     let snapshot = serde_json::to_string(&db.snapshot().unwrap()).unwrap();
@@ -272,7 +312,7 @@ fn installed_clis() {
     );
     for kind in [Codex, Claude, Opencode] {
         for case in ["ok", "denied", "tool", "timeout", "cancel"] {
-            installed(kind, case);
+            installed(kind, case, CodexSource::Local);
         }
     }
 }
@@ -363,4 +403,28 @@ async fn only_the_intended_local_request_can_consume_a_turn() {
             "ticket replay must not reach an open listener"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires PONDS_TEST_CODEX pointing at the pinned executable"]
+fn codex_sources_and_one_time_authorization() {
+    installed(Codex, "ok", CodexSource::Local);
+    for case in ["ok", "denied", "tool", "timeout", "cancel"] {
+        installed(Codex, case, CodexSource::Bundled);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_bundle_does_not_redirect_a_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::open(dir.path().join("db")).unwrap();
+    let owner = db.create_assistant(None, "甲", true).unwrap();
+    let grants = CliGrants::new(dir.path().join("runs"), dir.path().join("missing")).unwrap();
+    let submit = || grants.submit(&db, &owner.id, Codex, "fixture", INPUT, KEY.into());
+    assert!(matches!(submit(), Err(CliError::Bundled)));
+    std::fs::write(dir.path().join("missing"), "wrong executable").unwrap();
+    assert!(matches!(submit(), Err(CliError::Bundled)));
+    assert!(db.snapshot().unwrap().tasks.is_empty());
 }

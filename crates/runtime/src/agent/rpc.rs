@@ -187,7 +187,7 @@ impl Session {
                     }
                     return Ok(Event::Final(answer.ok_or_else(|| {
                         TurnError::Interrupted(
-                            "内置 Codex 未收到最终消息，请检查供应商的 Responses 流式支持".into(),
+                            "Codex 未收到最终消息，请检查供应商的 Responses 流式支持".into(),
                         )
                     })?));
                 }

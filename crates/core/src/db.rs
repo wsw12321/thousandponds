@@ -129,6 +129,27 @@ fn check_channel(channel: &str) -> Result<()> {
 }
 
 impl Store {
+    pub fn codex_source(&self) -> Result<CodexSource> {
+        Ok(self
+            .connect()?
+            .query_row("SELECT source FROM desktop_codex WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .unwrap_or(CodexSource::Bundled))
+    }
+
+    pub fn set_codex_source(&self, source: CodexSource) -> Result<()> {
+        self.write(|db| {
+            db.execute(
+                "INSERT INTO desktop_codex(id,source) VALUES(1,?1)
+                 ON CONFLICT(id) DO UPDATE SET source=excluded.source",
+                [source],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn update_channel(&self) -> Result<String> {
         let channel: String = self
             .connect()?

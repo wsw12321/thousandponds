@@ -8,7 +8,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, sync::mpsc, thread, time::Duration};
-use thousandponds_core::{MAX_RESULT, MAX_ROUNDS, Protocol, Step};
+use thousandponds_core::{Backend, CodexSource, MAX_RESULT, MAX_ROUNDS, Protocol, Step};
 use tokio::{
     net::TcpListener,
     process::Command,
@@ -26,13 +26,13 @@ type Result<T> = std::result::Result<T, TurnError>;
 type Request = oneshot::Sender<Result<Turn>>;
 
 fn stopped() -> TurnError {
-    TurnError::Interrupted("内置 Codex 连接中断或超时，请核对任务后再重试".into())
+    TurnError::Interrupted("Codex 连接中断或超时，请核对任务后再重试".into())
 }
 fn invalid() -> TurnError {
-    TurnError::Failed("内置 Codex 返回了不支持的事件或工具请求，已停止".into())
+    TurnError::Failed("Codex 返回了不支持的事件或工具请求，已停止".into())
 }
 fn missing() -> TurnError {
-    TurnError::Failed("内置 Codex 0.178.0 缺失或校验失败，请重新安装千潭阁".into())
+    TurnError::Failed(cli::CliError::Bundled.message().into())
 }
 
 #[derive(Clone, Copy)]
@@ -100,15 +100,27 @@ fn provider(job: &Job<'_>, target: Destination, requests: mpsc::Receiver<Request
 
 fn start(binary: &Path, job: &Job<'_>, target: Destination) -> Result<Option<String>> {
     job.check()?;
-    if !binary.is_absolute() || !binary.symlink_metadata().is_ok_and(|m| m.is_file()) {
-        return Err(missing());
-    }
-    #[cfg(unix)]
-    cli::verify_native(binary, thousandponds_core::Backend::Codex).map_err(|_| missing())?;
-    #[cfg(windows)]
-    let _pinned = cli::verify_agent(binary).map_err(|_| missing())?;
+    let local_error = |_| {
+        TurnError::Failed(
+            "本机 Codex 0.178.0 未安装或校验失败，请检查安装或在全局设置中选择内置版本".into(),
+        )
+    };
+    let (binary, _pinned) = match job.attempt.source {
+        CodexSource::Bundled => (
+            binary.to_owned(),
+            cli::verify_bundled(binary).map_err(|_| missing())?,
+        ),
+        CodexSource::Local => {
+            let path = cli::verified_native(Backend::Codex).map_err(local_error)?;
+            #[cfg(windows)]
+            let pinned = cli::verify_native(&path, Backend::Codex).map_err(local_error)?;
+            #[cfg(unix)]
+            let pinned = vec![];
+            (path, pinned)
+        }
+    };
     let profile = interactive::profile().map_err(TurnError::Failed)?;
-    let cmd = interactive::agent_command(binary, profile.path()).map_err(TurnError::Failed)?;
+    let cmd = interactive::agent_command(&binary, profile.path()).map_err(TurnError::Failed)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -237,10 +249,18 @@ async fn launch(
         cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
     job.check()?;
+    #[cfg(unix)]
+    if job.attempt.source == CodexSource::Local {
+        // Recheck after profile setup, just before handing over the scoped environment.
+        cli::verify_native(Path::new(cmd.get_program()), Backend::Codex)
+            .map_err(|_| TurnError::Failed("本机 Codex 在启动前未通过复核".into()))?;
+        job.check()?;
+    }
     let mut child = Command::from(cmd)
         .kill_on_drop(true)
         .spawn()
-        .map_err(|_| missing())?;
+        .map_err(|_| TurnError::Failed("Codex 进程启动失败，请检查安装和执行权限".into()))?;
+    job.attempt.spawned(child.id());
     let mut rpc = rpc::Session::attach(&mut child)?;
     let cancelled = async {
         loop {
@@ -265,15 +285,28 @@ async fn launch(
     }
     drop(rpc);
     drop(relay);
-    match timeout(Duration::from_secs(2), child.wait()).await {
-        Ok(Ok(status)) if status.success() => (),
-        _ => {
-            let _ = child.kill().await;
-            if matches!(result, Ok(Some(_))) {
-                return Err(stopped());
-            }
+    let exited = match timeout(Duration::from_secs(2), child.wait()).await {
+        Ok(Ok(status)) => {
+            job.attempt.exited(status.code());
+            status.success()
         }
-    }
+        _ => {
+            if child.kill().await.is_err() {
+                job.attempt.finish(
+                    crate::processes::Status::Interrupted,
+                    "进程回收失败，无法确认 Codex 已退出",
+                );
+            }
+            false
+        }
+    };
+    let result = if !exited && matches!(result, Ok(Some(_))) {
+        Err(stopped())
+    } else {
+        result
+    };
+    // The blocking provider adapter can outlive the child after cancellation.
+    job.complete(&result);
     result
 }
 

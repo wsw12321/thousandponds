@@ -2,6 +2,7 @@
 use crate::{
     cli::CliGrants,
     credentials::{ApiKey, Vault, service_key},
+    processes::{Attempt, Processes, Status},
     responses::TurnError,
 };
 use serde_json::{Value, json};
@@ -66,6 +67,7 @@ struct State {
     stopping: AtomicBool,
     healthy: AtomicBool,
     live: Live,
+    processes: Processes,
     // Jobs and owner mutations may run together. Installation needs both
     // exclusive access and a drained queue. An idle poll is safe to wait for.
     activity: RwLock<()>,
@@ -79,13 +81,23 @@ impl Worker {
         grants: CliGrants,
         binary: PathBuf,
     ) -> Result<Self, String> {
-        Self::with_runtime(store, vault, Arc::new(Installed(grants, binary)))
+        let processes = grants.processes().clone();
+        Self::with_processes(store, vault, Arc::new(Installed(grants, binary)), processes)
     }
 
     pub fn with_runtime(
         store: Store,
         vault: Arc<dyn Vault>,
         runtime: Arc<dyn Runtime>,
+    ) -> Result<Self, String> {
+        Self::with_processes(store, vault, runtime, Processes::default())
+    }
+
+    fn with_processes(
+        store: Store,
+        vault: Arc<dyn Vault>,
+        runtime: Arc<dyn Runtime>,
+        processes: Processes,
     ) -> Result<Self, String> {
         store.recover().map_err(|_| "无法恢复本机任务队列")?;
         let state = Arc::new(State {
@@ -95,6 +107,7 @@ impl Worker {
             stopping: AtomicBool::new(false),
             healthy: AtomicBool::new(true),
             live: Live::default(),
+            processes,
             activity: RwLock::new(()),
             polling: Mutex::new(()),
         });
@@ -107,6 +120,10 @@ impl Worker {
             state,
             dispatcher: Mutex::new(Some(dispatcher)),
         })
+    }
+
+    pub(crate) fn codex_processes(&self) -> Value {
+        self.state.processes.snapshot()
     }
 
     pub(crate) fn live(&self) -> Value {
@@ -282,14 +299,23 @@ impl State {
         let bound = self.store.runtime_service(service_id).map_err(storage)?;
         let key = service_key(&self.store, self.vault.as_ref(), &bound)
             .map_err(|_| TurnError::Failed("无法读取此模型服务的凭证，请检查系统凭证库".into()))?;
-        self.runtime.agent(&Job {
+        let attempt = self
+            .processes
+            .start(&lease.task.id, self.store.codex_source().map_err(storage)?);
+        let job = Job {
+            attempt: &attempt,
             store: &self.store,
             lease,
             bound: &bound,
             key: &key,
             stopping: &self.stopping,
             live: &self.live,
-        })
+        };
+        let result = self.runtime.agent(&job);
+        // Covers pre-spawn failures. An already reaped child keeps its first
+        // outcome even when provider or temporary-profile cleanup finishes later.
+        job.complete(&result);
+        result
     }
 }
 
@@ -298,6 +324,7 @@ pub(crate) type Live = Mutex<HashMap<String, String>>;
 /// Only a leased job can issue provider requests or execute a dynamic tool.
 /// Credentials and the execution token are never accessible via desktop IPC.
 pub struct Job<'a> {
+    pub(crate) attempt: &'a Attempt<'a>,
     pub(crate) store: &'a Store,
     pub(crate) lease: &'a Lease,
     pub bound: &'a RuntimeService,
@@ -307,6 +334,24 @@ pub struct Job<'a> {
 }
 
 impl Job<'_> {
+    pub(crate) fn complete(&self, result: &Result<Option<String>, TurnError>) {
+        let (status, reason) = match result {
+            Ok(Some(_)) => (Status::Succeeded, "已收到完整回复，执行结束"),
+            Ok(None) => (Status::Waiting, "已分派任务，释放进程等待下级"),
+            Err(_) if matches!(self.store.active(self.lease), Ok(false)) => {
+                (Status::Cancelled, "任务已取消")
+            }
+            Err(TurnError::Failed(_)) => {
+                (Status::Failed, "启动、服务或响应校验失败，请查看任务记录")
+            }
+            Err(TurnError::Interrupted(_)) => (
+                Status::Interrupted,
+                "连接、执行或进程回收中断，请核对任务记录",
+            ),
+        };
+        self.attempt.finish(status, reason);
+    }
+
     pub fn check(&self) -> Result<(), TurnError> {
         if self.stopping.load(Ordering::Acquire)
             || !self.store.active(self.lease).map_err(storage)?

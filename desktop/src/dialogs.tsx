@@ -1,8 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { AlertCircle, ChevronRight, Server, SlidersHorizontal, Trash2, X } from 'lucide-react'
-import { agentEngine, dateTime, describe, protocols, shortId, unfinished, type Assistant, type Service } from './ipc'
+import {
+  agentEngine, dateTime, describe, protocols, shortId, unfinished, type Assistant, type CodexSource, type Service,
+} from './ipc'
 import { useApp, type Modal } from './state'
 import { ProviderForm, ProviderChoice, useBinding } from './providers'
+import { CodexProcesses } from './processes'
 import { Interactive } from './interactive'
 import { UpdateSettings } from './updates'
 
@@ -299,10 +302,24 @@ function Settings() {
             <option value="ctrl">Ctrl + Enter 发送，Enter 或 Shift + Enter 换行</option>
           </select>
         </label>
-        <div className="row">
-          <h3>助手引擎</h3>
-          <small className="push">{agentEngine}</small>
-        </div>
+        <label>
+          助手 Codex 来源
+          <select
+            value={snapshot.codexSource}
+            disabled={busy}
+            onChange={(e) => void write(
+              { op: 'set_codex_source', source: e.target.value as CodexSource },
+              '助手 Codex 来源已更新',
+            )}
+          >
+            <option value="bundled">{agentEngine('bundled')}（默认）</option>
+            <option value="local">{agentEngine('local')}（需自行安装）</option>
+          </select>
+        </label>
+        <small>
+          助手模型服务在启动进程时选用此来源。{snapshot.cliTextSupported && 'Codex 单次文本任务在提交时固定来源。'}
+          校验失败时停止，授权和计费方式不变。交互式 CLI 仍需本机安装。
+        </small>
         <label className="check">
           <input
             type="checkbox"
@@ -355,6 +372,8 @@ function Body({ modal }: { modal: Modal }) {
       return <Create parent={modal.parent} />
     case 'interactive':
       return <Interactive initial={modal.backend} />
+    case 'processes':
+      return <CodexProcesses />
     case 'settings':
       return <Settings />
     case 'record':
@@ -407,8 +426,9 @@ export function Dialogs({ modal }: { modal: Modal }) {
       }
       aria-labelledby={
         modal.name === 'interactive' ? 'terminal-title'
-          : modal.name === 'settings' ? 'settings-title'
-            : modal.name === 'provider' ? 'provider-title' : undefined
+          : modal.name === 'processes' ? 'processes-title'
+            : modal.name === 'settings' ? 'settings-title'
+              : modal.name === 'provider' ? 'provider-title' : undefined
       }
       ref={dialog}
       onCancel={(e) => {

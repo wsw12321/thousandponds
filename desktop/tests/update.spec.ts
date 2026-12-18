@@ -3,6 +3,7 @@ import type { Reply, Snapshot, UpdateRequest, UpdateStatus } from '../src/ipc'
 import { connect } from './fixture'
 
 const snapshot: Snapshot = {
+  codexSource: 'bundled', codexProcesses: [],
   providers: [], assistants: [], services: [], tasks: [], sessions: [], memories: [], events: [],
   workerRunning: true, autostart: false, keychainSupported: true, cliTextSupported: false,
 }

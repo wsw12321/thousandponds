@@ -12,7 +12,7 @@ import {
   SquareTerminal,
   Waves,
 } from 'lucide-react'
-import { type Assistant, type ID, type Task, agentEngine, clients, shortId, unfinished } from './ipc'
+import { type Assistant, type ID, type Task, agentEngine, clients, codexNames, shortId, unfinished } from './ipc'
 import { useApp } from './state'
 import { Avatar, Jump } from './shared'
 import { Conversation } from './conversation'
@@ -244,12 +244,12 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                 disabled={busy}
                 onChange={(e) => switchBackend(e.target.value as Task['backend'])}
               >
-                <option value="responses">{agentEngine}</option>
+                <option value="responses">{agentEngine(snapshot.codexSource)}</option>
                 {snapshot.cliTextSupported && (
-                  <optgroup label="本机单次文本工具">
+                  <optgroup label="单次文本工具">
                     {Object.entries(clients).map(([key, client]) => (
                       <option key={key} value={key}>
-                        {client.name} · 单次文本
+                        {key === 'codex' ? codexNames[snapshot.codexSource] : client.name} · 单次文本
                       </option>
                     ))}
                   </optgroup>

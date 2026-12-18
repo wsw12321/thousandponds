@@ -117,6 +117,13 @@ impl Store {
                  channel TEXT NOT NULL CHECK(channel IN ('stable','preview'))
              ) STRICT;",
         )?;
+        // Store only the owner-selected source, never a program path or arguments.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS desktop_codex (
+                 id INTEGER PRIMARY KEY CHECK(id=1),
+                 source TEXT NOT NULL CHECK(source IN ('bundled','local'))
+             ) STRICT;",
+        )?;
         tx.execute_batch(include_str!("providers.sql"))?;
         // Keep v1 single-child records untouched. For a batch, child_id
         // identifies the first task and this table stores the whole ordered set.
