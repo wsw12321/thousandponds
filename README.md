@@ -4,7 +4,7 @@
 
 ## 运行本地桌面版
 
-当前是开发版。已在 Linux 验证桌面入口和离线协议。发布目标为 macOS，系统钥匙串、签名安装、真实模型服务及 24 小时连续待命仍待实机验收。参见[实测记录与截图](docs/v1/验收记录.md)。
+当前是开发版。[Windows x64 构建与实机清单](docs/v1/Windows实机清单.md)列出未签名 NSIS 安装包的生成方式、系统要求、支持的原版 CLI 和实测范围。Linux 桌面入口和离线协议见[实测记录与截图](docs/v1/验收记录.md)。macOS 系统钥匙串、签名安装、真实模型服务及 24 小时连续待命仍待实机验收。
 
 准备 Node.js 24、Rust 和 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)，从仓库根目录运行。
 
@@ -16,7 +16,7 @@ npm start
 
 本人开发项目时，从侧栏打开[交互式 CLI](docs/v1/交互式CLI使用与验收.md)，选择 Codex、Claude Code 或 OpenCode。可保留原版登录，或在终端输入本次 API 地址、模型和密钥。独立 API 配置不注销日常账号。实际计费由提供方决定。
 
-助手任务另行授权。Responses 需要安全凭证库。CLI 单次文本任务使用独立 API Key 和空目录。退出桌面后台请使用托盘菜单，独立终端需要单独结束。
+助手任务另行授权。Responses 需要安全凭证库。Windows 的助手任务仅提供 Responses，三款 CLI 须由本人从侧栏打开。支持 CLI 单次文本任务的平台使用独立 API Key 和空目录。退出桌面后台请使用托盘菜单，独立终端需要单独结束。
 
 [桌面运行与数据位置](docs/v1/桌面运行说明.md) · [macOS 预检与实机清单](docs/v1/macOS实机清单.md) · [离线测试](desktop/README.md) · [CLI 版本与权限](docs/v1/CLI运行约定.md) · [记忆选型](docs/v1/SQLite记忆验证.md)
 

@@ -1,0 +1,74 @@
+# Windows x64 构建、安装与验收
+
+本页适用于千潭阁 Windows x64 开发版。应用使用 Tauri 2、React、Rust 工作线程、SQLite 和系统 WebView2。安装包未签名，未发布。下方把桌面实测、原版程序启动配置和需要人操作的检查分开记录。
+
+## 从源码构建
+
+在有图形桌面的原生 x64 Windows 上，以普通用户准备 [Tauri Windows 依赖](https://v2.tauri.app/start/prerequisites/)。需要 Visual Studio 的 C++ 桌面开发工具、Windows SDK、Rustup、Node.js 24 和 [WebView2 Evergreen](https://developer.microsoft.com/microsoft-edge/webview2/)。首次构建需要联网下载依赖。命令从已检出的源码根目录在 PowerShell 7 中执行。每步检查成功后再继续。
+
+~~~powershell
+git rev-parse HEAD
+rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+$env:RUSTUP_TOOLCHAIN = '1.100.1-x86_64-pc-windows-msvc'
+$env:CARGO_TARGET_DIR = Join-Path $PWD 'target'
+Push-Location desktop
+npm ci --no-audit --no-fund
+npm run tauri build -- --bundles nsis -- --locked
+Pop-Location
+$setup = Get-Item -LiteralPath 'target/release/bundle/nsis/千潭阁_0.1.0_x64-setup.exe'
+Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256
+~~~
+
+在 `desktop` 下运行 `npm start` 可直接构建和启动开发版，会使用当前用户的真实数据目录。验收安装、开机登录项及卸载时请用安装版，在独立的空白测试用户下操作。调试版和安装版不要并行运行。安装包包含版本和时间等构建信息，不同环境或重复构建的摘要可能不同。校验摘要只确认特定文件的字节，不能替代发布者签名。遇到安全策略或 SmartScreen 拦截时保持系统防护开启。
+
+## 首次使用
+
+1. 打开自己核对过的安装包。按[当前用户 NSIS 配置](../../desktop/src-tauri/tauri.windows.conf.json)安装，默认路径为 `%LOCALAPPDATA%\千潭阁\thousandponds.exe`。安装器提供简体中文和英文。缺少 WebView2 时由[官方引导器](https://v2.tauri.app/distribute/windows-installer/)联网补齐。离线设备需事先备好 WebView2。
+2. 从开始菜单打开千潭阁。侧栏底部「运行设置」可查看后台状态，选择「开启登录时启动」。只登记 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `千潭阁` 字符串，值为带双引号的应用路径和 `--background`。桌面只管理与当前程序匹配的值。路径与参数合计超过 260 个 UTF-16 代码单元或存在同名异值时不覆盖。任务管理器或组织策略仍可能禁止实际启动。
+3. 关闭窗口后工作线程继续运行。托盘菜单「打开千潭阁」或再次启动可恢复窗口。「退出并停止待命」会结束后台。独立终端需另行退出。睡眠、注销或关机期间不承诺在线。
+4. 需要手动操作项目时，打开侧栏「交互式 CLI」，选择工具、连接方式，阅读提示并确认本次项目授权。使用系统选择器选择本人拥有的本机项目。在单独打开的控制台再次核对目录、账号或端点，按提示本人输入 `yes`。项目路径只是启动目录。原版工具能按其权限读取其他文件，项目内容、插件或命令都可能影响运行。
+5. Windows 助手任务只允许授权的 Responses 服务。一次性 CLI 文本任务依赖 Unix 专用隔离，Windows 隐藏该选项并在后端拒绝。交互入口不接收任意程序、命令或脚本，不代替用户审批，不为助手创建任务或记忆。
+
+## 三款原版程序
+
+请从厂商可信渠道获取指定版本。参见 [Codex Windows 说明](https://developers.openai.com/codex/windows/)、[Claude Code 安装帮助](https://code.claude.com/docs/en/setup) 和 [OpenCode 安装说明](https://opencode.ai/docs/)。安装包不捆绑 CLI。只接受下面已核验的 x64 原生文件。程序从 Windows 已知文件夹查找，不依赖搜索路径、批处理、PowerShell 包装脚本或 WSL。升级后的新版本需重新核验，不能靠重命名通过。安装包和 CLI 的架构要求均不包括 ARM64 或 32 位 Windows。
+
+| 工具 | 支持的本机安装布局 | 独立 API 路径 |
+| --- | --- | --- |
+| [Codex 0.178.0](https://github.com/openai/codex/releases/tag/rust-v0.178.0) | [官方安装器](https://github.com/openai/codex/blob/rust-v0.178.0/scripts/install/install.ps1)的 `%USERPROFILE%\.codex\packages\standalone\current` 须指向该目录下 `releases\0.178.0-x86_64-pc-windows-msvc`。也可将官方 `codex-package-x86_64-pc-windows-msvc.tar.gz` 的完整包目录放在 `%LOCALAPPDATA%\Programs\OpenAI\Codex`，包含 `bin\codex.exe`、`codex-package.json`、`codex-path` 与 `codex-resources` | Responses，`/v1/responses` |
+| [Claude Code 2.1.351](https://code.claude.com/docs/en/setup) | `%USERPROFILE%\.local\bin\claude.exe`。需要 Git Bash 的功能请按原版说明另备 Git for Windows，标准 `Program Files\Git\cmd` 可加入受限搜索路径 | Anthropic Messages，`/v1/messages` |
+| [OpenCode 2.6.1](https://github.com/anomalyco/opencode/releases/tag/v2.6.1) | 将官方 Windows x64 或 baseline ZIP 中的 `opencode.exe` 放在 `%LOCALAPPDATA%\Programs\OpenCode` 或 `%USERPROFILE%\.opencode\bin`。不支持 AVX2 的 CPU 仅允许 baseline | Chat Completions，`/v1/chat/completions` |
+
+另支持标准 `%APPDATA%\npm\node_modules` 下厂商原生包的平铺或嵌套安装。Codex 使用 `@openai/codex-win32-x64` 中的完整 vendor 包。Claude Code 使用 `@anthropic-ai/claude-code-win32-x64`，OpenCode 使用 `@opencode/cli-windows-x64` 或其 `-baseline` 包。后两者也检查对应主包安装后生成的原生 EXE。脚本、全局自定义前缀、未核验复制品或网络目录均不作为替代入口。
+
+可用 PowerShell 的 `Get-FileHash -LiteralPath $path -Algorithm SHA256` 核对所选程序，`$path` 为本机 EXE 的完整路径。比对[大小及主程序摘要](../../crates/runtime/src/cli/windows.rs)与 [Codex 附属文件清单](../../crates/runtime/src/cli/codex-windows-x64.sha256)。完整性核对覆盖 Codex 的隔离、执行及资源组件。每次进入控制台会重新查找程序，启动前再次校验并持有只读句柄。此处不提供下载执行脚本。
+
+## 连接方式与数据
+
+- **保留登录**沿用原版账户和本地配置，只传必要的路径及相应工具的有效配置目录。千潭阁不读取登录文件、令牌或账户余额。用户本人在原版界面检查实际服务商、账号、授权与费用。仅依靠自定义脚本、代理、环境密钥或非本地目录的登录可能不可用。
+- **独立 API**在控制台输入完整 HTTPS 地址和准确模型 ID，确认后再输入本次密钥。输入不回显。前台辅助进程使用本次服务地址与 Key，厂商进程只得到本机回环端点与随机口令。每次使用单独的 HOME、USERPROFILE、APPDATA、LOCALAPPDATA、XDG、临时目录及工具配置，不注销原有账号。策略、目录或校验有冲突时停止，不改用其他账户。只适用于获准自主选择服务的非受管个人环境。参看[完整协议与费用说明](交互式CLI使用与验收.md)。
+- **人工审批**保留原版登录和信任提示。控制台独立分配，拒绝管道代答。后台通过 [Job Object](https://learn.microsoft.com/windows/win32/procthread/job-objects)管理本次进程树。项目配置、恶意同用户程序和操作系统权限超出这些设置的隔离能力。不要选择不可信目录。拒绝共享可写目录、UNC、重解析点、设备路径、数据流及与应用私有目录重叠的项目。
+- **本机数据**位于 `%LOCALAPPDATA%\com.water555.thousandponds\local-v1`。SQLite 包含任务、正文、服务信息与凭据随机引用，不加密正文。应用检查目录 ACL、数据库相关文件和锁文件，拒绝不安全链接。备份前退出后台，保留完整目录。独立 API 临时目录位于同级的 `terminal-v1\session-*`。正常结束时清理，强杀或断电后可能残留。确认没有会话使用后再处理。
+- **服务凭据**由 [Windows 凭据管理器](https://learn.microsoft.com/windows/win32/api/wincred/nf-wincred-credwritew)保存为当前用户本机通用凭据 `thousandponds.responses.v1/<随机 UUID>`。地址、模型、Key 的 UTF-8 字节加两个分隔符合计最多 2560 字节。超过限制或系统拒绝时保存失败，不回退到明文。备份数据库不能迁移凭据。
+- **卸载**前先关闭登录启动，需要清除服务凭据时先解除所有助手的相关服务绑定。退出所有终端和托盘后台后，从 Windows「设置 → 应用」卸载。标准[卸载器](https://github.com/tauri-apps/tauri/blob/tauri-cli-v2.13.1/crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi#L647-L653)会删除同名登录项，默认保留用户数据。删除应用数据不会同时清除系统凭据。永久清理时，在凭据管理器中仅处理经本人确认属于本应用、且不再需要的条目。不要删除厂商登录项或仍在使用的配置。
+
+## 重复验证
+
+[自动验证](../../.github/workflows/windows-x64.yml)只在公开仓库的此开发分支使用标准 Windows Server 2022 运行器。脚本只对没有安装、数据、旧登录项和同名进程的空白用户运行。请勿在日常用户下运行，也不要传入来源不明的安装包。以下命令接续前面的构建步骤。凭据测试只创建、核对并删除一条随机的合成凭据。
+
+~~~powershell
+./scripts/windows_smoke.ps1 -Installer $setup.FullName -ConfirmDisposable
+cargo test --release --workspace --locked
+cargo test --release --locked -p thousandponds-runtime --lib credentials::tests::native_keychain_round_trip -- --ignored --exact
+cargo test --release --locked --manifest-path desktop/src-tauri/Cargo.toml
+~~~
+
+[冒烟脚本](../../scripts/windows_smoke.ps1)只为本次已安装的测试进程临时启用[本机 WebView2 测试端口](https://learn.microsoft.com/microsoft-edge/webview2/how-to/playwright)，通过 [Playwright](../../desktop/tests/windows-webview.mjs)操作内置页面。测试不输入凭据，不勾选项目授权，不调用真实服务。登录启动切换会修改该一次性用户的 HKCU。卸载检查会留下空白测试库，下次需换新用户。
+
+[原版包预检](../../scripts/windows_cli_fixture.py)仅在一次性 Windows CI 中下载并按固定 SHA-512 校验 npm 归档，只解出需要的文件。测试经过前台查找、过滤后的辅助进程环境和各工具启动参数构造。不会启动厂商程序或代答登录、信任与执行提示。
+
+### 仍需人工完成
+
+1. 在独立的 Windows 10/11 x64 测试桌面核对中文路径、显示缩放、托盘打开与退出、重新登录后隐藏启动、更新及卸载。缺少 WebView2 的设备单独检查引导器。若系统策略拒绝安装或启动，记录该限制。
+2. 在未登录的空白测试用户、无敏感文件的中文项目中，对三款原版程序各做两遍。保留登录模式只确认能看到原版界面或登录提示，随后退出。独立 API 模式仅使用经授权的 HTTPS 模拟上游与合成标记，核对地址、模型、隐藏输入和审批提示，拒绝实际更改。结束后检查该会话进程和临时目录消失，再开保留登录模式确认没有继承临时服务。禁止用脚本自动同意。
+3. 真实订阅、真实 Key、真实计费、签名与公开发行需要另行授权。本次不执行这些操作。

@@ -36,10 +36,12 @@ type Snapshot = {
   events: {seq: number, taskId: ID, assistantId: ID, kind: string, detail: string, createdAt: number}[]
   workerRunning: boolean
   autostart: boolean|null    // null 表示不可查询
+  cliTextSupported: boolean // 当前平台能否接受单次 CLI 文本任务，不表示已安装原版程序
   keychainSupported: boolean // 平台支持，锁定或授权失败在实际配置/执行时报错
 }
 ```
 
+- Windows 主窗口仅允许 WebView2 内置文档 `http://tauri.localhost/` 或其 `index.html`。Windows 原生后端返回 `cliTextSupported: false` 并拒绝 `submit_cli`，不会因此查找程序或创建任务。
 - [交互式 CLI](交互式CLI使用与验收.md)仅由本人点击启动。本次选择或更改工具、模式后均需确认。主进程仅接收上列四个字段。选目录由 Rust 调用原生对话框，WebView 不获得文件系统、终端或对话框插件权限。返回 `{ok:true,id:null}` 只表示启动请求已提交。取消或失败返回非敏感提示，不自动重试。目录、服务、密钥、模型、开发内容和结果不经此 IPC，也不产生数据库事件。
 - 初始化、写后及窗口恢复刷新 snapshot。可见时串行轮询，防止旧结果覆盖新状态。时间戳 Unix 毫秒。数组顺序、字段意义见[核心接口契约](核心接口契约.md)。已删除助手保留历史身份。历史会话不可跨助手或版本继续。
 - 创建助手返回助手 ID，configure 返回服务 ID，submit / submit_cli 返回任务 ID，add_memory 返回记忆 ID。通过返回的任务 ID 查 sessionId。Responses 确认时一并提交用户审阅过的 serviceId，入队事务内再次核验绑定；若此时已切换服务则要求重新确认。服务切换显式选择同水系的活动绑定版本。切换后旧版本无人使用才由 Rust 回收钥匙串引用。
