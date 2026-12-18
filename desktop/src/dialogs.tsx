@@ -3,6 +3,7 @@ import { AlertCircle, KeyRound, LockKeyhole, Trash2, X } from 'lucide-react'
 import { dateTime, describe, shortId, tools, unfinished, type Assistant, type Service } from './ipc'
 import { useApp, type Modal } from './state'
 import { Interactive } from './interactive'
+import { UpdateSettings } from './updates'
 
 function Submit({ label, disabled, danger }: { label: string; disabled?: boolean; danger?: boolean }) {
   const { busy, show } = useApp()
@@ -442,10 +443,10 @@ function RecordMemory({ owner }: { owner?: string }) {
 }
 
 function Settings() {
-  const { snapshot, write, busy, offline } = useApp()
+  const { snapshot, write, busy, offline, updater } = useApp()
   return (
     <>
-      <h2>运行设置</h2>
+      <h2 id="settings-title">运行设置</h2>
       <dl>
         <dt>本机后台</dt>
         <dd>{offline ? '连接已断开' : snapshot.workerRunning ? '运行中' : '已停止'}</dd>
@@ -464,6 +465,7 @@ function Settings() {
           {snapshot.autostart ? '关闭' : '开启'}登录时启动
         </button>
       )}
+      <UpdateSettings updater={updater} blocked={busy} />
     </>
   )
 }
@@ -523,7 +525,9 @@ export function Dialogs({ modal }: { modal: Modal }) {
   return (
     <dialog
       className={modal.name === 'interactive' ? 'terminal-dialog' : undefined}
-      aria-labelledby={modal.name === 'interactive' ? 'terminal-title' : undefined}
+      aria-labelledby={
+        modal.name === 'interactive' ? 'terminal-title' : modal.name === 'settings' ? 'settings-title' : undefined
+      }
       ref={dialog}
       onCancel={(e) => {
         e.preventDefault()

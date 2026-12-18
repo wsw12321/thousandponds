@@ -1,7 +1,25 @@
 export type ID = string
 export type Cli = 'codex' | 'claude' | 'opencode'
 export type ConnectionMode = 'login' | 'api'
+export type UpdateChannel = 'stable' | 'preview'
+export type UpdateRequest =
+  | { op: 'update_status' }
+  | { op: 'set_update_channel'; channel: UpdateChannel }
+  | { op: 'check_update' }
+  | { op: 'install_update'; version: string; channel: UpdateChannel; authorized: true }
+  | { op: 'open_releases' }
+export type UpdateStatus = {
+  currentVersion: string
+  channel: UpdateChannel
+  availability: 'ready' | 'unconfigured' | 'unsupported' | 'not_installed'
+  phase: 'idle' | 'checking' | 'available' | 'current' | 'ahead' | 'downloading' | 'installing' | 'failed'
+  candidate: { version: string; notes: string; size: number } | null
+  downloaded: number
+  message: string | null
+}
+
 export type Command =
+  | UpdateRequest
   | { op: 'snapshot' }
   | { op: 'open_interactive'; backend: Cli; mode: ConnectionMode; authorized: true }
   | { op: 'create_assistant'; parentId: ID | null; name: string; deletable: boolean }
@@ -27,6 +45,7 @@ export type Command =
   | { op: 'set_autostart'; enabled: boolean }
 
 export type Reply =
+  | { ok: true; update: UpdateStatus }
   | { ok: true; snapshot: Snapshot } // 仅 snapshot
   | { ok: true; id: ID | null } // 写操作返回新建 ID，其他 null
   | { ok: false; error: string } // 可读中文。IPC 连接中断也可能 reject，不自动补发写操作
@@ -88,7 +107,7 @@ export type Assistant = Snapshot['assistants'][number]
 export type Service = Snapshot['services'][number]
 export type Memory = Snapshot['memories'][number]
 export type Task = Snapshot['tasks'][number]
-export type Write = Exclude<Command, { op: 'snapshot' }>
+export type Write = Exclude<Command, { op: 'snapshot' } | UpdateRequest>
 
 export const clients = {
   codex: { name: 'Codex', protocol: 'Responses' },

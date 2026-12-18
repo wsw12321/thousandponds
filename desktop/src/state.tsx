@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
+import { useUpdates } from './updates'
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import {
   describe,
@@ -45,6 +46,7 @@ export type Modal =
 function usePonds(data: Snapshot | null) {
   const [view, navigate] = useState<View>({ name: 'home' })
   const [modal, setModal] = useState<Modal | null>(null)
+  const updater = useUpdates(modal?.name === 'settings')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
@@ -150,6 +152,7 @@ function usePonds(data: Snapshot | null) {
   return {
     view,
     modal,
+    updater,
     show,
     go,
     snapshot,
