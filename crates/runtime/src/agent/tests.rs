@@ -652,8 +652,15 @@ fn desktop_fixture() -> (tempfile::TempDir, Desktop, Gateway, Value, Value) {
 }
 
 fn desktop_fixture_for(kind: Protocol) -> (tempfile::TempDir, Desktop, Gateway, Value, Value) {
+    desktop_fixture_model(kind, MODEL)
+}
+
+fn desktop_fixture_model(
+    kind: Protocol,
+    model: &str,
+) -> (tempfile::TempDir, Desktop, Gateway, Value, Value) {
     let gateway = Gateway {
-        model: MODEL.into(),
+        model: model.into(),
         protocol: kind,
         listener: TcpListener::bind("127.0.0.1:0").unwrap(),
         live: Live::default(),
@@ -664,11 +671,11 @@ fn desktop_fixture_for(kind: Protocol) -> (tempfile::TempDir, Desktop, Gateway, 
     let send = |req| send(&desktop, req);
     let supplier = send(
         json!({"op":"save_provider","id":null,"name":"受控测试","url":"https://gateway.example.invalid/custom/v1",
-        "apiKey":KEY,"protocol":kind,"models":[],"customModels":[MODEL],"defaultModel":MODEL,"isDefault":true}),
+        "apiKey":KEY,"protocol":kind,"models":[],"customModels":[model],"defaultModel":model,"isDefault":true}),
     );
     let assistant = send(
         json!({"op":"create_assistant","parentId":null,"name":"主助手","deletable":false,
-        "providerId":supplier["id"],"model":MODEL,"allowDelegation":true}),
+        "providerId":supplier["id"],"model":model,"allowDelegation":true}),
     );
     let snapshot = || send(json!({"op":"snapshot"}))["snapshot"].take();
     let service = snapshot()["assistants"][0]["serviceId"].clone();

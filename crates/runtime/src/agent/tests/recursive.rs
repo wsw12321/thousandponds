@@ -53,9 +53,72 @@ fn task<'a>(view: &'a Value, prompt: &str) -> &'a Value {
 
 fn coordination_input(request: &Value) -> Value {
     assert!(request.get("tools").is_none());
+    assert!(request.get("tool_choice").is_none());
+    assert!(request.get("text").is_none());
     assert_eq!(request["store"], false);
     assert_eq!(request["input"][0]["role"], "user");
     serde_json::from_str(request["input"][0]["content"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+#[ignore = "requires the packaged Codex executable"]
+fn same_responses_service_handles_standard_and_recursive_turns_with_metadata() {
+    use thousandponds_core::Protocol;
+
+    let model = "gpt-6.3-astra";
+    let (_dir, desktop, gateway, assistant, service) =
+        super::desktop_fixture_model(Protocol::Openai, model);
+    let snapshot = || send(&desktop, json!({"op":"snapshot"}))["snapshot"].take();
+    let reply =
+        |socket, value| native::split_text(socket, model, value, "", || {}, super::End::IdOnly);
+    for recursive in [false, true] {
+        let result = send(
+            &desktop,
+            json!({"op":"submit","assistantId":assistant["id"],"sessionId":null,
+                "serviceId":service,"prompt":PROMPT,"authorized":true,"recursive":recursive}),
+        );
+        if recursive {
+            let (socket, request) = gateway.receive("/custom/v1");
+            assert_eq!(coordination_input(&request)["prompt"], PROMPT);
+            assert_eq!(snapshot()["codexProcesses"].as_array().unwrap().len(), 1);
+            reply(socket, r#"{"kind":"leaf","reason":"单项检查"}"#);
+        }
+        let (socket, request) = gateway.next();
+        assert_eq!(native::has_tool(&request, "list_children"), !recursive);
+        assert!(!native::has_tool(&request, "project_list"));
+        reply(socket, RESULT);
+        let start = Instant::now();
+        loop {
+            let view = snapshot();
+            let row = view["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == result["id"])
+                .unwrap();
+            if row["status"] == "succeeded" {
+                assert_eq!(row["result"], RESULT);
+                assert_eq!(row["phase"], if recursive { "leaf" } else { "standard" });
+                break;
+            }
+            assert!(start.elapsed() < DEADLINE, "{row:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    desktop.shutdown();
+    let view = snapshot();
+    assert_eq!(view["tasks"].as_array().unwrap().len(), 2);
+    let processes = view["codexProcesses"].as_array().unwrap();
+    assert_eq!(processes.len(), 2);
+    assert!(
+        processes
+            .iter()
+            .all(|p| p["source"] == "bundled" && p["status"] == "succeeded")
+    );
+    assert_eq!(
+        gateway.listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]

@@ -144,13 +144,30 @@ fn conflict() -> TurnError {
     TurnError::Failed("Responses 前后返回的结果不一致，已停止本轮协调".into())
 }
 
+fn unexpected_tool() -> TurnError {
+    TurnError::Failed("本轮只允许文本回复，模型却返回了工具调用，已停止协调".into())
+}
+
+fn invalid_item() -> TurnError {
+    TurnError::Failed("Responses 输出项的类型、角色或正文格式不符合要求".into())
+}
+
+fn has_call(value: &Value) -> bool {
+    !value["function_call"].is_null()
+        || (!value["tool_calls"].is_null()
+            && !value["tool_calls"].as_array().is_some_and(Vec::is_empty))
+}
+
 fn check_failure(response: &Value) -> Result<(), TurnError> {
+    if has_call(response) {
+        return Err(unexpected_tool());
+    }
     if !response["error"].is_null() || response["status"] == "failed" {
         return Err(failed());
     }
     if matches!(
         response["status"].as_str(),
-        Some("cancelled" | "incomplete")
+        Some("cancelled" | "canceled" | "incomplete")
     ) || !response["incomplete_details"].is_null()
     {
         return Err(incomplete(response));
@@ -160,6 +177,9 @@ fn check_failure(response: &Value) -> Result<(), TurnError> {
 
 fn check_item(item: &Value) -> Result<(), TurnError> {
     check_failure(item)?;
+    if item["type"].as_str().is_some_and(|t| t.ends_with("_call")) {
+        return Err(unexpected_tool());
+    }
     if item["content"]
         .as_array()
         .is_some_and(|parts| parts.iter().any(|p| p["type"] == "refusal"))
@@ -172,7 +192,7 @@ fn check_item(item: &Value) -> Result<(), TurnError> {
             && item["phase"] != "final_answer")
         || (!item["role"].is_null() && item["role"] != "assistant")
     {
-        return Err(protocol());
+        return Err(invalid_item());
     }
     Ok(())
 }
@@ -181,12 +201,15 @@ fn append(item: &Value, text: &mut Option<String>) -> Result<(), TurnError> {
     check_item(item)?;
     if item["type"] == "reasoning" {
         if !item["status"].is_null() && item["status"] != "completed" {
-            return Err(protocol());
+            return Err(incomplete(item));
         }
         return Ok(());
     }
-    if item["role"] != "assistant" || item.get("status").is_some_and(|s| s != "completed") {
-        return Err(protocol());
+    if item["role"] != "assistant" {
+        return Err(invalid_item());
+    }
+    if item.get("status").is_some_and(|s| s != "completed") {
+        return Err(incomplete(item));
     }
     // Distinguish a commentary-only message list from a missing output list.
     // A gateway dropping phase in the final envelope must not promote a draft.
@@ -194,13 +217,18 @@ fn append(item: &Value, text: &mut Option<String>) -> Result<(), TurnError> {
     if item["phase"] == "commentary" {
         return Ok(());
     }
-    for part in item["content"].as_array().ok_or_else(protocol)? {
+    // Parts may form a single message. Never assemble a valid decision
+    // (including a project review) from two different partial messages.
+    if !text.is_empty() {
+        return Err(conflict());
+    }
+    for part in item["content"].as_array().ok_or_else(invalid_item)? {
         if part["type"] != "output_text" {
-            return Err(protocol());
+            return Err(invalid_item());
         }
-        text.push_str(part["text"].as_str().ok_or_else(protocol)?);
+        text.push_str(part["text"].as_str().ok_or_else(invalid_item)?);
         if text.len() > 4 * MAX_RESULT {
-            return Err(protocol());
+            return Err(TurnError::Failed("Responses 最终回答超出长度限制".into()));
         }
     }
     Ok(())
@@ -223,7 +251,7 @@ fn completed(response: &Value, done: Option<String>) -> Result<String, TurnError
     }
     let mut text = None;
     if let Some(output) = response.get("output") {
-        for item in output.as_array().ok_or_else(protocol)? {
+        for item in output.as_array().ok_or_else(invalid_item)? {
             append(item, &mut text)?;
         }
     }
@@ -264,11 +292,17 @@ fn read_stream(response: impl std::io::Read) -> Result<String, TurnError> {
         let event = response_json(frame.as_bytes())?;
         check_failure(&event)?;
         check_failure(&event["response"])?;
-        if let Some(id) = event["response"].get("id") {
+        // Codex metadata can precede response.created or arrive after the
+        // final item. It names the response at the event level. Neither the
+        // SSE id nor an item id is a response identifier.
+        for id in [event.get("response_id"), event["response"].get("id")]
+            .into_iter()
+            .flatten()
+        {
             let id = id
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(protocol)?;
+                .ok_or_else(conflict)?;
             if response_id.get_or_insert_with(|| id.to_owned()) != id {
                 return Err(conflict());
             }
@@ -307,11 +341,35 @@ fn read_stream(response: impl std::io::Read) -> Result<String, TurnError> {
             }
             Some("response.incomplete") => return Err(incomplete(&event["response"])),
             Some("response.failed" | "error") => return Err(failed()),
+            Some("response.cancelled" | "response.canceled") => {
+                return Err(incomplete(&event["response"]));
+            }
             Some("response.refusal.delta" | "response.refusal.done") => return Err(refused()),
+            Some(
+                "response.function_call_arguments.delta"
+                | "response.function_call_arguments.done"
+                | "response.custom_tool_call_input.delta"
+                | "response.custom_tool_call_input.done",
+            ) => return Err(unexpected_tool()),
             Some("response.content_part.added" | "response.content_part.done")
                 if event["part"]["type"] == "refusal" =>
             {
                 return Err(refused());
+            }
+            // Only these out-of-band Codex/gateway notifications are inert.
+            // Their contents cannot provide an item, text or a terminal state.
+            Some(
+                "response.metadata"
+                | "codex.response.metadata"
+                | "codex.rate_limits"
+                | "responsesapi.websocket_timing"
+                | "keepalive",
+            ) if item.is_null()
+                && event["response"].is_null()
+                && event["part"].is_null()
+                && event["output"].is_null() =>
+            {
+                ()
             }
             Some(
                 "response.created"
@@ -321,10 +379,19 @@ fn read_stream(response: impl std::io::Read) -> Result<String, TurnError> {
                 | "response.content_part.done"
                 | "response.output_text.delta"
                 | "response.output_text.done"
-                | "response.output_text.annotation.added",
+                | "response.output_text.annotation.added"
+                | "response.reasoning_text.delta"
+                | "response.reasoning_text.done"
+                | "response.reasoning_summary_text.delta"
+                | "response.reasoning_summary_text.done"
+                | "response.reasoning_summary_part.added"
+                | "response.reasoning_summary_part.done",
             ) => (),
-            Some(name) if name.starts_with("response.reasoning_") => (),
-            _ => return Err(protocol()),
+            _ => {
+                return Err(TurnError::Failed(
+                    "Responses 事件流包含无法识别的事件，已停止协调，请核对供应商的流式协议".into(),
+                ));
+            }
         }
     }
     Err(interrupted())
