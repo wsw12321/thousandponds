@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import { Link2, LockKeyhole, Pencil, Plus, RefreshCw, Server, Star, Trash2 } from 'lucide-react'
+import { ArrowLeft, Link2, LockKeyhole, Pencil, Plus, RefreshCw, Server, Star, Trash2 } from 'lucide-react'
 import { useRef, useState, type FormEvent } from 'react'
 import { codexNames, protocols, type Binding, type Command, type Protocol, type Provider, type Reply, type Service } from './ipc'
 import { Empty, PageTitle } from './shared'
@@ -26,7 +26,7 @@ function ProviderCard({ provider }: { provider: Provider }) {
   const names = owners.map((a) => a.name).join('、')
   const fallback = isDefault && snapshot.providers.some((p) => p.id !== id)
   return (
-    <article className="panel provider-card">
+    <article className="panel provider-card" data-default={isDefault}>
       <div className="row">
         <span className="provider-icon"><Server size={20} /></span>
         <div className="grow">
@@ -87,6 +87,9 @@ export function ProviderPage() {
   const { snapshot: { providers, keychainSupported }, show, busy } = useApp()
   return (
     <div className="page providers">
+      <button className="text back-settings" onClick={() => show({ name: 'settings' })}>
+        <ArrowLeft size={15} />返回全局设置
+      </button>
       <PageTitle title="供应商设置" subtitle="新助手预选默认供应商的默认模型。修改默认项不会改变已有助手的选择。">
         <button className="outline" disabled={busy || !keychainSupported} onClick={() => show({ name: 'connect' })}>
           <Link2 size={16} />一键接入百川阁
@@ -102,7 +105,9 @@ export function ProviderPage() {
         </div>
       ) : (
         <div className="panel">
-          <Empty text="还没有供应商。添加首个供应商后，即可在各个水系中为助手选择模型。" />
+          <Empty text="还没有供应商。添加首个供应商后，即可在各个水系中为助手选择模型。">
+            <p>可通过百川阁接入，也可手动填写服务地址与模型。</p>
+          </Empty>
         </div>
       )}
     </div>

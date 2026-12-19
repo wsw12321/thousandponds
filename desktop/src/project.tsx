@@ -1,4 +1,4 @@
-import { Clock3, ShieldCheck } from 'lucide-react'
+import { Clock3, MessageCircleQuestion, ShieldCheck } from 'lucide-react'
 import { useState } from 'react'
 import {
   agentEngine, shortId, type ActiveGrant, type ID, type ProjectApproval, type ReviewHistory, type Task,
@@ -71,7 +71,7 @@ export function ProjectGrant({ modal }: { modal: Extract<Modal, { name: 'project
         <dt>技术询问</dt>
         <dd>{command.autonomous ? '完全自主模式 · 仍受操作授权限制' : '必要时由源泉向我提问'}</dd>
       </dl>
-      <p className="copy box project-prompt">{visible(command.prompt)}</p>
+      <p className="copy box project-prompt" tabIndex={0}>{visible(command.prompt)}</p>
       <p>
         {command.recursive ? '仅叶子助手执行，上级拆分并汇总。' : ''}
         本次任务{service.allowDelegation && '及其分派的子任务'}可读取此项目的代码，并将读取的内容发送给上述服务。
@@ -132,7 +132,7 @@ export function ProjectGrant({ modal }: { modal: Extract<Modal, { name: 'project
       {navigator.userAgent.includes('Windows') && (
         <small className="caution">Windows 上的构建和测试仅支持具备 MXC 的 Windows 11。缺少该沙箱时不会执行命令。</small>
       )}
-      <label className="check">
+      <label className="check project-consent">
         <input type="checkbox" checked={confirmed} disabled={busy || (delegated && !!invalid)} onChange={(e) => confirm(e.target.checked)} />
         我有权共享项目代码，同意本次授权{delegated && '及上述限时预授权'}
       </label>
@@ -178,7 +178,7 @@ export function GrantDetails({ treeId }: { treeId: ID }) {
       <dl>
         <dt>所属源泉</dt><dd>{visible(who(task.rootId))}</dd>
         <dt>项目目录</dt><dd><bdi>{visible(grant.path)}</bdi></dd>
-        <dt>任务</dt><dd className="project-prompt">#{shortId(treeId)} · {visible(task.prompt)}</dd>
+        <dt>任务</dt><dd className="project-prompt" tabIndex={0}>#{shortId(treeId)} · {visible(task.prompt)}</dd>
       </dl>
       <Scope grant={grant} />
       <p>撤销后，本次任务和下级的后续写入与离线命令恢复逐项审批。已写入的文件不会回滚。如需停止读取项目，请取消任务。</p>
@@ -204,7 +204,6 @@ export function ProjectRequests() {
   const roots = new Set([...pending.map(root), ...grants.map((grant) => tasks.get(grant.treeId)?.rootId)])
   return (
     <section className="project-requests" aria-label="根助手待办" aria-live="polite">
-      <ShieldCheck size={16} />
       <strong>{pending.length ? '根助手待办 · ' + pending.length : '项目预授权'}</strong>
       <div className="grow">
         {Array.from(roots).map((id) => (
@@ -218,7 +217,8 @@ export function ProjectRequests() {
                   key={approval.id} className="outline" aria-haspopup="dialog"
                   onClick={() => show({ name: 'review', approval })}
                 >
-                  <span className="cut">{task ? visible(who(task.assistantId)) : shortId(approval.taskId)} · {action}</span>
+                  {approval.kind === 'question' ? <MessageCircleQuestion size={15} /> : <ShieldCheck size={15} />}
+                  <span className="cut" title={action}>{task ? visible(who(task.assistantId)) : shortId(approval.taskId)} · {action}</span>
                   查看
                 </button>
               )
@@ -253,7 +253,7 @@ function ReviewChain({ item }: { item: ProjectApproval | ReviewHistory }) {
         </ol>
       )}
       {item.policy && <p><strong>授权规则</strong> {visible(item.policy)}</p>}
-      {item.risk && <p className="caution"><strong>风险</strong> {visible(item.risk)}</p>}
+      {item.risk && <p className="review-risk"><strong>风险</strong> {visible(item.risk)}</p>}
     </div>
   )
 }
@@ -332,7 +332,10 @@ export function ReviewProject({ approval }: { approval: ProjectApproval }) {
   }
   return (
     <>
-      <h2 id="project-title">{question ? '答复技术询问' : '审批项目操作'}</h2>
+      <h2 id="project-title">
+        {question ? <MessageCircleQuestion size={20} /> : <ShieldCheck size={20} />}
+        {question ? '答复技术询问' : '审批项目操作'}
+      </h2>
       <dl>
         <dt>汇总源泉</dt>
         <dd>{visible(who(task.rootId))}</dd>
@@ -340,7 +343,7 @@ export function ReviewProject({ approval }: { approval: ProjectApproval }) {
         <dt>申请助手</dt>
         <dd>{visible(who(task.assistantId))}{process && ' · ' + agentEngine(process.source)}</dd>
         <dt>任务</dt>
-        <dd className="project-prompt">#{shortId(taskId)} · {visible(task.prompt)}</dd>
+        <dd className="project-prompt" tabIndex={0}>#{shortId(taskId)} · {visible(task.prompt)}</dd>
         {sessionId && <><dt>会话</dt><dd>#{shortId(sessionId)}</dd></>}
         {expiresAt !== undefined && <><dt>答复期限</dt><dd>{expiry(expiresAt)} · 申请 {reviewId(id)}</dd></>}
         {!question && <><dt>本次操作</dt><dd><strong>{visible(action)}</strong></dd></>}
@@ -351,11 +354,11 @@ export function ReviewProject({ approval }: { approval: ProjectApproval }) {
           {before != null && (
             <>
               <h3>原文件</h3>
-              <pre className="box copy project-detail" tabIndex={0}>{visible(before)}</pre>
+              <pre className="box copy project-detail original" tabIndex={0}>{visible(before)}</pre>
             </>
           )}
           <h3>{before == null ? '新文件内容' : '写入后'}</h3>
-          <pre className="box copy project-detail" tabIndex={0}>{visible(after)}</pre>
+          <pre className="box copy project-detail proposed" tabIndex={0}>{visible(after)}</pre>
         </>
       )}
       <ReviewChain item={approval} />
@@ -370,7 +373,7 @@ export function ReviewProject({ approval }: { approval: ProjectApproval }) {
           <p>答复将发给当前模型{service && <bdi> {visible(service.model)}（{visible(service.url)}）</bdi>}，不会授予任何操作权限。</p>
         </>
       ) : (
-        <p>请核对代码变更和命令。构建与测试可能执行项目中的脚本，仅批准你信任的操作。</p>
+        <p className="warning">请核对代码变更和命令。构建与测试可能执行项目中的脚本，仅批准你信任的操作。</p>
       )}
       <footer>
         <button className="outline" onClick={() => show(null)}>稍后处理</button>

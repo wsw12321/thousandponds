@@ -234,10 +234,13 @@ ul, ol { list-style: none }
 }
 .project-path bdi { max-height: 54px; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap }
 .project-requests {
-  position: sticky; top: 0; z-index: 1; flex: none; padding: 9px 20px;
-  display: flex; align-items: center; gap: 10px; background: #fff4e3; color: #794713;
+  position: sticky; top: 0; z-index: 1; flex: none; padding: 6px var(--gutter);
+  display: flex; align-items: center; gap: 16px; background: #fff5e3; color: #784817;
 }
-.project-requests > div { overflow: auto; padding: 4px; max-height: 86px }
+.project-requests > strong { flex: none }
+.project-requests > div { overflow: auto; padding: 4px; max-height: 86px; overscroll-behavior: contain }
+.project-requests .outline { border-color: #efd6b2; padding-inline: 11px; font-weight: 500 }
+.project-requests .outline:hover:enabled { border-color: #c69350; background: #fffdf9 }
 .review-group { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 13px }
 .review-group + .review-group { margin-top: 7px }
 .review-group > span { max-width: min(25%,175px) }
@@ -247,6 +250,13 @@ ul, ol { list-style: none }
 dialog[aria-labelledby=project-title] { width: min(640px,94vw); max-height: 94vh }
 dialog[aria-labelledby=project-title] > * { flex: none }
 dialog[aria-labelledby=project-title] dd { white-space: pre-wrap }
+dialog[aria-labelledby=project-title] dl { background: var(--wash); padding: 12px 16px; border-radius: 10px }
+#project-title { display: flex; align-items: center; gap: 8px }
+#project-title svg { color: var(--green) }
+.project-consent { background: var(--mist); border-radius: var(--radius); padding: 10px 13px }
+.project-detail:is(.original,.proposed) { font-family: ui-monospace, Consolas, monospace; tab-size: 4 }
+.project-detail.original { background: #fff4ef; border-left: 3px solid #c36a4c }
+.project-detail.proposed { background: #e9f6ee; border-left: 3px solid #37895e }
 .grant-scope { display: grid; gap: 9px }
 .grant-scope fieldset { margin: 0; padding: 0; border: 0; min-width: 0 }
 .grant-scope legend { font-size: 13px; margin: 0 0 4px; padding: 0 }
@@ -263,7 +273,7 @@ dialog[aria-labelledby=project-title] dd { white-space: pre-wrap }
   top: 7px; left: -4px; border-radius: 50% }
 .review-chain strong { margin-right: 6px; font-size: 13px }
 .review-chain p { white-space: pre-wrap; unicode-bidi: plaintext }
-.review-chain .caution { color: #8d521d }
+.review-chain .review-risk { color: #8d521d; margin-top: 8px; background: #fff4e3; padding: 9px 12px; border-radius: var(--radius) }
 .project-prompt { max-height: 14vh; overflow-y: auto }
 .project-detail { margin: 0; font-size: 13px; max-height: 42vh; overflow: auto; flex: none; unicode-bidi: plaintext }
 @media (max-height: 720px) {
@@ -370,7 +380,16 @@ dialog {
   border: 0; border-radius: 18px; box-shadow: 0 24px 80px #052e3840;
 }
 dialog[open], form { display: flex; flex-direction: column; align-items: stretch; gap: 16px }
-dialog::backdrop { background: #0b2f3557; backdrop-filter: blur(3px) }
+dialog::backdrop { background: #13342e47; backdrop-filter: blur(2px) }
+dialog { overscroll-behavior: contain; scroll-padding-block: 15px }
+dialog :is(h2,h3) { overflow-wrap: anywhere }
+summary { list-style: none }
+summary::-webkit-details-marker { display: none }
+details:not(.process-list details) > summary::before {
+  display: inline-block; content: ""; margin: 0 10px 2px 3px; width: 6px; height: 6px;
+  border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg);
+}
+details[open]:not(.process-list details) > summary::before { transform: rotate(45deg) }
 dialog h2 { font-size: 19px; padding-right: 25px }
 dialog small svg { vertical-align: middle; margin-right: 5px }
 dialog button.close { position: absolute; top: 21px; right: 20px; color: var(--muted) }
@@ -438,11 +457,19 @@ dialog.terminal-dialog { width: min(552px,94vw) }
   .terminal footer { padding-top: 12px }
 }
 
-dialog[aria-labelledby=settings-title] { width: min(552px,94vw); gap: 12px }
-.preferences, .updates, .update-candidate { display: flex; flex: none; flex-direction: column; gap: 10px; min-width: 0 }
-.preferences { border-bottom: 1px solid var(--line) }
+dialog[aria-labelledby=settings-title] { width: min(900px,94vw); gap: 20px }
+.settings-grid { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 26px; flex: none }
+.preferences, .runtime-settings, .updates, .update-candidate { display: flex; flex: none; flex-direction: column; gap: 11px; min-width: 0 }
+.settings-grid h3 { color: var(--green); font-size: 15px }
+.preferences { border-right: 1px solid var(--line); padding-right: 24px; gap: 15px }
+.preferences .select-trigger { height: auto; min-height: 38px; padding-block: 7px }
+.preferences .select-trigger .cut { white-space: normal }
+.runtime-settings > .outline { align-self: start }
+.runtime-settings > dl { gap: 7px 16px }
+.runtime-settings .updates { margin-top: 8px }
 .preferences .check + small { margin-top: -7px }
-.preferences .rail-action { height: 46px; white-space: nowrap }
+.preferences .rail-action { height: 46px; white-space: nowrap; padding: 0 12px; background: var(--wash); color: var(--green) }
+.preferences .rail-action:hover { background: var(--mist) }
 .preferences .rail-action small { margin-left: auto }
 .preferences .rail-action svg:last-child { margin-left: 0 }
 .credential-settings { display: grid; gap: 8px }
@@ -456,7 +483,10 @@ dialog[aria-labelledby=settings-title] { width: min(552px,94vw); gap: 12px }
 .update-candidate strong { min-width: 0 }
 .update-candidate small.push { flex: none }
 @media (max-height: 760px) {
-  dialog[aria-labelledby=settings-title] { width: min(552px,94vw); max-height: 96vh; padding: 18px 24px; gap: 10px }
+  dialog[aria-labelledby=settings-title] { max-height: 96vh; padding: 18px 24px; gap: 13px }
+  .settings-grid { gap: 18px }
+  .preferences { padding-right: 18px; gap: 12px }
+  .runtime-settings { gap: 8px }
   dialog[aria-labelledby=settings-title] dl { row-gap: 4px }
   .updates, .update-candidate { gap: 8px }
   .updates { padding-top: 12px }
@@ -465,11 +495,19 @@ dialog[aria-labelledby=settings-title] { width: min(552px,94vw); gap: 12px }
   .update-candidate .copy { max-height: 4em }
 }
 
+@media (max-width: 760px) {
+  .settings-grid { grid-template-columns: minmax(0,1fr) }
+  .preferences { border-right: 0; padding-right: 0 }
+}
+.providers .back-settings { margin: 0 0 12px -4px }
 .providers .warning { margin-bottom: 18px }
+.providers .empty { background: var(--wash); border-radius: var(--panel-radius) }
 .provider-list {
   display: grid; grid-template-columns: repeat(auto-fill, minmax(min(390px,100%), 1fr)); gap: 16px
 }
-.provider-card { padding: 21px 22px 14px; display: flex; flex-direction: column }
+.provider-card { padding: 21px 22px 14px; display: flex; flex-direction: column; background: var(--wash); border-color: transparent }
+.provider-card[data-default=true] { background: #f1f8f4 }
+.provider-card .provider-icon { background: var(--surface) }
 .provider-icon {
   width: 42px; height: 42px; flex: none; display: grid; place-items: center;
   background: var(--mist); color: var(--green); border-radius: 11px
@@ -483,6 +521,9 @@ dialog.binding-dialog { width: min(536px,94vw) }
 .current-service dl { margin-top: 10px }
 .provider-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px }
 .provider-form { gap: 13px }
+.provider-form .provider-default { padding: 12px 14px; border-radius: 10px; background: var(--wash) }
+.provider-form .provider-default > .check { flex: none }
+.provider-form .provider-default .select-trigger { flex: none }
 .provider-form label:not(.check) + small, .provider-form .provider-key + small { margin-top: -7px }
 .provider-form .provider-key { align-items: end }
 .provider-default .check { margin-top: 25px }
@@ -504,7 +545,6 @@ dialog[aria-labelledby=processes-title] { width: min(552px,94vw) }
 .process-list summary {
   display: flex; align-items: center; gap: 10px; padding: 12px; cursor: pointer; border-radius: 9px; list-style: none;
 }
-.process-list summary::-webkit-details-marker { display: none }
 .process-list summary:hover, .process-list details[open] > summary { background: var(--mist); border-radius: var(--radius) }
 .process-list summary svg { color: var(--green) }
 .process-list details[open] summary svg { transform: rotate(90deg) }

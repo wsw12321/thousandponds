@@ -102,7 +102,7 @@ test('已有 Secret Service 时仅提示安装工具，取消和中断均不重�
   await s.dialog.getByRole('button', { name: '供应商设置' }).click()
   await expect(page.getByRole('button', { name: '一键接入百川阁' })).toBeDisabled()
   await expect(page.locator('.providers .warning')).toContainText('「全局设置」→「运行设置」检查凭证库')
-  await s.open.click()
+  await page.getByRole('button', { name: '返回全局设置' }).click()
   await s.check.click()
   await expect(s.region).toContainText('通过 APT 安装 libsecret-tools')
   await expect(s.region).not.toContainText('gnome-keyring')
