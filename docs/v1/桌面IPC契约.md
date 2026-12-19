@@ -67,6 +67,13 @@ type Reply =
   | { ok: false, error: string }     // 可读中文。IPC 连接中断也可能 reject，不自动补发写操作
 
 type Snapshot = {
+  codexSource: 'bundled' | 'local'
+  codexProcesses: {
+    id: number, taskId: ID, source: 'bundled' | 'local', pid: number|null,
+    startedAt: number, endedAt: number|null, exitCode: number|null,
+    status: 'starting'|'running'|'succeeded'|'waiting'|'failed'|'interrupted'|'cancelled',
+    reason: string|null
+  }[]
   providers: Provider[]
   assistants: {id: ID, rootId: ID, parentId: ID|null, creatorId: ID|null, name: string, deletable: boolean, serviceId: ID|null, createdAt: number, deletedAt: number|null}[]
   services: {id: ID, providerId: ID|null, protocol: Protocol, rootId: ID, url: string, model: string, allowDelegation: boolean, configured: boolean, createdAt: number}[]
@@ -90,7 +97,8 @@ type Snapshot = {
 - 仅 `availability: 'ready'` 允许检查和安装。Linux 的 `linux_manual` 表示安装方式或架构不支持，提示使用原包管理器或手动升级。`appimage_unavailable` 表示无法确认 AppImage 的运行方式、路径或权限安全。两种情况都保留发布页入口，禁止显示“已是最新版本”。WebView 不接收或指定安装路径、更新地址、公钥或启动参数。
 - Windows 主窗口仅允许 WebView2 内置文档 `http://tauri.localhost/` 或其 `index.html`。Windows 原生后端返回 `cliTextSupported: false` 并拒绝单次文本任务 `submit_cli`。此限制不影响 `submit` 使用[内置 Codex 助手](内置Codex助手.md)。
 - [交互式 CLI](交互式CLI使用与验收.md)仅由本人点击启动。本次选择或更改工具、模式后均需确认。主进程仅接收上列四个字段。选目录由 Rust 调用原生对话框，WebView 不获得文件系统、终端或对话框插件权限。返回 `{ok:true,id:null}` 只表示启动请求已提交。取消或失败返回非敏感提示，不自动重试。目录、服务、密钥、模型、开发内容和结果不经此 IPC，也不产生数据库事件。
-- 初始化、写后及窗口恢复时刷新 `snapshot`。窗口可见且有排队、运行或等待任务时，约每 300 毫秒轮询一次，其他可见时段约每 2.5 秒一次。读请求串行，写操作等待在途读结束。时间戳为 Unix 毫秒，数组顺序及字段含义见[核心接口契约](核心接口契约.md)。
+- 初始化、写后及窗口恢复时刷新 `snapshot`。窗口可见且有活动进程记录或排队、运行、等待任务时，约每 300 毫秒轮询一次，其他可见时段约每 2.5 秒一次。读请求串行，写操作等待在途读结束。时间戳为 Unix 毫秒，数组顺序及字段含义见[核心接口契约](核心接口契约.md)。
+- `codexProcesses` 先列活动记录，再列最近 64 条结束记录。按 `endedAt === null` 判断记录是否仍活动。`waiting` 表示进程已完成分派，任务可在之后恢复。每次尝试的 `id` 在本次后台运行中唯一。侧栏按 `taskId` 查任务的 `assistantId`，只列已有 PID、运行状态或退出码佐证的进程。详情从当前快照读取，刷新时复核记录编号、任务编号与开始时间。事件和审阅只关联到任务。查看进程不发送写请求。
 - `snapshot.live` 映射任务 ID 到当前累计的可见输出。前端按任务 ID 替换预览内容，优先显示 `task.result`。工作线程结束本次执行时清理预览，包含挂起等待子任务的情形。任务快速结束或 Chat Completions、Claude Messages 返回普通 JSON 时可能没有中间文本。Responses 直连要求供应商支持 [Codex 原生流式事件](内置Codex助手.md)。工具进度从 `events` 中的 `kind='tool'` 读取，子任务按 `parentId` 关联。预览不作为工具授权或持久化结果。
 - 「全局设置」中的发送快捷键和新助手默认管理授权保存在 WebView 本地存储 `thousandponds.preferences.v1`。初始值为 `ctrlToSend=false` 和 `defaultDelegation=true`。这两项偏好无独立 IPC。供应商、登录和更新仍经各自的请求处理。
 - [百川阁 Connect](桌面运行说明.md#一键接入百川阁) 只由本人点击启动。`start_connect` 由原生主窗口处理，无参数。Rust 只在系统浏览器打开固定的百川阁授权页。WebView 仅取得本次操作 ID 和用于核对的回环来源，不得指定网关、应用 ID、回调或请求参数。模型列表通过 `connect_status` 获取。领取码、验证值、API Key 和凭证引用均不通过 IPC。

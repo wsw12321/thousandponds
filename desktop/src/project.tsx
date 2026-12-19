@@ -256,14 +256,16 @@ function ReviewChain({ item }: { item: ProjectApproval | ReviewHistory }) {
   )
 }
 
-export function ReviewRecords({ taskId }: { taskId: ID }) {
+export function ReviewRecords({ taskId, summary = false }: { taskId: ID; summary?: boolean }) {
   const { snapshot, who } = useApp()
   const items = snapshot.reviewHistory?.filter((item) => item.taskId === taskId)
   if (!items?.length) return null
   return (
     <section className="review-records">
       <h3>近期审阅</h3>
-      {items.map((item) => (
+      {items.map((item) => summary ? (
+        <p key={item.id}>{reviewId(item.id)} · {item.kind === 'question' ? '技术询问' : '项目授权'} · {visible(item.outcome)}</p>
+      ) : (
         <details key={item.id} className="box">
           <summary>{visible(item.action)} · {visible(item.outcome)}</summary>
           {item.rootId && <small>源泉 · {visible(who(item.rootId))} · {reviewId(item.id)}</small>}

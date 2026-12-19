@@ -17,6 +17,7 @@ export type View =
   | { name: 'home' }
   | { name: 'providers' }
   | { name: 'assistant'; id: ID; session?: ID | null }
+  | { name: 'process'; id: number; taskId: ID; startedAt: number }
   | { name: 'tasks'; id?: ID; owner?: ID }
   | { name: 'memories'; owner?: ID; pending?: boolean }
 
@@ -54,8 +55,19 @@ function loadPreferences(): Preferences {
   }
 }
 
+// Keep only the lookup key on the current WebView history entry. The desktop
+// allows a single document URL, and all process data must come from a fresh snapshot.
+function initialView(): View {
+  const key = window.history.state
+  if (key?.name === 'process' && Number.isSafeInteger(key.id) &&
+    typeof key.taskId === 'string' && Number.isSafeInteger(key.startedAt)) {
+    return { name: 'process', id: key.id, taskId: key.taskId, startedAt: key.startedAt }
+  }
+  return { name: 'home' }
+}
+
 function usePonds(data: Snapshot | null) {
-  const [view, navigate] = useState<View>({ name: 'home' })
+  const [view, navigate] = useState<View>(initialView)
   const [modal, setModal] = useState<Modal | null>(null)
   const updater = useUpdates(modal?.name === 'settings')
   const [error, setError] = useState('')
@@ -128,6 +140,13 @@ function usePonds(data: Snapshot | null) {
     if (lock.current) return
     setError('')
     setModal(null)
+    if (view.name === 'process' || next.name === 'process') {
+      try {
+        window.history.replaceState(next.name === 'process' ? next : null, '')
+      } catch {
+        // A WebView without history support can still navigate in memory.
+      }
+    }
     navigate(next)
   }
   async function pickProject(select: (project: Project) => void) {
