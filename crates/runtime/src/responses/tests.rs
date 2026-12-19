@@ -869,6 +869,32 @@ fn message(text: &str) -> Value {
 }
 
 #[test]
+fn task_guidance_does_not_grant_delegation_or_model_tools() {
+    let svc = Service {
+        url: "https://api.example.invalid/v1".into(),
+        allow_delegation: false,
+        ..service()
+    };
+    let input = r#"{"kind":"question","prompt":"检查格式"}"#;
+    let answer = r#"{"decision":"answer","advice":"使用 UTF-8"}"#;
+    let body = json!({"status":"completed","output":[message(answer)]});
+    let (addr, server) = provider_gateway(svc.protocol, "200 OK", &body.to_string());
+    // Even identical prompt text cannot select the task-only path.
+    assert!(coordinate_local(&svc, &key(), crate::review::GUIDANCE, input, addr).is_err());
+    assert!(task_guidance_local(&svc, &key(), KEY, addr).is_err());
+    assert_eq!(
+        task_guidance_local(&svc, &key(), input, addr).unwrap(),
+        answer
+    );
+    let request = server.join().unwrap();
+    assert_eq!(request["instructions"], crate::review::GUIDANCE);
+    assert_eq!(request["input"], json!([{"role":"user","content":input}]));
+    assert_eq!(request["store"], false);
+    assert!(request.get("tools").is_none());
+    assert!(request.get("tool_choice").is_none());
+}
+
+#[test]
 fn coordinator_accepts_responses_json_and_completed_streams_at_the_bound_endpoint() {
     let item = message("已完成");
     let json = json!({"status":"completed","output":[{"type":"reasoning"},item]});
