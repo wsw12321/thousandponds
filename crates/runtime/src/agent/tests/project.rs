@@ -49,6 +49,15 @@ fn task<'a>(view: &'a Value, id: &Value) -> &'a Value {
         .unwrap()
 }
 
+fn project_events<'a>(view: &'a Value, id: &'a Value) -> impl Iterator<Item = &'a str> {
+    view["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(move |e| e["kind"] == "project" && e["taskId"] == *id)
+        .map(|e| e["detail"].as_str().unwrap())
+}
+
 fn review(approval: &Value, approved: bool) -> Value {
     json!({"op":"review_project","id":approval["id"],"approved":approved})
 }
@@ -178,6 +187,25 @@ class TestProject(unittest.TestCase):
         fs::read_to_string(self.root.join("main.js")).unwrap()
     }
 
+    fn assert_unavailable(view: &Value, id: &Value, (name, label): (&str, &str)) {
+        let failed = task(view, id);
+        assert_eq!(failed["status"], "failed");
+        let reason = failed["result"].as_str().unwrap();
+        eprintln!("Sandbox refused: {label}, {reason}");
+        let missing = reason.contains("未找到");
+        let expected = if require_commands() {
+            // A missing optional installation is different from running a
+            // command that then fails. Python must actually pass in CI.
+            name.starts_with("node_") && missing
+        } else {
+            missing
+                || reason.contains("预检")
+                || (cfg!(target_os = "linux") && reason.contains("Codex 沙箱"))
+        };
+        assert!(expected, "unexpected sandbox or test failure: {reason}");
+        assert!(!project_events(view, id).any(|e| e.contains(label) && e.contains("PID")));
+    }
+
     fn run_check(&self, id: &Value, socket: TcpStream, (name, label): (&str, &str)) -> bool {
         native::call(socket, MODEL, name, "project_run", json!({"command":name}));
         let state = self
@@ -188,13 +216,8 @@ class TestProject(unittest.TestCase):
             send(&self.app, review(&approval, true));
         }
         let success = |v: &Value| {
-            v["events"].as_array().unwrap().iter().any(|row| {
-                let detail = row["detail"].as_str().unwrap();
-                row["kind"] == "project"
-                    && row["taskId"] == *id
-                    && detail.contains(label)
-                    && detail.contains("退出码 0")
-            })
+            project_events(v, id)
+                .any(|detail| detail.contains(label) && detail.contains("退出码 0"))
         };
         let view = self.wait(|v| success(v) || task(v, id)["status"] != "running");
         assert!(!self.root.join("only-in-sandbox.txt").exists());
@@ -203,13 +226,28 @@ class TestProject(unittest.TestCase):
             eprintln!("Verified sandbox: {label}, exit 0");
             return true;
         }
-        let failed = task(&view, id);
-        assert_eq!(failed["status"], "failed");
-        let reason = failed["result"].as_str().unwrap();
-        eprintln!("Sandbox refused: {label}, {reason}");
-        assert!(reason.contains("Codex 沙箱"), "{reason}");
-        assert!(!require_commands() || name.starts_with("node_"), "{reason}");
+        Self::assert_unavailable(&view, id, (name, label));
         false
+    }
+
+    fn pending_test(&self) -> (Value, Value) {
+        let id = self.submit("运行测试", false);
+        let (socket, _) = self.next();
+        native::call(
+            socket,
+            MODEL,
+            "test",
+            "project_run",
+            json!({"command":"python_test"}),
+        );
+        let pending = self.approval(&id);
+        assert!(
+            pending["action"]
+                .as_str()
+                .unwrap()
+                .contains("unittest discover")
+        );
+        (id, pending)
     }
 
     fn pending_write(&self, id: &Value, socket: TcpStream) -> Value {
@@ -601,33 +639,11 @@ fn command_denial_or_nonzero_test_exit_stops_the_task() {
         if approved && !require_commands() {
             break;
         }
-        let id = c.submit("运行测试", false);
-        let (socket, _) = c.next();
-        native::call(
-            socket,
-            MODEL,
-            "test",
-            "project_run",
-            json!({"command":"python_test"}),
-        );
-        let pending = c.approval(&id);
-        assert!(
-            pending["action"]
-                .as_str()
-                .unwrap()
-                .contains("unittest discover")
-        );
+        let (id, pending) = c.pending_test();
         send(&c.app, review(&pending, approved));
         let view = c.finished(&id, "failed");
         let reason = task(&view, &id)["result"].as_str().unwrap();
-        let events = view["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|e| e["kind"] == "project" && e["taskId"] == id)
-            .map(|e| e["detail"].as_str().unwrap())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let events = project_events(&view, &id).collect::<Vec<_>>().join(" ");
         if approved {
             assert!(reason.contains("退出码 1"), "{reason}");
             assert!(
@@ -640,4 +656,73 @@ fn command_denial_or_nonzero_test_exit_stops_the_task() {
         }
         assert_eq!(c.main_js(), BEFORE);
     }
+}
+
+#[test]
+#[ignore = "requires the packaged Codex executable"]
+fn changing_a_source_during_command_review_invalidates_the_copy() {
+    let c = Case::new();
+    let (id, pending) = c.pending_test();
+    // Same size, different bytes. An approval cannot be transferred to a
+    // later revision or used to report a stale result for the original copy.
+    assert_eq!(BEFORE.len(), AFTER.len());
+    fs::write(c.root.join("main.js"), AFTER).unwrap();
+    send(&c.app, review(&pending, true));
+    let view = c.finished(&id, "failed");
+    let reason = task(&view, &id)["result"].as_str().unwrap();
+    assert!(
+        reason.contains("副本") || reason.contains("变更"),
+        "{reason}"
+    );
+    assert!(!project_events(&view, &id).any(|e| e.contains("PID")));
+    assert_eq!(c.main_js(), AFTER);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the packaged Codex executable and Linux sandbox"]
+fn cancelling_a_running_test_reaps_the_sandbox() {
+    let c = Case::new();
+    fs::write(
+        c.root.join("test_value.py"),
+        r#"import pathlib, time, unittest
+class TestProject(unittest.TestCase):
+    def test_wait(self):
+        time.sleep(60)
+        pathlib.Path("test-finished.txt").write_text("done")
+"#,
+    )
+    .unwrap();
+    let (id, pending) = c.pending_test();
+    send(&c.app, review(&pending, true));
+    let command_pid = |view: &Value| {
+        project_events(view, &id)
+            .filter(|e| e.contains("unittest discover"))
+            .find_map(|e| {
+                e.split_once("PID ")?
+                    .1
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u32>()
+                    .ok()
+            })
+    };
+    let view = c.wait(|v| command_pid(v).is_some() || task(v, &id)["status"] != "running");
+    let Some(pid) = command_pid(&view) else {
+        Case::assert_unavailable(&view, &id, PYTHON[1]);
+        return;
+    };
+    let process = PathBuf::from(format!("/proc/{pid}"));
+    // Let the launcher get past startup. A failed sandbox preflight or an
+    // immediately exiting command must never count as a cancellation.
+    thread::sleep(Duration::from_secs(1));
+    assert!(process.is_dir());
+    assert_eq!(task(&c.snapshot(), &id)["status"], "running");
+    send(&c.app, json!({"op":"cancel","taskId":id}));
+    let view = c.wait(|v| !process.exists() && v["codexProcesses"][0]["endedAt"].is_number());
+    assert_eq!(view["codexProcesses"][0]["status"], "cancelled");
+    assert_eq!(task(&view, &id)["status"], "cancelled");
+    assert!(!project_events(&view, &id).any(|e| e.contains("退出码 0")));
+    assert!(!c.root.join("test-finished.txt").exists());
+    assert_eq!(c.main_js(), BEFORE);
 }
