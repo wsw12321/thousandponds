@@ -189,10 +189,15 @@ fn text_ok(text: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+type Identity = (u64, u64);
+#[cfg(windows)]
+type Identity = (u64, u64, u64);
+
 struct Node {
     file: File,
     path: PathBuf,
-    id: (u64, u64),
+    id: Identity,
     directory: bool,
 }
 
@@ -221,28 +226,21 @@ impl Node {
         Ok(text)
     }
 
-    // Retain an identity without retaining the short-lived no-delete locks.
-    // An open handle prevents reuse of the original ID even after unlink.
+    // Unix keeps a descriptor to prevent inode reuse. Windows refuses
+    // ancestor renames while *any* child is open, even with delete sharing.
+    // Bind the volume, file index and creation time across approvals instead.
     fn hold(&self) -> Result<Held> {
-        #[cfg(unix)]
-        let handle = self.file.try_clone().map_err(|_| DENIED)?;
-        #[cfg(windows)]
-        let handle = {
-            let shared = os::open(None, &self.path, true, false).map_err(|_| DENIED)?;
-            if shared.id != self.id {
-                return Err(CHANGED.into());
-            }
-            shared.file
-        };
         Ok(Held {
             id: self.id,
-            _handle: handle,
+            #[cfg(unix)]
+            _handle: self.file.try_clone().map_err(|_| DENIED)?,
         })
     }
 }
 
 struct Held {
-    id: (u64, u64),
+    id: Identity,
+    #[cfg(unix)]
     _handle: File,
 }
 
@@ -290,7 +288,8 @@ impl Before {
 pub(super) struct Root {
     // Keeping the handles alive also prevents file-id reuse after removal.
     ancestors: Vec<Node>,
-    git: Node,
+    git: Held,
+    _locked_git: Option<Node>,
 }
 
 impl Root {
@@ -326,7 +325,11 @@ impl Root {
         if !git.directory || git.id.0 != root.id.0 {
             return Err(SCOPE.into());
         }
-        Ok(Self { ancestors, git })
+        Ok(Self {
+            ancestors,
+            git: git.hold()?,
+            _locked_git: locked.then_some(git),
+        })
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -808,8 +811,10 @@ mod os {
         }
         // Retain every parent handle without FILE_SHARE_DELETE during the
         // walk. Each new component is inspected before any child is opened.
+        // MoveFileEx needs write sharing on the destination directory.
+        // No operation allows deleting or renaming a pinned ancestor.
         let share = if locked {
-            FILE_SHARE_READ
+            FILE_SHARE_READ | FILE_SHARE_WRITE
         } else {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
         };
@@ -834,7 +839,12 @@ mod os {
         Ok(Node {
             file,
             path: path.to_owned(),
-            id: (u64::from(info.dwVolumeSerialNumber), index),
+            id: (
+                u64::from(info.dwVolumeSerialNumber),
+                index,
+                u64::from(info.ftCreationTime.dwHighDateTime) << 32
+                    | u64::from(info.ftCreationTime.dwLowDateTime),
+            ),
             directory,
         })
     }
@@ -863,13 +873,27 @@ mod os {
         existing: bool,
         verify: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut temp = tempfile::NamedTempFile::new_in(&dir.path)?;
-        temp.write_all(content.as_bytes())?;
-        verify()?;
+        let report = |_stage: &str, _error: &io::Error| {
+            #[cfg(test)]
+            eprintln!(
+                "Windows project write {}: {:?} {:?}",
+                _stage,
+                _error.kind(),
+                _error.raw_os_error()
+            );
+        };
+        let mut temp =
+            tempfile::NamedTempFile::new_in(&dir.path).inspect_err(|e| report("create", e))?;
+        temp.write_all(content.as_bytes())
+            .inspect_err(|e| report("stage", e))?;
+        verify().inspect_err(|e| report("recheck", e))?;
+        let temp = temp.into_temp_path();
         if existing {
-            temp.persist(dir.path.join(name))?;
+            temp.persist(dir.path.join(name))
+                .inspect_err(|e| report("replace", &e.error))?;
         } else {
-            temp.persist_noclobber(dir.path.join(name))?;
+            temp.persist_noclobber(dir.path.join(name))
+                .inspect_err(|e| report("publish", &e.error))?;
         }
         Ok(())
     }
