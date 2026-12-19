@@ -373,7 +373,7 @@ function Body({ modal }: { modal: Modal }) {
       return <Connect />
     case 'provider': {
       const provider = snapshot.providers.find((p) => p.id === modal.id)
-      if (modal.id && !provider) return <p>此供应商已删除。</p>
+      if (modal.id && !provider) return <p id="provider-title">此供应商已删除。</p>
       return <ProviderForm provider={provider} />
     }
     case 'create':
@@ -395,7 +395,7 @@ function Body({ modal }: { modal: Modal }) {
     case 'profile':
     case 'service': {
       const a = byId.get(modal.id)
-      if (!a || a.deletedAt !== null) return <p>此助手已删除。</p>
+      if (!a || a.deletedAt !== null) return <p id="dialog-title">此助手已删除。</p>
       return modal.name === 'profile' ? <Profile a={a} /> : <ServiceForm a={a} />
     }
     case 'confirm':

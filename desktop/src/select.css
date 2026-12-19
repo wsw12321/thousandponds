@@ -42,3 +42,8 @@
 .select-option[data-selected] svg { display: block }
 .select-option[data-highlighted] { background: var(--mist); box-shadow: inset 2px 0 var(--focus) }
 .select-option[data-disabled] { opacity: .55; cursor: not-allowed }
+@media (forced-colors: active) {
+  .select-search:focus-within, .select-option[data-highlighted] {
+    outline: 2px solid Highlight; outline-offset: -2px;
+  }
+}
