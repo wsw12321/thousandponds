@@ -129,10 +129,24 @@ impl Runtime for Fixture {
     ) -> Result<String, TurnError> {
         let data: Value = serde_json::from_str(input).unwrap();
         let prompt = data["prompt"].as_str().unwrap();
+        if data["kind"] == "question" || data["kind"] == "project" {
+            let decision = if data["kind"] == "project" {
+                json!({"decision":"endorse","advice":"已核对导出值，建议按授权处理。"})
+            } else if data["autonomous"] == true && data["isRoot"] == true {
+                json!({"decision":"answer","advice":"保持现有名称"})
+            } else {
+                json!({"decision":"escalate","advice":"建议保持现有名称，请上级核对。"})
+            };
+            return Ok(decision.to_string());
+        }
         if data["children"].is_array() {
             return Ok(format!("汇总完成：{prompt}"));
         }
         let plan = match prompt {
+            "递归询问" => json!({"kind":"split","tasks":[
+                {"name":"研发组","prompt":"确定命名"},{"name":"排版组","prompt":"检查排版"}]}),
+            "确定命名" => json!({"kind":"split","tasks":[
+                {"name":"实现组","prompt":"询问命名"},{"name":"文档组","prompt":"核实文档"}]}),
             "递归改项目" => json!({"kind":"split","tasks":[
                 {"name":"开发组","prompt":"实现项目修改"},{"name":"文档组","prompt":"阅读说明"}]}),
             "实现项目修改" => json!({"kind":"split","tasks":[
@@ -183,11 +197,19 @@ impl Runtime for Fixture {
             }
 
             Ok(match prompt {
-                "修改项目" => {
+                "询问命名" => {
+                    Turn::Final(job.guidance_call("fixture-question", "导出函数叫什么？")?)
+                }
+                "修改项目" | "再次修改项目" => {
+                    let content = if prompt == "再次修改项目" {
+                        "module.exports = 43;\n"
+                    } else {
+                        "module.exports = 42;\n"
+                    };
                     job.project_call(
                         "fixture-write",
                         "project_write",
-                        &json!({"path":"main.js","content":"module.exports = 42;\n"}),
+                        &json!({"path":"main.js","content":content}),
                     )?;
                     Turn::Final("项目修改完成".into())
                 }

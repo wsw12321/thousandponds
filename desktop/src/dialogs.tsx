@@ -7,7 +7,7 @@ import { useApp, type Modal } from './state'
 import { ProviderForm, ProviderChoice, useBinding } from './providers'
 import { CodexProcesses } from './processes'
 import { Interactive } from './interactive'
-import { ProjectGrant, ReviewProject } from './project'
+import { GrantDetails, ProjectGrant, ReviewProject } from './project'
 import { UpdateSettings } from './updates'
 
 function Submit({ label, disabled, danger }: { label: string; disabled?: boolean; danger?: boolean }) {
@@ -378,7 +378,9 @@ function Body({ modal }: { modal: Modal }) {
     case 'project':
       return <ProjectGrant modal={modal} />
     case 'review':
-      return <ReviewProject approval={modal.approval} />
+      return <ReviewProject key={modal.approval.id} approval={modal.approval} />
+    case 'preapproval':
+      return <GrantDetails treeId={modal.treeId} />
     case 'settings':
       return <Settings />
     case 'record':
@@ -412,11 +414,12 @@ export function Dialogs({ modal }: { modal: Modal }) {
   useLayoutEffect(() => {
     const node = dialog.current!
     node.showModal()
-    node
-      .querySelector<HTMLElement>(
+    // Consent and review dialogs should open at their identity summary.
+    if (node.getAttribute('aria-labelledby') !== 'project-title') {
+      node.querySelector<HTMLElement>(
         'input[type=radio]:checked,input:not([type=checkbox]):not([type=radio]),textarea,select',
-      )
-      ?.focus()
+      )?.focus()
+    }
     return () => node.close()
   }, [])
   useEffect(() => {
@@ -434,7 +437,7 @@ export function Dialogs({ modal }: { modal: Modal }) {
           : modal.name === 'processes' ? 'processes-title'
             : modal.name === 'settings' ? 'settings-title'
               : modal.name === 'provider' ? 'provider-title'
-                : modal.name === 'project' || modal.name === 'review' ? 'project-title' : undefined
+                : ['project', 'review', 'preapproval'].includes(modal.name) ? 'project-title' : undefined
       }
       ref={dialog}
       onCancel={(e) => {

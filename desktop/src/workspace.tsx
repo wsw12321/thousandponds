@@ -30,6 +30,8 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
   const [prompt, edit] = useState('')
   const [draftService, setDraftService] = useState(a.serviceId)
   const [recursiveService, setRecursiveService] = useState<ID | null>(null)
+  const [autonomousService, setAutonomousService] = useState<ID | null>(null)
+  const autonomous = !!service && service.id === autonomousService
   const [project, selectProject] = useState<Project | null>(null)
   const [backend, choose] = useState<Task['backend']>('responses')
   const [model, setModel] = useState('')
@@ -56,6 +58,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
     setHasKey(false)
     setModel('')
     setRecursiveService(null)
+    setAutonomousService(null)
     selectProject(null)
     choose(next)
   }
@@ -77,9 +80,13 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
     const base = { assistantId: a.id, prompt: prompt.trim(), authorized: true } as const
     if (backend === 'responses') {
       if (!service) return
-      const command = { op: 'submit', ...base, sessionId: session, serviceId: service.id, ...(recursive && { recursive }) } as const
+      const command = {
+        op: 'submit', ...base, sessionId: session, serviceId: service.id,
+        ...(recursive && { recursive }), ...(autonomous && { autonomous }),
+      } as const
       const then = (id: ID | null) => {
         selectProject(null)
+        setAutonomousService(null)
         if (!id) return
         edit('')
         track(id)
@@ -200,7 +207,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                     ? '只处理本次文本。需要操作自己的项目时，请在终端打开原版 CLI。'
                     : service
                       ? project
-                        ? '发送时核对项目和模型服务。写入、构建和测试需要逐项审批。'
+                        ? '发送时核对项目和模型服务。写入、构建和测试默认逐项审批。'
                         : '默认不访问项目。需要修改代码或运行测试时，点击「选择项目」，选取本机 Git 项目根目录。'
                       : snapshot.cliTextSupported
                         ? '配置模型服务，或在下方选择单次文本任务。'
@@ -240,6 +247,25 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                 {!old && first?.initiatorId && (
                   <small>追问按顺序处理，不打断当前任务，回复不会自动发给上级。</small>
                 )}
+              </div>
+            )}
+            {!cli && !old && service?.configured && (
+              <div className="autonomous-mode">
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={autonomous}
+                    disabled={busy}
+                    aria-describedby="autonomous-note"
+                    onChange={(e) => setAutonomousService(e.target.checked ? service.id : null)}
+                  />
+                  完全自主模式
+                </label>
+                <small id="autonomous-note">
+                  {autonomous
+                    ? '本次任务及下级自行判断技术问题，无法安全决定时停止。操作仍按授权审批。'
+                    : '仅本次任务自行处理技术问题，不扩大操作权限。'}
+                </small>
               </div>
             )}
             {cli && (

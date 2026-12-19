@@ -15,6 +15,7 @@ import {
 } from './ipc'
 import { useApp, type View } from './state'
 import { CodexProcesses } from './processes'
+import { ReviewRecords } from './project'
 import { Empty, Jump, PageTitle, SearchBox, Status } from './shared'
 
 function OwnerSelect({ owner, change }: { owner: string; change: (value: string) => void }) {
@@ -240,6 +241,9 @@ function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
         <dd>{who(t.assistantId)}</dd>
         <dt>发起者</dt>
         <dd>{t.initiatorId && '助手 · '}{who(t.initiatorId)}</dd>
+        {t.backend === 'responses' && (
+          <><dt>技术询问</dt><dd>{t.autonomous ? '完全自主模式' : '必要时由源泉向我提问'}</dd></>
+        )}
         {t.project && <><dt>执行范围</dt><dd>项目任务 · 仅本次任务树</dd></>}
         {t.phase && t.phase !== 'standard' && (
           <>
@@ -284,13 +288,14 @@ function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
       {t.status === 'interrupted' && t.backend !== 'responses' && (
         <p className="warning">单次授权已失效。请取消旧任务后重新授权。</p>
       )}
+      <ReviewRecords taskId={t.id} />
       <h3>执行记录</h3>
       {events.length ? (
         <ol>
           {events.map((e) => (
             <li key={e.seq}>
               <small>
-                #{e.seq} · {dateTime(e.createdAt)} · {e.kind === 'project' ? '项目操作' : e.kind}
+                #{e.seq} · {dateTime(e.createdAt)} · {e.kind === 'project' ? '项目操作' : e.kind === 'review' ? '审阅记录' : e.kind}
               </small>
               <p>{e.detail}</p>
             </li>

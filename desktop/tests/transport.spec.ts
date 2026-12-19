@@ -637,3 +637,117 @@ test('命令审批标明实际参数，失败的沙箱退出码显示在对话�
   await expect(page.locator('.task-info')).toContainText('node --test · 退出码 1')
   expect(requests).toEqual([{ op: 'review_project', id: 'one', approved: true }])
 })
+
+test('技术询问绑定任务树、会话、期限与审阅内容，答复仅提交一次且不能作为审批', async ({ page }) => {
+  const snapshot = sample()
+  const requests: Command[] = []
+  const questions = ['old', 'other', 'current'].map((id) => {
+    snapshot.tasks.push({
+      id, rootId: 'assistant', assistantId: 'assistant', initiatorId: null, parentId: null,
+      sessionId: id, serviceId: 'v1', backend: 'responses', prompt: '处理 ' + id, status: 'running',
+      result: null, createdAt: 0, updatedAt: 0,
+    })
+    return {
+      id, taskId: id, treeId: id, rootId: 'assistant', sessionId: id,
+      expiresAt: Date.now() + 60_000, kind: 'question' as const, path: '', action: '技术询问',
+      detail: '<button>审批</button>如何选择？',
+      reviews: [{ assistantId: 'assistant', source: 'policy' as const, advice: '逐项审阅' }],
+    }
+  })
+  snapshot.projectApprovals = questions
+  await connect(page, async (request) => {
+    if (request.op === 'snapshot') return { ok: true, snapshot }
+    requests.push(request)
+    snapshot.projectApprovals = []
+    return { ok: true, id: null }
+  })
+  const dialog = page.getByRole('dialog')
+  const open = page.getByRole('button', { name: /技术询问/ }).first()
+  const send = dialog.getByRole('button', { name: '发送答复' })
+  await open.click()
+  await expect(dialog).toContainText('<button>审批</button>如何选择？')
+  await expect(dialog.getByRole('button', { name: '审批' })).toHaveCount(0)
+  await expect(dialog).toContainText('系统策略')
+  await dialog.getByLabel('我的答复').fill('不要代发')
+  questions[0].reviews[0].advice = '建议已变更'
+  await expect(dialog).toContainText('操作已失效')
+  await expect(send).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  for (const change of [{ expiresAt: 1 }, { sessionId: 'old' }, { treeId: 'old' }, { rootId: 'old' }]) {
+    snapshot.projectApprovals = [{ ...questions[1], ...change }]
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await expect(page.getByRole('button', { name: /技术询问/ })).toHaveCount(1)
+    await open.click()
+    await expect(dialog).toContainText('操作已失效')
+    await expect(send).toHaveCount(0)
+    await page.keyboard.press('Escape')
+  }
+  snapshot.projectApprovals = [questions[2], questions[1]]
+  await expect(page.getByRole('button', { name: /技术询问/ })).toHaveCount(2)
+  await open.click()
+  await expect(dialog.getByLabel('我的答复')).toHaveValue('')
+  await dialog.getByLabel('我的答复').fill('只回答命名')
+  await send.evaluate((button: HTMLButtonElement) => { button.click(); button.click() })
+  await expect(dialog).toHaveCount(0)
+  expect(requests).toEqual([{ op: 'answer_question', id: 'current', answer: '只回答命名' }])
+})
+
+test('项目范围快捷填入限于选择目录与离线命令，编辑后需重新确认且不跨提交保留', async ({ page }) => {
+  const snapshot = sample()
+  snapshot.services[0].allowDelegation = true
+  const requests: Command[] = []
+  await connect(page, async (request) => {
+    if (request.op === 'snapshot') return { ok: true, snapshot }
+    if (request.op === 'pick_project') return { ok: true, project: { id: 'repo', path: '/demo' } }
+    requests.push(request)
+    return { ok: true, id: null }
+  })
+  await page.locator('.tree-link').click()
+  await page.getByLabel('任务文本').fill('检查目录')
+  await page.getByLabel('完全自主模式').check()
+  const open = async () => {
+    await page.getByRole('button', { name: '选择项目', exact: true }).click()
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+  }
+  await open()
+  const dialog = page.getByRole('dialog')
+  const select = dialog.getByLabel('写入与离线执行')
+  const confirm = dialog.getByLabel(/我有权共享项目代码/)
+  const grant = dialog.getByRole('button', { name: '授权并发送' })
+  const fill = dialog.getByRole('button', { name: '填入项目内全部受支持操作' })
+  await expect(select).toHaveValue('manual')
+  await select.selectOption('delegated')
+  await fill.click()
+  await expect(grant).toBeDisabled()
+  await expect(dialog.getByLabel('允许写入的路径')).toHaveValue('.')
+  await expect(dialog.locator('fieldset input:checked')).toHaveCount(8)
+  await expect(dialog).toContainText('可能覆盖现有代码')
+  await expect(dialog).toContainText('根助手自己执行')
+  await expect(dialog).toContainText('无法联网、安装依赖或发布')
+  await confirm.check()
+  await dialog.getByRole('button', { name: '清空范围' }).click()
+  await expect(confirm).not.toBeChecked()
+  await expect(confirm).toBeDisabled()
+  await expect(dialog.locator('fieldset input:checked')).toHaveCount(0)
+  await dialog.getByLabel('允许写入的路径').fill('main.js')
+  await confirm.check()
+  await fill.click()
+  await expect(confirm).not.toBeChecked()
+  await expect(grant).toBeDisabled()
+  expect(requests).toEqual([])
+  await confirm.check()
+  await grant.click()
+  expect(requests).toEqual([{
+    op: 'submit', assistantId: 'assistant', serviceId: 'v1', sessionId: null,
+    authorized: true, projectId: 'repo', projectAuthorized: true, autonomous: true, prompt: '检查目录',
+    preapproval: {
+      writePaths: ['.'], minutes: 10,
+      commands: ['node_build', 'node_test', 'python_build', 'python_test', 'npm_build', 'npm_test', 'cargo_build', 'cargo_test'],
+    },
+  }])
+  await expect(dialog).toHaveCount(0)
+  await expect(page.getByLabel('完全自主模式')).not.toBeChecked()
+  await open()
+  await expect(select).toHaveValue('manual')
+  await expect(confirm).not.toBeChecked()
+})

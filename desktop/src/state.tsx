@@ -29,6 +29,7 @@ export type Modal =
   | { name: 'processes' }
   | { name: 'project'; project: Project; command: Extract<Write, { op: 'submit' }>; then: (id: ID | null) => void }
   | { name: 'review'; approval: ProjectApproval }
+  | { name: 'preapproval'; treeId: ID }
   | { name: 'interactive'; backend?: Cli }
   | {
       name: 'confirm'
