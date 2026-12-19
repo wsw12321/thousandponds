@@ -32,8 +32,10 @@ fn require_commands() -> bool {
 }
 
 struct Case {
-    app: Desktop,
+    // Drop the listener before joining workers. A sibling planner may have
+    // connected just as the test reports a failed leaf and stops replying.
     provider: Gateway,
+    app: Desktop,
     assistant: Value,
     service: Value,
     root: PathBuf,
