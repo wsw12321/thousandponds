@@ -471,3 +471,76 @@ fn reviews_follow_the_actual_tree_and_owner_options_stop_at_the_next_message() {
     assert!(path.iter().all(|node| node.prompt.is_none()));
     assert!(db.begin_review(&new, "write", "other", "question").is_err());
 }
+
+#[test]
+fn codex_options_are_fixed_for_the_tree_and_expire_with_the_project() {
+    let (dir, db, root, sid) = setup(true);
+    let submit = |mode, grant| {
+        db.submit_codex(
+            &root,
+            None,
+            "分工",
+            &sid,
+            Some(true),
+            ReviewOptions {
+                autonomous: false,
+                grant,
+            },
+            mode,
+            true,
+        )
+    };
+    assert!(submit(CodexMode::FullAccess, None).is_err());
+    assert!(submit(CodexMode::FullAccess, Some("")).is_err());
+    assert!(submit(CodexMode::Legacy, Some(GRANT)).is_err());
+    assert!(db.snapshot().unwrap().sessions.is_empty());
+
+    let top = submit(CodexMode::FullAccess, Some(GRANT)).unwrap();
+    let follow = db
+        .submit_codex(
+            &root,
+            top.session_id.as_deref(),
+            "追问",
+            &sid,
+            None,
+            ReviewOptions::default(),
+            CodexMode::Manual,
+            false,
+        )
+        .unwrap();
+    db.decide(&take(&db), split(&["开发", "测试"])).unwrap();
+    let mid = take(&db);
+    db.decide(&mid, split(&["逻辑", "文档"])).unwrap();
+    let leaf = take(&db);
+    let snapshot = db.snapshot().unwrap();
+    for task in snapshot.tasks.iter().filter(|t| t.id != follow.id) {
+        assert!(task.project && task.assistant_interaction);
+        assert_eq!(task.codex_mode, CodexMode::FullAccess);
+        assert!(snapshot.events.iter().any(|e| e.task_id == task.id
+            && e.kind == "review"
+            && e.detail.contains("取消 Codex 文件沙箱")));
+    }
+    assert!(!json!(snapshot).to_string().contains(GRANT));
+    assert_eq!(db.project_grant(&leaf).unwrap().as_deref(), Some(GRANT));
+    let mut forged = leaf.clone();
+    forged.task.codex_mode = CodexMode::AutoReview;
+    assert!(db.project_grant(&forged).is_err());
+    let mut forged = leaf.clone();
+    forged.task.assistant_interaction = false;
+    assert!(db.project_grant(&forged).is_err());
+    let path = dir.path().join("store.db");
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    for sql in [
+        "UPDATE tasks SET assistant_interaction=1 WHERE id=?1",
+        "UPDATE tasks SET codex_mode='auto_review' WHERE id=?1",
+    ] {
+        assert!(raw.execute(sql, [&follow.id]).is_err());
+    }
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(reopened.recover().unwrap(), 5);
+    let next = take(&reopened);
+    assert_eq!(next.task.id, follow.id);
+    assert_eq!(json!(next.task)["codexMode"], "manual");
+    assert_eq!(json!(next.task)["assistantInteraction"], false);
+    assert!(reopened.project_grant(&next).unwrap().is_none());
+}

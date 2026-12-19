@@ -1053,3 +1053,44 @@ fn reviews_and_durable_actions_share_ids_and_budget_across_retries() {
     );
     assert!(apply(&db, &retry, "extra", Action::ListChildren).is_err());
 }
+
+#[test]
+fn standard_assignment_retry_and_resume_use_the_owner_snapshot() {
+    let (_dir, db, root) = fixture();
+    let target = child(&db, &root, true);
+    let sid = db.snapshot().unwrap().services[0].id.clone();
+    let task = db
+        .submit_codex(
+            &root,
+            None,
+            "分工",
+            &sid,
+            None,
+            ReviewOptions {
+                autonomous: true,
+                grant: None,
+            },
+            CodexMode::AutoReview,
+            false,
+        )
+        .unwrap();
+    let parent = claim(&db);
+    assert_eq!(
+        delegate(&db, &parent, &target, "assign").unwrap(),
+        Step::Waiting
+    );
+    let child = claim(&db);
+    db.interrupt(&child, "断线").unwrap();
+    db.retry(&child.task.id).unwrap();
+    let retry = claim(&db);
+    db.begin_review(&retry, "ask", "one", "question").unwrap();
+    db.finish_review(&retry, "ask", "用户答复").unwrap();
+    db.finish(&retry, true, "完成").unwrap();
+    let resumed = claim(&db);
+    assert_eq!(resumed.task.id, task.id);
+    for job in [child, retry, resumed] {
+        assert_eq!(job.task.codex_mode, CodexMode::AutoReview);
+        assert!(!job.task.assistant_interaction && job.task.autonomous);
+        assert!(!job.task.project);
+    }
+}
