@@ -11,7 +11,8 @@ export function Avatar({ a }: { a: Assistant }) {
 }
 
 export function Status({ task }: { task: Task }) {
-  return <span className={'badge ' + task.status}>{states[task.status]}</span>
+  const replyOnly = task.backend === 'responses' && task.project === false && task.status === 'succeeded'
+  return <span className={'badge ' + task.status}>{replyOnly ? '回复已完成' : states[task.status]}</span>
 }
 
 export function Empty({ text, children }: { text: string; children?: ReactNode }) {

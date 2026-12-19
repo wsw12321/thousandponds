@@ -81,6 +81,14 @@ impl Stream {
     fn finish(mut self, mut item: Value, end: End) {
         item["status"] = json!("completed");
         self.event(json!({"type":"response.output_item.done","output_index":0,"item":item}));
+        if matches!(end, End::IdOnly) {
+            // Passthrough gateways can send moderation metadata even after
+            // output. Both the coordinator and the pinned CLI see this frame.
+            self.event(
+                json!({"type":"response.metadata","response_id":self.response["id"],
+                "metadata":{"openai_chatgpt_moderation_metadata":{"prompt":{}}}}),
+            );
+        }
         self.response["status"] = json!("completed");
         self.response["usage"] = json!({"input_tokens":1,"output_tokens":1,"total_tokens":2});
         match end {

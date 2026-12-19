@@ -53,9 +53,75 @@ fn task<'a>(view: &'a Value, prompt: &str) -> &'a Value {
 
 fn coordination_input(request: &Value) -> Value {
     assert!(request.get("tools").is_none());
+    assert!(request.get("tool_choice").is_none());
+    assert!(request.get("text").is_none());
     assert_eq!(request["store"], false);
     assert_eq!(request["input"][0]["role"], "user");
-    serde_json::from_str(request["input"][0]["content"].as_str().unwrap()).unwrap()
+    let data: Value =
+        serde_json::from_str(request["input"][0]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(data["projectAuthorized"], false);
+    data
+}
+
+#[test]
+#[ignore = "requires the packaged Codex executable"]
+fn same_responses_service_handles_standard_and_recursive_turns_with_metadata() {
+    use thousandponds_core::Protocol;
+
+    let model = "gpt-6.3-astra";
+    let (_dir, desktop, gateway, assistant, service) =
+        super::desktop_fixture_model(Protocol::Openai, model);
+    let snapshot = || send(&desktop, json!({"op":"snapshot"}))["snapshot"].take();
+    let reply =
+        |socket, value| native::split_text(socket, model, value, "", || {}, super::End::IdOnly);
+    for recursive in [false, true] {
+        let result = send(
+            &desktop,
+            json!({"op":"submit","assistantId":assistant["id"],"sessionId":null,
+                "serviceId":service,"prompt":PROMPT,"authorized":true,"recursive":recursive}),
+        );
+        if recursive {
+            let (socket, request) = gateway.receive("/custom/v1");
+            assert_eq!(coordination_input(&request)["prompt"], PROMPT);
+            assert_eq!(snapshot()["codexProcesses"].as_array().unwrap().len(), 1);
+            reply(socket, r#"{"kind":"leaf","reason":"单项检查"}"#);
+        }
+        let (socket, request) = gateway.next();
+        assert_eq!(native::has_tool(&request, "list_children"), !recursive);
+        assert!(!native::has_tool(&request, "project_list"));
+        reply(socket, RESULT);
+        let start = Instant::now();
+        loop {
+            let view = snapshot();
+            let row = view["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == result["id"])
+                .unwrap();
+            if row["status"] == "succeeded" {
+                assert_eq!(row["result"], RESULT);
+                assert_eq!(row["phase"], if recursive { "leaf" } else { "standard" });
+                break;
+            }
+            assert!(start.elapsed() < DEADLINE, "{row:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    desktop.shutdown();
+    let view = snapshot();
+    assert_eq!(view["tasks"].as_array().unwrap().len(), 2);
+    let processes = view["codexProcesses"].as_array().unwrap();
+    assert_eq!(processes.len(), 2);
+    assert!(
+        processes
+            .iter()
+            .all(|p| p["source"] == "bundled" && p["status"] == "succeeded")
+    );
+    assert_eq!(
+        gateway.listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]
@@ -286,7 +352,7 @@ fn failed_planning_stream(events: &[Value], diagnostic: &str) {
     let (mut socket, request) = gateway.receive("/custom/v1");
     assert_eq!(coordination_input(&request)["prompt"], PROMPT);
     let mut response = String::from(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Request-Id: private-upstream-id\r\nConnection: close\r\n\r\n",
     );
     for event in events {
         let kind = event["type"].as_str().unwrap();
@@ -324,6 +390,8 @@ fn failed_planning_stream(events: &[Value], diagnostic: &str) {
             );
             let message = root["result"].as_str().unwrap();
             assert!(!message.contains(PROMPT));
+            assert!(message.contains("评估拆分 · OpenAI Responses"));
+            assert!(!visible.contains("private-upstream-id"));
             assert!(
                 message.contains(diagnostic),
                 "expected {diagnostic}, got {message}"
@@ -343,6 +411,38 @@ fn failed_planning_stream(events: &[Value], diagnostic: &str) {
 fn planning_message(decision: Value) -> Value {
     json!({"type":"message","role":"assistant","status":"completed",
         "content":[{"type":"output_text","text":decision.to_string()}]})
+}
+
+#[test]
+fn desktop_planner_does_not_retry_or_execute_after_metadata_and_an_error_or_tool() {
+    let metadata = json!({"type":"response.metadata","response_id":"resp_1","sequence_number":2,
+        "metadata":{"openai_chatgpt_moderation_metadata":{"prompt":{"omnimod":{"protection_type":"omnimod"}}}}});
+    failed_planning_stream(
+        &[
+            json!({"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}),
+            json!({"type":"response.in_progress","response":{"id":"resp_1","status":"in_progress"}}),
+            metadata.clone(),
+            json!({"type":"error","code":"server_is_overloaded","message":PRIVATE}),
+        ],
+        "生成失败",
+    );
+    failed_planning_stream(
+        &[
+            metadata.clone(),
+            json!({"type":"response.output_item.done","item":{"type":"function_call",
+                "name":"delegate_batch","arguments":plan(PROMPT).to_string()}}),
+            json!({"type":"response.completed","response":{"id":"resp_1"}}),
+        ],
+        "工具调用",
+    );
+    failed_planning_stream(
+        &[
+            metadata,
+            json!({"type":"response.output_item.done","item":planning_message(json!({"kind":"leaf","reason":PRIVATE,"extra":true}))}),
+            json!({"type":"response.completed","response":{"id":"resp_1"}}),
+        ],
+        "拆分或叶子 JSON",
+    );
 }
 
 #[test]

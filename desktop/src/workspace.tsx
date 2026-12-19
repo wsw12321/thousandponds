@@ -211,7 +211,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                     : service
                       ? project
                         ? '发送时核对项目和模型服务。写入、构建和测试默认逐项审批。'
-                        : '默认不访问项目。需要修改代码或运行测试时，点击「选择项目」，选取本机 Git 项目根目录。'
+                        : '查看目录、读取文件或修改代码前，请点「选择项目」，选取本机 Git 项目根目录并确认授权。'
                       : snapshot.cliTextSupported
                         ? '配置模型服务，或在下方选择单次文本任务。'
                         : '配置模型服务后可发送任务，也可为本次任务选择项目。'}
@@ -335,6 +335,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
             <div className="row">
               <select
                 aria-label="执行方式"
+                title="下次发送的执行方式。历史任务以各自的进程记录为准。"
                 value={backend}
                 disabled={busy}
                 onChange={(e) => switchBackend(e.target.value as Task['backend'])}
@@ -385,8 +386,11 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
             {!snapshot.workerRunning ? '后台已停止，恢复运行后再提交。'
               : stale && !old ? '模型服务已变更，请核对并重新编辑草稿。'
               : cli ? '在空目录运行，不附带历史或记忆。API 可能收费，文本和结果将保留在本机。'
+              : old ? '历史会话仅供查看，当前设置只影响后续任务。'
               : <>
-                {project ? '仅本次任务使用此项目，发送前需授权' : preferences.ctrlToSend ? 'Ctrl + Enter 发送，Enter 或 Shift + Enter 换行' : 'Enter 发送，Ctrl + Enter 或 Shift + Enter 换行'}
+                {project ? '仅新任务使用此项目，发送前需授权'
+                  : service?.configured && '下次发送未授权项目。查看目录前请点「选择项目」并授权新任务。'}
+                {!project && (preferences.ctrlToSend ? ' Ctrl + Enter 发送，Enter 或 Shift + Enter 换行' : ' Enter 发送，Ctrl + Enter 或 Shift + Enter 换行')}
                 {service && (recursive
                   ? ' · 递归委派可能多次计费'
                   : ' · ' + (service.allowDelegation ? '已授权管理下级' : '未授权管理下级') + '，可能多次计费')}

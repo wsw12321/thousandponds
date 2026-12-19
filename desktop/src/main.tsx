@@ -24,20 +24,23 @@ import { AppState, useApp, useDesktop } from './state'
 import { Avatar, Empty, Jump, Landscape, Status } from './shared'
 import { ProviderPage } from './providers'
 import { Workspace } from './workspace'
-import { MemoryPage, TaskPage } from './records'
+import { MemoryPage, ProcessPage, TaskPage } from './records'
+import { assistantProcesses, ProcessLink, retention } from './processes'
 import { Dialogs } from './dialogs'
 import { ProjectRequests } from './project'
 import './styles.css'
 
-function Branch({ a }: { a: Assistant }) {
+function Branch({ a, processes }: { a: Assistant; processes: ReturnType<typeof assistantProcesses> }) {
   const { view, go, active } = useApp()
   const [folded, fold] = useState(false)
   const children = active.filter((item) => item.parentId === a.id)
+  const runs = processes.get(a.id)
+  const expandable = children.length > 0 || !!runs
   const selected = view.name === 'assistant' && view.id === a.id
   return (
     <li>
       <div className={'tree-row' + (selected ? ' selected' : '')}>
-        {children.length > 0 && (
+        {expandable && (
           <button
             className="fold"
             onClick={() => fold(!folded)}
@@ -59,11 +62,12 @@ function Branch({ a }: { a: Assistant }) {
           {!a.deletable && <ShieldCheck size={13} aria-label="受保护" />}
         </button>
       </div>
-      {!folded && children.length > 0 && (
+      {!folded && expandable && (
         <ul>
           {children.map((c) => (
-            <Branch key={c.id} a={c} />
+            <Branch key={c.id} a={c} processes={processes} />
           ))}
+          {runs?.map((p) => <ProcessLink key={p.id} p={p} />)}
         </ul>
       )}
     </li>
@@ -86,6 +90,7 @@ function Sidebar() {
   const { view, go, show, snapshot, active, offline } = useApp()
   const roots = active.filter((a) => !a.parentId)
   const running = snapshot.codexProcesses.filter((p) => p.endedAt === null).length
+  const processes = assistantProcesses(snapshot)
   const links = [
     ['home', '水域总览', House, 0],
     ['tasks', '任务记录', ListTree, snapshot.tasks.filter(unfinished).length],
@@ -106,7 +111,7 @@ function Sidebar() {
             {count > 0 && <b>{count}</b>}
           </button>
         ))}
-        <button aria-label="Codex 进程" aria-haspopup="dialog" onClick={() => show({ name: 'processes' })}>
+        <button aria-label="Codex 进程" aria-haspopup="dialog" title={retention} onClick={() => show({ name: 'processes' })}>
           <Activity size={18} />
           Codex 进程
           {running > 0 && <b>{running}</b>}
@@ -132,7 +137,7 @@ function Sidebar() {
         {roots.length ? (
           <ul>
             {roots.map((r) => (
-              <Branch key={r.id} a={r} />
+              <Branch key={r.id} a={r} processes={processes} />
             ))}
           </ul>
         ) : (
@@ -292,6 +297,8 @@ function App() {
           <ProviderPage />
         ) : view.name === 'tasks' ? (
           <TaskPage key={view.id ?? view.owner ?? '*'} view={view} />
+        ) : view.name === 'process' ? (
+          <ProcessPage key={view.id} view={view} />
         ) : view.name === 'memories' ? (
           <MemoryPage key={(view.owner ?? '*') + !!view.pending} view={view} />
         ) : (

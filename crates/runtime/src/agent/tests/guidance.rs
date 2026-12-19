@@ -36,6 +36,22 @@ fn write(socket: TcpStream, call_id: &str, path: &str) {
 }
 
 impl Case {
+    fn running_bundled_attempt(&self, task_id: &Value) -> (u64, u64) {
+        let view = self.snapshot();
+        let mut matches = view["codexProcesses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["taskId"] == *task_id && p["status"] == "running");
+        let record = matches.next().unwrap();
+        assert!(matches.next().is_none());
+        assert_eq!(record["source"], "bundled");
+        (
+            record["id"].as_u64().unwrap(),
+            record["pid"].as_u64().unwrap(),
+        )
+    }
+
     fn start_tree(&self, autonomous: bool, preapprove: bool) -> (Value, Value, TcpStream) {
         let mut request = self.request("完成项目任务", true);
         request["autonomous"] = json!(autonomous);
@@ -134,6 +150,7 @@ impl Case {
 fn owner_answers_then_reviews_once_after_two_hops() {
     let c = Case::new();
     let (root, leaf, socket) = c.start_tree(false, false);
+    let running = c.running_bundled_attempt(&leaf);
     ask(socket);
     c.advise_both(&leaf, "question", "escalate", "确认兼容要求。");
     let q = c.pending_question(&leaf);
@@ -148,6 +165,7 @@ fn owner_answers_then_reviews_once_after_two_hops() {
     c.race_replies(answer(&q));
     let (socket, resumed) = c.next();
     assert!(native::output(&resumed, "q1").contains(ANSWER));
+    assert_eq!(c.running_bundled_attempt(&leaf), running);
     write(socket, "change1", "main.js");
     // Even a root model's recommendation cannot authorize a write.
     c.advise_both(&leaf, "project", "endorse", "建议更新导出值。");
@@ -176,6 +194,92 @@ fn owner_answers_then_reviews_once_after_two_hops() {
     assert_eq!(view["codexProcesses"].as_array().unwrap().len(), 3);
     for text in [QUESTION, ANSWER, BEFORE, AFTER] {
         assert!(!view.to_string().contains(text));
+    }
+}
+
+#[test]
+#[ignore = "requires the packaged Codex executable"]
+fn standard_delegation_preserves_scope_and_guidance_without_authorizing_a_follow_up() {
+    for tool in ["delegate", "delegate_batch"] {
+        let c = Case::new();
+        let root = c.submit("请下级查看根目录的可见文件名", false);
+        let (socket, request) = c.next();
+        assert!(native::has_tool(&request, tool));
+        assert!(native::has_tool(&request, "project_list"));
+        native::call(
+            socket,
+            MODEL,
+            "create",
+            "create_child",
+            json!({"name":"目录检查"}),
+        );
+        let (socket, created) = c.next();
+        let child: Value = serde_json::from_str(native::output(&created, "create")).unwrap();
+        let assignment = json!({"assistant_id":child["id"],"prompt":"只查看项目根目录的文件名"});
+        let args = if tool == "delegate" {
+            assignment
+        } else {
+            json!({"tasks":[assignment]})
+        };
+        native::call(socket, MODEL, "send", tool, args);
+        let (socket, delegated) = c.next();
+        assert!(native::has_tool(&delegated, "project_list"));
+        assert!(native::has_tool(&delegated, "ask_guidance"));
+        let view = c.snapshot();
+        let forwarded = view["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["parentId"] == root)
+            .unwrap();
+        let id = &forwarded["id"];
+        assert_eq!(forwarded["assistantId"], child["id"]);
+        assert_eq!(forwarded["project"], true);
+        assert_eq!(forwarded["phase"], "standard");
+        assert_eq!(task(&view, &root)["status"], "waiting");
+        let running = c.running_bundled_attempt(id);
+        ask(socket);
+        c.advise(task(&view, &root), "question", "escalate", ADVICE);
+        let q = c.pending_question(id);
+        assert_eq!(q["treeId"], root);
+        send(&c.app, answer(&q));
+        assert_eq!(c.app.dispatch(answer(&q))["ok"], false);
+        let (socket, resumed) = c.next();
+        assert!(native::output(&resumed, "q1").contains(ANSWER));
+        assert_eq!(c.running_bundled_attempt(id), running);
+        native::call(socket, MODEL, "list", "project_list", json!({"path":"."}));
+        let (socket, listed) = c.next();
+        let names = native::output(&listed, "list");
+        assert!(names.contains("main.js") && !names.contains(".env"));
+        assert_eq!(c.running_bundled_attempt(id), running);
+        compact(socket, names);
+        let (socket, joined) = c.next();
+        assert!(native::output(&joined, "send").contains("main.js"));
+        compact(socket, names);
+        let done = c.finished(&root, "succeeded");
+        assert_eq!(task(&done, &root)["result"], names);
+        assert_eq!(project_events(&done, id).count(), 1);
+        assert!(!done.to_string().contains(ANSWER));
+
+        // A new owner message in the child's session has its own task tree.
+        let follow = json!({"op":"submit","assistantId":child["id"],"sessionId":forwarded["sessionId"],
+            "serviceId":c.service,"prompt":"再看一次","authorized":true});
+        let mut invalid = follow.clone();
+        invalid["projectId"] = c.app.select_project(&c.root).unwrap()["id"].take();
+        invalid["projectAuthorized"] = json!(false);
+        assert_eq!(c.app.dispatch(invalid)["ok"], false);
+        let new_id = send(&c.app, follow)["id"].take();
+        let (socket, next) = c.next();
+        assert!(!native::has_tool(&next, "project_list"));
+        assert!(next.to_string().contains("选择项目"));
+        compact(socket, "本轮未授权，请选择项目后重新提交。");
+        let after = c.finished(&new_id, "succeeded");
+        assert_eq!(task(&after, &new_id)["project"], false);
+        assert!(task(&after, &new_id)["parentId"].is_null());
+        assert_eq!(project_events(&after, &new_id).count(), 0);
+        assert_eq!(task(&after, id), task(&done, id));
+        assert_eq!(after["tasks"].as_array().unwrap().len(), 3);
+        assert_eq!(c.main_js(), BEFORE);
     }
 }
 
