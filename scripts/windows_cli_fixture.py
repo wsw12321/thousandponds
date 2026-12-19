@@ -49,7 +49,8 @@ if __name__ == "__main__":
     if sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS") != "true":
         raise SystemExit("For disposable Windows GitHub Actions runners only")
     modules = Path(os.environ["APPDATA"]) / "npm" / "node_modules"
-    for name, version, target, integrity in PACKAGES:
+    packages = PACKAGES[:1] if sys.argv[1:] == ["--codex-only"] else PACKAGES
+    for name, version, target, integrity in packages:
         file = f"{name.split('/')[-1]}-{version}.tgz"
         with TemporaryFile() as tar:
             with urlopen(f"https://registry.npmjs.org/{name}/-/{file}", timeout=90) as src:

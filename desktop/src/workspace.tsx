@@ -4,6 +4,7 @@ import {
   BookOpen,
   ChevronRight,
   CirclePlus,
+  FolderOpen,
   GitBranch,
   MessagesSquare,
   Plus,
@@ -11,14 +12,15 @@ import {
   SlidersHorizontal,
   SquareTerminal,
   Waves,
+  X,
 } from 'lucide-react'
-import { type Assistant, type ID, type Task, agentEngine, clients, codexNames, shortId, unfinished } from './ipc'
+import { type Assistant, type ID, type Project, type Task, agentEngine, clients, codexNames, shortId, unfinished } from './ipc'
 import { useApp } from './state'
 import { Avatar, Jump, PageTitle } from './shared'
 import { Conversation } from './conversation'
 
 export function Workspace({ assistant: a, selected }: { assistant: Assistant; selected?: ID | null }) {
-  const { snapshot, active, go, show, who, serviceOf, busy, write, preferences } = useApp()
+  const { snapshot, active, go, show, who, serviceOf, busy, write, preferences, pickProject } = useApp()
   const service = serviceOf(a)
   const sessions = snapshot.sessions.filter((s) => s.assistantId === a.id).reverse()
   const [session, setSession] = useState<ID | null>(() =>
@@ -28,6 +30,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
   const [prompt, edit] = useState('')
   const [draftService, setDraftService] = useState(a.serviceId)
   const [recursiveService, setRecursiveService] = useState<ID | null>(null)
+  const [project, selectProject] = useState<Project | null>(null)
   const [backend, choose] = useState<Task['backend']>('responses')
   const [model, setModel] = useState('')
   const [hasKey, setHasKey] = useState(false)
@@ -53,6 +56,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
     setHasKey(false)
     setModel('')
     setRecursiveService(null)
+    selectProject(null)
     choose(next)
   }
   function openSession(id: ID | null) {
@@ -73,16 +77,16 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
     const base = { assistantId: a.id, prompt: prompt.trim(), authorized: true } as const
     if (backend === 'responses') {
       if (!service) return
-      void write(
-        { op: 'submit', ...base, sessionId: session, serviceId: service.id, ...(recursive && { recursive }) },
-        waiting ? '已加入会话队列' : '任务已提交',
-        (id) => {
-          if (!id) return
-          edit('')
-          track(id)
-          draft.current?.focus()
-        },
-      )
+      const command = { op: 'submit', ...base, sessionId: session, serviceId: service.id, ...(recursive && { recursive }) } as const
+      const then = (id: ID | null) => {
+        selectProject(null)
+        if (!id) return
+        edit('')
+        track(id)
+        draft.current?.focus()
+      }
+      if (project) show({ name: 'project', project, command, then })
+      else void write(command, waiting ? '已加入会话队列' : '任务已提交', then)
     } else {
       // Keep one-use secrets out of React state. Consume even if the IPC response is lost.
       const input = secret.current
@@ -195,12 +199,12 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                   {cli
                     ? '只处理本次文本。需要操作自己的项目时，请在终端打开原版 CLI。'
                     : service
-                      ? service.allowDelegation
-                        ? '可创建支流、分派子任务并汇总结果。执行期间可以继续发送，消息会按顺序处理。'
-                        : '可连续执行任务并使用已保留的记忆。执行期间发送的消息会依次处理。'
+                      ? project
+                        ? '发送时核对项目和模型服务。写入、构建和测试需要逐项审批。'
+                        : '默认不访问项目。需要修改代码或运行测试时，点击「选择项目」，选取本机 Git 项目根目录。'
                       : snapshot.cliTextSupported
                         ? '配置模型服务，或在下方选择单次文本任务。'
-                        : '配置模型服务即可发送任务。要操作项目，请从侧栏打开交互式 CLI。'}
+                        : '配置模型服务后可发送任务，也可为本次任务选择项目。'}
                 </p>
                 {!cli && !service && (
                   <button className="outline" onClick={openService}>
@@ -265,6 +269,18 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                 </label>
               </div>
             )}
+            {!cli && !old && project && (
+              <div className="project-path">
+                <FolderOpen size={15} />
+                <bdi className="grow">{project.path}</bdi>
+                <button
+                  className="icon" aria-label="移除项目" title="改为无项目聊天"
+                  disabled={busy} onClick={() => selectProject(null)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            )}
             {!cli && old ? (
               <div className="row">
                 <p className="grow">服务已变更，旧会话仅供查看。</p>
@@ -317,7 +333,17 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                   <span className="cut">{service?.model ?? '配置服务'}</span>
                 </button>
               )}
-              <button className="primary push" disabled={!canSend} onClick={send}>
+              {!cli && !old && service?.configured && (
+                <button
+                  className="text project-pick" disabled={busy}
+                  title={project ? '为本次任务重新选择 Git 项目根目录' : '选择本机 Git 项目根目录，发送前确认授权。未选择时只聊天。'}
+                  onClick={() => void pickProject(selectProject)}
+                >
+                  <FolderOpen size={15} />
+                  {project ? '更换项目' : '选择项目'}
+                </button>
+              )}
+              <button className="primary push" disabled={!canSend} aria-haspopup={project ? 'dialog' : undefined} onClick={send}>
                 发送
                 <ArrowUp size={16} />
               </button>
@@ -328,7 +354,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
               : stale && !old ? '模型服务已变更，请核对并重新编辑草稿。'
               : cli ? '在空目录运行，不附带历史或记忆。API 可能收费，文本和结果将保留在本机。'
               : <>
-                {preferences.ctrlToSend ? 'Ctrl + Enter 发送，Enter 或 Shift + Enter 换行' : 'Enter 发送，Ctrl + Enter 或 Shift + Enter 换行'}
+                {project ? '仅本次任务使用此项目，发送前需授权' : preferences.ctrlToSend ? 'Ctrl + Enter 发送，Enter 或 Shift + Enter 换行' : 'Enter 发送，Ctrl + Enter 或 Shift + Enter 换行'}
                 {service && (recursive
                   ? ' · 递归委派可能多次计费'
                   : ' · ' + (service.allowDelegation ? '已授权管理下级' : '未授权管理下级') + '，可能多次计费')}

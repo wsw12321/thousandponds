@@ -1,6 +1,6 @@
 //! Narrow stdio client for the reviewed Codex 0.178.0 app-server protocol.
 use super::{Job, Result, TurnError, invalid, native, stopped};
-use crate::responses::{INSTRUCTIONS, dynamic_tools};
+use crate::responses::{dynamic_tools, instructions};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -89,8 +89,8 @@ impl Session {
                     "model":service.model,"modelProvider":"ponds","approvalPolicy":"never",
                     "sandbox":"read-only","ephemeral":true,
                     "allowProviderModelFallback":false,
-                    "baseInstructions":INSTRUCTIONS,
-                    "dynamicTools":dynamic_tools(service.allow_delegation)
+                    "baseInstructions":instructions(job.lease.task.project),
+                    "dynamicTools":dynamic_tools(service.allow_delegation, job.lease.task.project)
                 }),
             )
             .await?;

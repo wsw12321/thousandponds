@@ -199,7 +199,9 @@ function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
               show({
                 name: 'confirm',
                 title: '重试中断的任务',
-                detail: '外部请求可能已经完成，重试可能产生重复费用。已保存的工具结果会继续使用。',
+                detail: t.project
+                  ? '请先核对已写入的文件和运行记录。重试可能重复执行并产生费用。退出应用后授权失效，需要重新选择项目并发送任务。'
+                  : '外部请求可能已经完成，重试可能产生重复费用。已保存的工具结果会继续使用。',
                 label: '确认重试',
                 command: { op: 'retry', taskId: t.id },
               })
@@ -238,6 +240,7 @@ function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
         <dd>{who(t.assistantId)}</dd>
         <dt>发起者</dt>
         <dd>{t.initiatorId && '助手 · '}{who(t.initiatorId)}</dd>
+        {t.project && <><dt>执行范围</dt><dd>项目任务 · 仅本次任务树</dd></>}
         {t.phase && t.phase !== 'standard' && (
           <>
             <dt>递归委派</dt>
@@ -287,7 +290,7 @@ function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
           {events.map((e) => (
             <li key={e.seq}>
               <small>
-                #{e.seq} · {dateTime(e.createdAt)} · {e.kind}
+                #{e.seq} · {dateTime(e.createdAt)} · {e.kind === 'project' ? '项目操作' : e.kind}
               </small>
               <p>{e.detail}</p>
             </li>

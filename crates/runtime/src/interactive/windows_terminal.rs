@@ -229,10 +229,10 @@ impl Drop for Terminal {
     }
 }
 
-struct Job(OwnedHandle);
+pub(crate) struct Job(OwnedHandle);
 
 impl Job {
-    fn new() -> Result<Self, String> {
+    pub(crate) fn new() -> Result<Self, String> {
         // SAFETY: unnamed and non-inheritable. The helper alone holds the job
         // handle, so even forced helper exit terminates any remaining processes.
         let handle = unsafe { CreateJobObjectW(null(), null()) };
@@ -257,8 +257,16 @@ impl Job {
     }
 
     fn spawn(&self, command: &mut Command) -> Result<Child, String> {
+        self.spawn_with_flags(command, 0)
+    }
+
+    pub(crate) fn spawn_with_flags(
+        &self,
+        command: &mut Command,
+        flags: u32,
+    ) -> Result<Child, String> {
         let mut child = command
-            .creation_flags(CREATE_SUSPENDED)
+            .creation_flags(CREATE_SUSPENDED | flags)
             .spawn()
             .map_err(|_| "无法在前台启动已核验的 CLI。")?;
         // SAFETY: the Child owns both handles. No application code can run
@@ -275,7 +283,7 @@ impl Job {
         Ok(child)
     }
 
-    fn finish(&self) -> Result<(), String> {
+    pub(crate) fn finish(&self) -> Result<(), String> {
         // Terminate any surviving descendants (including a private CLI server)
         // and wait for their handles to release the session directory.
         let handle = self.0.as_raw_handle();

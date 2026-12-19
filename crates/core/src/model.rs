@@ -94,7 +94,7 @@ pub struct Session {
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
     pub id: String,
@@ -106,6 +106,7 @@ pub struct Task {
     pub service_id: Option<String>,
     pub backend: Backend,
     pub phase: Phase,
+    pub project: bool,
     pub prompt: String,
     pub status: Status,
     pub result: Option<String>,
@@ -152,6 +153,14 @@ pub struct Snapshot {
 pub struct Lease {
     pub task: Task,
     pub(crate) token: String,
+    pub(crate) tree_id: String,
+}
+
+impl Lease {
+    /// The exact owner submission that originated this assignment.
+    pub fn tree_id(&self) -> &str {
+        &self.tree_id
+    }
 }
 
 pub struct RuntimeProvider {

@@ -3,7 +3,7 @@
 use crate::{
     assistants::create,
     db::{assistant, leased, list, service},
-    tasks::{enqueue, transition},
+    tasks::{Origin, enqueue, transition},
     *,
 };
 use rusqlite::params;
@@ -68,7 +68,7 @@ impl Store {
                         require(!key.is_empty() && prompts.insert(key), "任务为空或重复拆解，已停止分派")?;
                         require(names.insert(normalized(&name)), "同批子助手名称不能重复")?;
                         let child = create(db, Some(&actor.assistant_id), &name, true, true)?;
-                        enqueue(db, &child, Backend::Responses, None, Some(&actor), &prompt, Phase::Planning)?;
+                        enqueue(db, &child, Origin::Assignment(&actor), &prompt, Phase::Planning)?;
                     }
                     (Phase::Summarizing, Status::Waiting, "递归分派完成，等待子任务返回后汇总")
                 }

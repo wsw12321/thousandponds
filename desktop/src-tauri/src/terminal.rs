@@ -97,21 +97,34 @@ fn directory(picked: Option<FilePath>) -> Result<PathBuf, &'static str> {
     Ok(path)
 }
 
+fn pick<R: Runtime>(app: &AppHandle<R>, title: &str) -> Result<Option<FilePath>, String> {
+    // dispatch runs on a blocking worker. The plugin presents the picker on the UI thread.
+    let window = app.get_webview_window("main").ok_or(DIRECTORY)?;
+    Ok(app
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title(title)
+        .blocking_pick_folder())
+}
+
+pub(super) fn pick_project<R: Runtime>(app: &AppHandle<R>) -> Result<Option<PathBuf>, String> {
+    let _guard = PICKING.try_lock().map_err(|_| "请先完成上一次目录选择。")?;
+    // Preserve the original path so runtime checks can reject symlinks and junctions.
+    match pick(app, "为本次助手任务选择本机 Git 项目根目录")? {
+        None => Ok(None),
+        Some(FilePath::Path(path)) if path.is_absolute() => Ok(Some(path)),
+        _ => Err(DIRECTORY.into()),
+    }
+}
+
 pub(super) fn open<R: Runtime>(app: &AppHandle<R>, request: Value) -> Result<(), String> {
     let (backend, mode) = selection(request)?;
     let _guard = PICKING.try_lock().map_err(|_| "请先完成上一次目录选择。")?;
     // Cover the picker, preflight and launch until the child has actually exited.
     #[cfg(any(windows, target_os = "linux"))]
     let session = super::update_platform::shared()?;
-    // dispatch runs on a blocking worker. The plugin presents the picker on the UI thread.
-    let window = app.get_webview_window("main").ok_or(FAILED)?;
-    let selected = app
-        .dialog()
-        .file()
-        .set_parent(&window)
-        .set_title("选择本人获准操作的项目目录")
-        .blocking_pick_folder();
-    let dir = directory(selected)?;
+    let dir = directory(pick(app, "选择本人获准操作的项目目录")?)?;
     interactive::check(&backend, &mode, &dir)?;
     let exe = env::current_exe().map_err(|_| FAILED)?;
     #[cfg(unix)]

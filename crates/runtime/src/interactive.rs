@@ -24,6 +24,8 @@ mod terminal;
 #[cfg(windows)]
 mod windows_environment;
 #[cfg(windows)]
+pub(crate) use terminal::Job as WindowsJob;
+#[cfg(windows)]
 mod windows_policy;
 #[cfg(windows)]
 use crate::windows_storage::directory;
@@ -125,6 +127,11 @@ pub fn check(backend: &str, mode: &str, dir: &Path) -> Result<(), String> {
 pub(crate) fn agent_command(binary: &Path, root: &Path) -> Result<Command, String> {
     let work = root.join("work");
     fs::create_dir(&work).map_err(|_| BAD_PROFILE)?;
+    private_codex_command(binary, root)
+}
+
+pub(crate) fn private_codex_command(binary: &Path, root: &Path) -> Result<Command, String> {
+    let work = root.join("work");
     codex::check_policy(&work)?;
     let mut cmd = Command::new(binary);
     environment(&mut cmd, Some(root), |_| None)?;

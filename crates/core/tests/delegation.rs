@@ -255,3 +255,139 @@ fn a_model_cannot_claim_success_after_children_failed_or_were_cancelled() {
         }
     }
 }
+
+const GRANT: &str = "opaque-project-fixture";
+
+#[test]
+fn ordinary_assignments_inherit_exactly_one_owner_grant() {
+    let (_dir, db, root, sid) = setup(true);
+    let child = db.create_assistant(Some(&root), "开发", false).unwrap();
+    db.bind_service(&child.id, Some(&sid)).unwrap();
+    for (service, grant) in [("stale", GRANT), (sid.as_str(), "/tmp"), (&sid, "")] {
+        assert!(
+            db.submit_project(&root, None, "开发", service, None, grant)
+                .is_err()
+        );
+    }
+    let task = db
+        .submit_project(&root, None, "开发", &sid, None, GRANT)
+        .unwrap();
+    assert!(task.project);
+    assert!(
+        db.submit_project(&root, None, "复用", &sid, None, GRANT)
+            .is_err()
+    );
+    assert_eq!(db.snapshot().unwrap().sessions.len(), 1);
+    let top = take(&db);
+    assert_eq!(db.project_grant(&top).unwrap().as_deref(), Some(GRANT));
+    db.record_project(&top, "读取 src/lib.rs").unwrap();
+    assert!(db.record_project(&top, "伪造\n记录").is_err());
+    assert_eq!(
+        db.apply(
+            &top,
+            &[json!({"type":"function_call","call_id":"a"})],
+            "a",
+            Action::Delegate {
+                assistant_id: child.id.clone(),
+                prompt: "测试".into()
+            },
+        )
+        .unwrap(),
+        Step::Waiting
+    );
+    assert!(db.project_grant(&top).is_err());
+    let sub = take(&db);
+    assert!(sub.task.project);
+    assert_eq!(sub.tree_id(), top.task.id);
+    assert_eq!(db.project_grant(&sub).unwrap().as_deref(), Some(GRANT));
+    let follow = db
+        .submit_queued(&child.id, sub.task.session_id.as_deref(), "追问", &sid)
+        .unwrap();
+    assert!(!follow.project);
+    db.finish(&sub, true, "已测试").unwrap();
+    let resumed = take(&db);
+    assert_eq!(resumed.task.id, top.task.id);
+    assert_eq!(db.project_grant(&resumed).unwrap().as_deref(), Some(GRANT));
+    let personal = take(&db);
+    assert_eq!(personal.task.id, follow.id);
+    assert_eq!(personal.tree_id(), follow.id);
+    assert!(db.project_grant(&personal).unwrap().is_none());
+    assert!(db.record_project(&personal, "未授权").is_err());
+    let view = json!(db.snapshot().unwrap());
+    assert_eq!(view["tasks"][0]["project"], true);
+    assert_eq!(view["tasks"][2]["project"], false);
+    assert!(!view.to_string().contains(GRANT));
+}
+
+#[test]
+fn nested_project_grants_expire_together_and_never_block_a_chat_followup() {
+    let (dir, db, root, sid) = setup(true);
+    let task = db
+        .submit_project(&root, None, "开发", &sid, Some(true), GRANT)
+        .unwrap();
+    let top = take(&db);
+    assert!(db.record_project(&top, "禁止协调节点操作项目").is_err());
+    db.decide(&top, split(&["开发工作", "说明文档"])).unwrap();
+    let middle = take(&db);
+    db.decide(&middle, split(&["修改代码", "单元测试"]))
+        .unwrap();
+    let sibling = take(&db);
+    db.interrupt(&sibling, "用户关闭").unwrap();
+    let branch = take(&db);
+    db.decide(&branch, leaf()).unwrap();
+    let worker = take(&db);
+    assert_eq!(worker.task.phase, Phase::Leaf);
+    assert_eq!(worker.tree_id(), task.id);
+    assert_eq!(db.project_grant(&worker).unwrap().as_deref(), Some(GRANT));
+    db.record_project(&worker, "修改 src/lib.rs").unwrap();
+    let follow = db
+        .submit_queued(&root, task.session_id.as_deref(), "追问", &sid)
+        .unwrap();
+    drop(db);
+    let db = Store::open(dir.path().join("store.db")).unwrap();
+    assert_eq!(db.recover().unwrap(), 5);
+    assert_eq!(db.recover().unwrap(), 0);
+    assert!(db.project_grant(&worker).is_err());
+    assert!(db.retry(&sibling.task.id).is_err());
+    assert!(
+        db.snapshot().unwrap().tasks[..5]
+            .iter()
+            .all(|t| t.project && t.status == Status::Failed)
+    );
+    let next = take(&db);
+    assert_eq!(next.task.id, follow.id);
+    assert!(db.project_grant(&next).unwrap().is_none());
+}
+
+#[test]
+fn changed_or_missing_project_authority_fails_closed() {
+    let (dir, db, root, sid) = setup(true);
+    let top = db
+        .submit_project(&root, None, "分工", &sid, Some(true), GRANT)
+        .unwrap();
+    db.decide(&take(&db), split(&["开发", "测试"])).unwrap();
+    let child = take(&db);
+    assert_eq!(db.project_grant(&child).unwrap().as_deref(), Some(GRANT));
+    let mut forged = child.clone();
+    forged.task.phase = Phase::Leaf;
+    assert!(db.project_grant(&forged).is_err());
+    assert!(db.record_project(&forged, "伪造阶段").is_err());
+    let raw = rusqlite::Connection::open(dir.path().join("store.db")).unwrap();
+    raw.execute("UPDATE assistants SET service_id=NULL WHERE id=?1", [&root])
+        .unwrap();
+    assert!(db.project_grant(&child).is_err());
+    raw.execute(
+        "UPDATE assistants SET service_id=?1 WHERE id=?2",
+        [&sid, &root],
+    )
+    .unwrap();
+    raw.execute("UPDATE tasks SET project=0 WHERE id=?1", [&top.id])
+        .unwrap();
+    assert!(db.project_grant(&child).is_err());
+    raw.execute("UPDATE tasks SET project=1 WHERE id=?1", [&top.id])
+        .unwrap();
+    raw.execute("DELETE FROM project_grants", []).unwrap();
+    assert!(db.project_grant(&child).is_err());
+    db.cancel(&top.id).unwrap();
+    assert!(db.project_grant(&child).is_err());
+}

@@ -21,6 +21,14 @@ use crate::{
 
 const INVALID: &str = "操作或输入无效，请检查后重试。";
 
+// Missing fields select restricted chat. Explicit nulls or partially
+// supplied project consent must never silently switch to that path.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(
     tag = "op",
@@ -89,7 +97,15 @@ enum Request {
         #[serde(deserialize_with = "Deserialize::deserialize")]
         session_id: Option<String>,
         recursive: Option<bool>,
+        #[serde(default, deserialize_with = "present")]
+        project_id: Option<String>,
+        #[serde(default, deserialize_with = "present")]
+        project_authorized: Option<bool>,
         prompt: String,
+    },
+    ReviewProject {
+        id: String,
+        approved: bool,
     },
     SubmitCli {
         assistant_id: String,
@@ -290,6 +306,13 @@ impl Desktop {
         })
     }
 
+    /// Only the native directory picker supplies a path. WebView messages
+    /// can reference its opaque selection but cannot provide an arbitrary cwd.
+    pub fn select_project(&self, path: &Path) -> Result<Value, String> {
+        let _active = self.worker.begin_mutation()?;
+        self.worker.projects().select(path)
+    }
+
     pub fn shutdown(&self) {
         self.worker.stop();
     }
@@ -360,6 +383,7 @@ impl Desktop {
             Snapshot {} => {
                 let mut view = serde_json::to_value(db.snapshot().map_err(|e| e.to_string())?)
                     .map_err(|_| "无法读取本地数据。")?;
+                view["projectApprovals"] = self.worker.projects().approvals();
                 view["live"] = self.worker.live();
                 view["codexProcesses"] = self.worker.codex_processes();
                 view["codexSource"] = json!(db.codex_source().map_err(|e| e.to_string())?);
@@ -454,22 +478,41 @@ impl Desktop {
                 authorized,
                 session_id,
                 recursive,
+                project_id,
+                project_authorized,
                 prompt,
             } => {
                 if !authorized {
                     return Err("缺少发送授权，任务未提交。".into());
                 }
-                Some(
-                    db.submit_with_mode(
-                        &assistant_id,
-                        session_id.as_deref(),
-                        &prompt,
-                        &service_id,
-                        recursive,
-                    )
-                    .map_err(|e| e.to_string())?
-                    .id,
-                )
+                Some(match (project_id, project_authorized) {
+                    (None, None) => {
+                        db.submit_with_mode(
+                            &assistant_id,
+                            session_id.as_deref(),
+                            &prompt,
+                            &service_id,
+                            recursive,
+                        )
+                        .map_err(|e| e.to_string())?
+                        .id
+                    }
+                    (Some(id), Some(true)) => self.worker.projects().submit(id, |nonce| {
+                        db.submit_project(
+                            &assistant_id,
+                            session_id.as_deref(),
+                            &prompt,
+                            &service_id,
+                            recursive,
+                            nonce,
+                        )
+                    })?,
+                    _ => return Err("请重新选择项目并明确授权本次任务。".into()),
+                })
+            }
+            ReviewProject { id, approved } => {
+                self.worker.projects().review(db, &id, approved)?;
+                None
             }
             SubmitCli {
                 assistant_id,
@@ -499,7 +542,7 @@ impl Desktop {
                 )
             }
             Cancel { task_id } => {
-                db.cancel(&task_id).map_err(|e| e.to_string())?;
+                self.worker.projects().cancel(db, &task_id)?;
                 self.cli.revoke(&task_id);
                 None
             }

@@ -6,12 +6,14 @@ import { useApp } from './state'
 
 function indexProgress(snapshot: Snapshot) {
   const tools = new Map<ID, Snapshot['events']>()
+  const projects = new Map<ID, Snapshot['events']>()
   const children = new Map<ID, Task[]>()
   for (const event of snapshot.events) {
-    if (event.kind !== 'tool') continue
-    const group = tools.get(event.taskId)
+    if (event.kind !== 'tool' && event.kind !== 'project') continue
+    const index = event.kind === 'project' ? projects : tools
+    const group = index.get(event.taskId)
     if (group) group.push(event)
-    else tools.set(event.taskId, [event])
+    else index.set(event.taskId, [event])
   }
   for (const task of snapshot.tasks) {
     if (!task.parentId) continue
@@ -19,14 +21,14 @@ function indexProgress(snapshot: Snapshot) {
     if (group) group.push(task)
     else children.set(task.parentId, [task])
   }
-  return { tools, children }
+  return { tools, projects, children }
 }
 
 export function Conversation({ assistant, tasks }: { assistant: Assistant; tasks: Task[] }) {
   const { snapshot, who, go, write, busy } = useApp()
   const history = useRef<HTMLDivElement>(null)
   const following = useRef(true)
-  const { tools, children } = useMemo(() => indexProgress(snapshot), [snapshot])
+  const { tools, projects, children } = useMemo(() => indexProgress(snapshot), [snapshot])
   const lastId = tasks.at(-1)?.id
 
   function open(task: Task) {
@@ -56,6 +58,7 @@ export function Conversation({ assistant, tasks }: { assistant: Assistant; tasks
     >
       {tasks.map((task) => {
         const calls = tools.get(task.id)
+        const activity = projects.get(task.id)
         const live = unfinished(task) && snapshot.live?.[task.id]
         const output = task.result || live
         const parent = task.parentId && snapshot.tasks.find((t) => t.id === task.parentId)
@@ -96,6 +99,16 @@ export function Conversation({ assistant, tasks }: { assistant: Assistant; tasks
                   </button>
                 )}
               </div>
+              {task.project && (
+                <div className="tool-progress">
+                  <strong>项目任务</strong>
+                  {activity && (
+                    <ol>
+                      {activity.map((event) => <li key={event.seq}>{event.detail}</li>)}
+                    </ol>
+                  )}
+                </div>
+              )}
               {calls && (
                 <details className="tool-progress">
                   <summary>工具调用 {calls.length} 次 · {calls.at(-1)?.detail}</summary>

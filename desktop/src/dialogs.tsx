@@ -7,6 +7,7 @@ import { useApp, type Modal } from './state'
 import { ProviderForm, ProviderChoice, useBinding } from './providers'
 import { CodexProcesses } from './processes'
 import { Interactive } from './interactive'
+import { ProjectGrant, ReviewProject } from './project'
 import { UpdateSettings } from './updates'
 
 function Submit({ label, disabled, danger }: { label: string; disabled?: boolean; danger?: boolean }) {
@@ -374,6 +375,10 @@ function Body({ modal }: { modal: Modal }) {
       return <Interactive initial={modal.backend} />
     case 'processes':
       return <CodexProcesses />
+    case 'project':
+      return <ProjectGrant modal={modal} />
+    case 'review':
+      return <ReviewProject approval={modal.approval} />
     case 'settings':
       return <Settings />
     case 'record':
@@ -428,7 +433,8 @@ export function Dialogs({ modal }: { modal: Modal }) {
         modal.name === 'interactive' ? 'terminal-title'
           : modal.name === 'processes' ? 'processes-title'
             : modal.name === 'settings' ? 'settings-title'
-              : modal.name === 'provider' ? 'provider-title' : undefined
+              : modal.name === 'provider' ? 'provider-title'
+                : modal.name === 'project' || modal.name === 'review' ? 'project-title' : undefined
       }
       ref={dialog}
       onCancel={(e) => {

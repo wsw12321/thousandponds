@@ -3,6 +3,8 @@
 //! Only the provider socket is replaced. The app-server, credential checks,
 //! protocol translators, tool handlers, leases and SQLite records are real.
 mod native;
+mod project;
+mod project_protocols;
 mod recursive;
 use native::End;
 
@@ -31,7 +33,8 @@ const KEY: &str = "fixture-credential-for-loopback-only";
 const MODEL: &str = "third-party/DeepSeek-V3.2";
 const PROMPT: &str = "安排下级协作并汇总";
 const RESULT: &str = "已完成分工和汇总";
-const DEADLINE: Duration = Duration::from_secs(15);
+// A cold Windows 11 runner may translate the pinned x64 binaries on first use.
+const DEADLINE: Duration = Duration::from_secs(if cfg!(windows) { 60 } else { 15 });
 
 fn prepare(protocol: Protocol, allow: bool) -> (tempfile::TempDir, Store, Lease) {
     prepare_model(protocol, allow, MODEL)
@@ -194,6 +197,8 @@ fn run_with_binary(
                 key: &key,
                 stopping: &AtomicBool::new(false),
                 live: &gateway.live,
+                projects: &crate::project::Projects::default(),
+                binary: std::sync::OnceLock::new(),
             };
             run_local(binary, &job, gateway.listener.local_addr().unwrap())
         });
@@ -567,7 +572,7 @@ fn send(desktop: &Desktop, req: Value) -> Value {
     data
 }
 
-fn desktop_fixture() -> (tempfile::TempDir, Desktop, Gateway, Value, Value) {
+fn loopback_desktop(dir: &Path, gateway: &Gateway) -> Desktop {
     use crate::{app::Autostart, cli::CliGrants, credentials::Vault, worker::Runtime};
     use std::sync::Arc;
     use thousandponds_core::Phase;
@@ -620,27 +625,35 @@ fn desktop_fixture() -> (tempfile::TempDir, Desktop, Gateway, Value, Value) {
         }
     }
 
-    let gateway = Gateway {
-        model: MODEL.into(),
-        protocol: Protocol::Openai,
-        listener: TcpListener::bind("127.0.0.1:0").unwrap(),
-        live: Live::default(),
-    };
-    gateway.listener.set_nonblocking(true).unwrap();
     let fixture = Loopback(gateway.listener.local_addr().unwrap());
-    let dir = tempfile::tempdir().unwrap();
-    let desktop = Desktop::with_runtime(
-        &dir.path().join("state"),
+    Desktop::with_runtime(
+        &dir.join("state"),
         Fixture,
         Arc::new(Fixture),
         Arc::new(fixture),
         CliGrants::unavailable(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn desktop_fixture() -> (tempfile::TempDir, Desktop, Gateway, Value, Value) {
+    desktop_fixture_for(Protocol::Openai)
+}
+
+fn desktop_fixture_for(kind: Protocol) -> (tempfile::TempDir, Desktop, Gateway, Value, Value) {
+    let gateway = Gateway {
+        model: MODEL.into(),
+        protocol: kind,
+        listener: TcpListener::bind("127.0.0.1:0").unwrap(),
+        live: Live::default(),
+    };
+    gateway.listener.set_nonblocking(true).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = loopback_desktop(dir.path(), &gateway);
     let send = |req| send(&desktop, req);
     let supplier = send(
         json!({"op":"save_provider","id":null,"name":"受控测试","url":"https://gateway.example.invalid/custom/v1",
-        "apiKey":KEY,"protocol":"openai","models":[],"customModels":[MODEL],"defaultModel":MODEL,"isDefault":true}),
+        "apiKey":KEY,"protocol":kind,"models":[],"customModels":[MODEL],"defaultModel":MODEL,"isDefault":true}),
     );
     let assistant = send(
         json!({"op":"create_assistant","parentId":null,"name":"主助手","deletable":false,

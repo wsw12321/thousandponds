@@ -29,6 +29,27 @@ Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256
 4. 需要手动操作项目时，打开侧栏「交互式 CLI」，选择工具、连接方式，阅读提示并确认本次项目授权。使用系统选择器选择本人拥有的本机项目。在单独打开的控制台再次核对目录、账号或端点，按提示本人输入 `yes`。项目路径只是启动目录。原版工具能按其权限读取其他文件，项目内容、插件或命令都可能影响运行。
 5. Windows 助手任务使用已授权的供应商服务，可选择 OpenAI Responses、OpenAI Chat Completions 或 Claude Messages。一次性 CLI 文本任务依赖 Unix 专用隔离，Windows 隐藏该选项并在后端拒绝。交互入口不接收任意程序、命令或脚本，不代替用户审批，不为助手创建任务或记忆。
 
+## 助手项目开发与升级
+
+若正在使用预览版 .5，请在托盘选择「退出并停止待命」，确认后台进程完全退出，再重新备份整个 `%LOCALAPPDATA%\com.water555.thousandponds\local-v1`。请保留这份包含 .5 新数据的备份。首次启动会迁移到数据库 v3，旧版无法直接打开新库。先前的任务不获得项目权限。
+
+助手使用随包附带的 Codex 0.178.0。项目选择、受限查看和逐项批准的编辑无需另外安装 Codex。**离线构建和测试还需要 Windows 本身提供 [Microsoft Execution Containers](https://developers.openai.com/codex/windows/#mxc-compatibility) 的进程隔离能力**。这项能力不随安装包分发。请通过 Windows 更新使用 Windows 11 24H2（26100.9278 起）或 25H2（26200.9278 起）等支持版本。系统能力逐步启用，实际以设备和组织策略为准。应用已显式请求 MXC，无需修改个人 Codex 配置。缺失或被禁用时会在预检停止。请保持系统防护开启。
+
+编译器、解释器和项目依赖不随包安装。按项目需要使用系统级安装。Python 检查 `%ProgramFiles%\Python314`、`Python313` 或 `Python312` 下的 `python.exe`，Node.js 检查 `%ProgramFiles%\nodejs\node.exe`。仅在用户目录中安装或调整 PATH 不生效。
+
+1. 用空白测试用户建立临时 Git 仓库，创建 `main.js`，写入 `module.exports = 17;`。另创建 `test_value.py`，内容如下。仅使用获准共享的合成内容及测试供应商。
+
+   ```python
+   import pathlib, unittest
+
+   class TestProject(unittest.TestCase):
+       def test_value(self):
+           self.assertIn("42", pathlib.Path("main.js").read_text())
+   ```
+
+2. 选择已配置的助手，在普通会话点「选择项目」，授权本次读取，要求将 17 改为 42 并运行 Python 编译、单元测试。逐次检查新旧内容和命令后批准。用系统编辑器确认项目文件确实改变。任务记录应分别显示 `python3 -I -m compileall -q .` 和 `python3 -I -m unittest discover` 的进程号和退出码 0。缺少工具、预检失败和非零退出码均不算验证通过。
+3. 把文件还原为 17，在新会话勾选「递归委派」，重新选择项目并授权。要求分层安排开发和复核，核对写入者为叶子，上级没有 Codex 进程。再次检查磁盘内容、两次审批及命令退出码。详见[项目范围与副本限制](内置Codex助手.md#项目开发)。
+
 ## 三款原版程序
 
 请从厂商可信渠道获取指定版本。参见 [Codex Windows 说明](https://developers.openai.com/codex/windows/)、[Claude Code 安装帮助](https://code.claude.com/docs/en/setup) 和 [OpenCode 安装说明](https://opencode.ai/docs/)。助手使用安装包附带的 [Codex 0.178.0](内置Codex助手.md)。以下安装要求仅适用于手动打开的交互式 CLI。只接受下面已核验的 x64 原生文件。程序从 Windows 已知文件夹查找，不依赖搜索路径、批处理、PowerShell 包装脚本或 WSL。升级后的新版本需重新核验，不能靠重命名通过。安装包和 CLI 的架构要求均不包括 ARM64 或 32 位 Windows。

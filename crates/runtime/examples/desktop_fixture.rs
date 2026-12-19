@@ -133,6 +133,10 @@ impl Runtime for Fixture {
             return Ok(format!("汇总完成：{prompt}"));
         }
         let plan = match prompt {
+            "递归改项目" => json!({"kind":"split","tasks":[
+                {"name":"开发组","prompt":"实现项目修改"},{"name":"文档组","prompt":"阅读说明"}]}),
+            "实现项目修改" => json!({"kind":"split","tasks":[
+                {"name":"代码组","prompt":"修改项目"},{"name":"检查组","prompt":"检查结果"}]}),
             "递归协作" => json!({"kind":"split","tasks":[
                 {"name":"资料组","prompt":"核对资料"},{"name":"排版组","prompt":"整理排版"}]}),
             "核对资料" => json!({"kind":"split","tasks":[
@@ -179,6 +183,19 @@ impl Runtime for Fixture {
             }
 
             Ok(match prompt {
+                "修改项目" => {
+                    job.project_call(
+                        "fixture-write",
+                        "project_write",
+                        &json!({"path":"main.js","content":"module.exports = 42;\n"}),
+                    )?;
+                    Turn::Final("项目修改完成".into())
+                }
+                "越界读取" => Turn::Final(job.project_call(
+                    "fixture-read",
+                    "project_read",
+                    &json!({"path":"../other.js"}),
+                )?),
                 "三级协作" | "二级协作" => {
                     call("list_children", json!({}), Action::ListChildren)
                 }
@@ -248,11 +265,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(Fixture::default()),
         FixtureCli,
     )?;
+    let project = dir.path().join("demo");
+    std::fs::create_dir_all(project.join(".git"))?;
+    std::fs::write(project.join("main.js"), "module.exports = 17;\n")?;
+    #[cfg(unix)]
+    let project = project.canonicalize()?;
     let mut output = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let request = serde_json::from_str(&line?).unwrap_or(Value::Null);
         // The offline bridge must never reach the real model directory.
-        let reply = if request["op"] == "fetch_models" {
+        let reply = if request == json!({"op":"pick_project"}) {
+            json!({"ok":true,"project":desktop.select_project(&project)?})
+        } else if request["op"] == "fetch_models" {
             match request["url"].as_str() {
                 Some(url) if url.starts_with("https://") && !url.contains("offline.invalid") => {
                     json!({"ok":true, "models":["listed-a","listed-b"]})

@@ -2,7 +2,7 @@ use crate::{
     assistants::{archive, create, subordinate},
     context::{add, report, search},
     db::{leased, list, service, task},
-    tasks::{enqueue, event, transition},
+    tasks::{Origin, enqueue, event, transition},
     *,
 };
 use rusqlite::params;
@@ -36,9 +36,7 @@ fn delegate(db: &Connection, actor: &Task, assistant_id: &str, prompt: &str) -> 
     Ok(enqueue(
         db,
         &target,
-        Backend::Responses,
-        None,
-        Some(actor),
+        Origin::Assignment(actor),
         prompt,
         Phase::Standard,
     )?
