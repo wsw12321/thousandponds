@@ -258,6 +258,7 @@ struct Held {
 pub(super) struct Before {
     path: PathBuf,
     chain: Vec<Held>,
+    permissions: Option<fs::Permissions>,
     text: Option<String>,
 }
 
@@ -274,7 +275,7 @@ impl Before {
         let file = dir.child(name)?;
         // Atomic rename can otherwise replace a read-only file using only
         // permission to write its directory. Recheck on every capture.
-        if let Some(target) = &file {
+        let permissions = if let Some(target) = &file {
             let metadata = target.file.metadata().map_err(|_| DENIED)?;
             if metadata.permissions().readonly() {
                 return Err(DENIED.into());
@@ -287,7 +288,12 @@ impl Before {
                     return Err(DENIED.into());
                 }
             }
-        }
+            #[cfg(windows)]
+            os::check_write_access(target).map_err(|_| DENIED)?;
+            Some(metadata.permissions())
+        } else {
+            None
+        };
         let chain = parents
             .iter()
             .chain(file.iter())
@@ -297,12 +303,14 @@ impl Before {
         Ok(Self {
             path: dir.path.join(name),
             chain,
+            permissions,
             text,
         })
     }
 
     fn same(&self, other: &Self) -> bool {
         self.path == other.path
+            && self.permissions == other.permissions
             && self.text == other.text
             && self
                 .chain
@@ -497,7 +505,7 @@ impl Root {
 
     #[cfg(test)]
     fn write(&self, path: &str, content: &str, expected: &Before) -> Result<()> {
-        self.write_checked(path, content, expected, || true)
+        self.write_checked(path, content, expected, || true, || true)
     }
 
     pub(super) fn write_checked(
@@ -505,6 +513,7 @@ impl Root {
         path: &str,
         content: &str,
         expected: &Before,
+        revalidate: impl FnOnce() -> bool,
         permitted: impl FnOnce() -> bool,
     ) -> Result<()> {
         let (parent, name) = split(path)?;
@@ -516,7 +525,13 @@ impl Root {
             let dir = parents.last().ok_or(DENIED)?;
             // Rewalk from the root after staging, immediately before publishing.
             // This also covers replacement of a parent of a proposed new file.
-            os::replace(dir, name, content, expected.text().is_some(), || {
+            os::replace(dir, name, content, expected.permissions.as_ref(), || {
+                // Do the expensive lease and all-root checks first. An editor
+                // may change the target during this walk. Only the final
+                // liveness / expiry check belongs after our last comparison.
+                if !revalidate() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
                 if !self.previous(path).is_ok_and(|now| expected.same(&now)) {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
@@ -818,7 +833,7 @@ mod os {
         dir: &Node,
         name: &str,
         content: &str,
-        existing: bool,
+        existing: Option<&fs::Permissions>,
         verify: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let parent = dir.file.as_raw_fd();
@@ -840,17 +855,16 @@ mod os {
         // SAFETY: fd is newly opened and owned by this File.
         let mut staged = unsafe { File::from_raw_fd(fd) };
         let result = staged.write_all(content.as_bytes()).and_then(|()| {
-            if existing {
+            if let Some(previous) = existing {
                 use std::os::unix::fs::PermissionsExt;
-                let previous = open(Some(dir), &dir.path.join(name), false, true)?;
-                let mode = previous.file.metadata()?.mode() & 0o777;
-                staged.set_permissions(fs::Permissions::from_mode(mode))?;
+                // Never take staged permissions from an unverified replacement.
+                staged.set_permissions(fs::Permissions::from_mode(previous.mode() & 0o777))?;
             }
             verify()?;
             // SAFETY: paths and parent live throughout. linkat is an atomic
             // create-only publication, renameat replaces the directory entry.
             let status = unsafe {
-                if existing {
+                if existing.is_some() {
                     libc::renameat(parent, temp.as_ptr(), parent, target.as_ptr())
                 } else {
                     libc::linkat(parent, temp.as_ptr(), parent, target.as_ptr(), 0)
@@ -862,7 +876,7 @@ mod os {
                 Err(io::Error::last_os_error())
             }
         });
-        if !existing || result.is_err() {
+        if existing.is_none() || result.is_err() {
             // SAFETY: clean up only the generated temporary entry.
             unsafe {
                 libc::unlinkat(parent, temp.as_ptr(), 0);
@@ -898,6 +912,17 @@ mod os {
             return Err(SCOPE.into());
         }
         Ok(path)
+    }
+
+    // The held handle denies deletion, so this probes the same file. Request
+    // data-write access without creating, truncating or following a link.
+    // Having permission to rename in a parent isn't file write permission.
+    pub(super) fn check_write_access(target: &Node) -> io::Result<()> {
+        File::options()
+            .access_mode(FILE_WRITE_DATA)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&target.path)
+            .map(drop)
     }
 
     pub(super) fn open(_: Option<&Node>, path: &Path, dir: bool, locked: bool) -> io::Result<Node> {
@@ -968,7 +993,7 @@ mod os {
         dir: &Node,
         name: &str,
         content: &str,
-        existing: bool,
+        existing: Option<&fs::Permissions>,
         verify: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let report = |_stage: &str, _error: &io::Error| {
@@ -986,7 +1011,7 @@ mod os {
             .inspect_err(|e| report("stage", e))?;
         verify().inspect_err(|e| report("recheck", e))?;
         let temp = temp.into_temp_path();
-        if existing {
+        if existing.is_some() {
             temp.persist(dir.path.join(name))
                 .inspect_err(|e| report("replace", &e.error))?;
         } else {
@@ -1046,6 +1071,56 @@ mod tests {
         assert!(root.write(file, "unapproved", &before).is_err());
         assert_eq!(root.read(file).unwrap(), before.text().unwrap());
         fs::set_permissions(path.join(file), original).unwrap();
+    }
+
+    #[test]
+    fn concurrent_edits_during_grant_revalidation_are_preserved() {
+        let (_temp, path, root) = project();
+        let file = "src/main.js";
+        let before = root.previous(file).unwrap();
+        let result = root.write_checked(
+            file,
+            "stale",
+            &before,
+            || {
+                fs::write(path.join(file), "editor").unwrap();
+                true
+            },
+            || true,
+        );
+        assert_eq!(result.unwrap_err(), CHANGED);
+        assert_eq!(root.read(file).unwrap(), "editor");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_permissions_only_change_invalidates_an_existing_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temp, path, root) = project();
+        let file = "src/main.js";
+        fs::set_permissions(path.join(file), fs::Permissions::from_mode(0o700)).unwrap();
+        let before = root.previous(file).unwrap();
+        fs::set_permissions(path.join(file), fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(root.write(file, "stale", &before).unwrap_err(), CHANGED);
+        assert_eq!(root.read(file).unwrap(), before.text().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_rights_alone_do_not_authorize_writes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+        let (_temp, path, root) = project();
+        let file = "src/main.js";
+        let before = root.previous(file).unwrap();
+        let _reader = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(path.join(file))
+            .unwrap();
+        assert!(root.previous(file).is_err());
+        assert!(root.write(file, "stale", &before).is_err());
+        assert_eq!(root.read(file).unwrap(), before.text().unwrap());
     }
 
     #[test]

@@ -429,22 +429,28 @@ mod tests {
             let file = "main.js";
             let before = root.previous(file).unwrap();
             assert!(projects.scope(&task, Write(file)).unwrap().0);
-            let result = root.write_checked(file, "expired", &before, || {
-                let mut registry = projects.registry.lock().unwrap();
-                let grant = registry
-                    .grants
-                    .values_mut()
-                    .find(|g| g.tree == task)
-                    .unwrap();
-                let policy = grant.policy.as_mut().unwrap();
-                if wall_clock {
-                    policy.expires_at = UNIX_EPOCH;
-                } else {
-                    policy.deadline = Instant::now();
-                }
-                drop(registry);
-                projects.scope(&task, Write(file)).unwrap().0
-            });
+            let result = root.write_checked(
+                file,
+                "expired",
+                &before,
+                || true,
+                || {
+                    let mut registry = projects.registry.lock().unwrap();
+                    let grant = registry
+                        .grants
+                        .values_mut()
+                        .find(|g| g.tree == task)
+                        .unwrap();
+                    let policy = grant.policy.as_mut().unwrap();
+                    if wall_clock {
+                        policy.expires_at = UNIX_EPOCH;
+                    } else {
+                        policy.deadline = Instant::now();
+                    }
+                    drop(registry);
+                    projects.scope(&task, Write(file)).unwrap().0
+                },
+            );
             assert_eq!(result.unwrap_err(), REVOKED);
             assert_eq!(root.read(file).unwrap(), "original");
             assert!(!projects.scope(&task, Command("node_test")).unwrap().0);

@@ -383,9 +383,13 @@ impl Job<'_> {
                 }))?;
                 let _lock = guard()?;
                 permit.check(self)?;
-                root.write_checked(path, content, &before, || {
-                    self.check().is_ok() && permit.valid(self)
-                })
+                root.write_checked(
+                    path,
+                    content,
+                    &before,
+                    || self.check().is_ok(),
+                    || permit.valid(self),
+                )
                 .map_err(TurnError::Failed)?;
                 self.record_project(&summary)?;
                 Ok(summary)
