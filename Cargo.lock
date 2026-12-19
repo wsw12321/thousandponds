@@ -1240,6 +1240,7 @@ dependencies = [
 name = "thousandponds-core"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "rusqlite",
  "serde",
  "serde_json",

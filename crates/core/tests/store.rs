@@ -871,3 +871,138 @@ fn reject_symlink_and_future_database_versions() {
         100
     );
 }
+
+#[test]
+fn skipped_assistants_remain_in_the_route_without_cross_service_task_context() {
+    let (_dir, db, owner) = fixture();
+    let middle = child(&db, &owner, true);
+    let lower = child(&db, &middle, true);
+    configure(&db, &middle, true);
+    db.submit(&owner, None, "仅限同版本").unwrap();
+    let top = claim(&db);
+    assert!(db.review_route(&top).unwrap().is_empty());
+    assert_eq!(delegate(&db, &top, &lower, "job").unwrap(), Step::Waiting);
+    let worker = claim(&db);
+    let path = db.review_route(&worker).unwrap();
+    assert_eq!(path.len(), 2);
+    assert_eq!(path[0].assistant_id, middle);
+    assert!(!path[0].same_service && path[0].prompt.is_none());
+    assert_eq!(path[1].assistant_id, owner);
+    assert!(path[1].same_service);
+    assert_eq!(path[1].prompt.as_deref(), Some("仅限同版本"));
+    let mut tampered = worker.clone();
+    tampered.task.autonomous = true;
+    assert!(db.review_route(&tampered).is_err());
+    assert!(
+        db.begin_review(&tampered, "wrong", "call", "question")
+            .is_err()
+    );
+    assert!(
+        db.begin_review(&worker, "wrong", "call", "project")
+            .is_err()
+    );
+    db.begin_review(&worker, "active", "call", "question")
+        .unwrap();
+    db.cancel(&top.task.id).unwrap();
+    assert!(db.review_route(&worker).is_err());
+    assert!(db.finish_review(&worker, "active", "迟到答复").is_err());
+    assert!(
+        db.snapshot()
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| e.detail.contains("已失效") && e.detail.contains("#active"))
+    );
+}
+
+#[test]
+fn review_has_one_winner_and_cannot_be_replayed_on_a_new_lease() {
+    let (dir, db, owner) = fixture();
+    let task = db.submit(&owner, None, "核对").unwrap();
+    let lease = claim(&db);
+    let untrusted = "opaque-provider-id-do-not-log";
+    db.begin_review(&lease, "live", untrusted, "question")
+        .unwrap();
+    assert!(
+        db.begin_review(&lease, "also", "other", "question")
+            .is_err()
+    );
+    assert!(apply(&db, &lease, "new", Action::ListChildren).is_err());
+    assert!(db.review_event(&lease, "live", "无效\n内容").is_err());
+    db.submit(&owner, None, "独立任务").unwrap();
+    let second = db.claim(4, 2).unwrap().unwrap();
+    assert!(db.finish_review(&second, "live", "冒领").is_err());
+    assert!(db.review_event(&second, "live", "冒领").is_err());
+    assert!(
+        db.begin_review(&second, "live", "fresh", "question")
+            .is_err()
+    );
+    db.finish(&second, true, "完成").unwrap();
+    let barrier = Barrier::new(2);
+    thread::scope(|scope| {
+        let answer = || {
+            barrier.wait();
+            db.finish_review(&lease, "live", "用户已答复").is_ok()
+        };
+        let winner = scope.spawn(answer);
+        assert_ne!(answer(), winner.join().unwrap());
+    });
+    assert!(db.review_event(&lease, "live", "迟到").is_err());
+    db.begin_review(&lease, "lost", "pending-restart", "question")
+        .unwrap();
+    drop(db);
+    let file = dir.path().join("store.db");
+    let db = Store::open(&file).unwrap();
+    assert_eq!(db.recover().unwrap(), 1);
+    db.retry(&task.id).unwrap();
+    let new = claim(&db);
+    assert!(db.finish_review(&lease, "lost", "过期").is_err());
+    assert!(db.finish_review(&new, "lost", "过期").is_err());
+    for id in [untrusted, "pending-restart"] {
+        assert!(db.begin_review(&new, "replay", id, "question").is_err());
+        assert!(apply(&db, &new, id, Action::ListChildren).is_err());
+    }
+    assert_eq!(db.context(&new).unwrap().history.len(), 1);
+    let view = db.snapshot().unwrap();
+    assert_eq!(
+        view.events
+            .iter()
+            .filter(|e| e.detail.contains("用户已答复"))
+            .count(),
+        1
+    );
+    assert!(!serde_json::to_string(&view).unwrap().contains(untrusted));
+    let db = rusqlite::Connection::open(file).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM reviews WHERE closed_at IS NOT NULL AND length(call_digest)=32",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn reviews_and_durable_actions_share_ids_and_budget_across_retries() {
+    let (_dir, db, owner) = fixture();
+    let task = db.submit(&owner, None, "核对").unwrap();
+    let lease = claim(&db);
+    apply(&db, &lease, "list", Action::ListChildren).unwrap();
+    assert!(db.begin_review(&lease, "id", "list", "question").is_err());
+    for i in 1..MAX_ROUNDS {
+        let id = format!("request-{i}");
+        db.begin_review(&lease, &id, &format!("call-{i}"), "question")
+            .unwrap();
+        db.finish_review(&lease, &id, "已答复").unwrap();
+    }
+    db.interrupt(&lease, "断线").unwrap();
+    db.retry(&task.id).unwrap();
+    let retry = claim(&db);
+    assert!(
+        db.begin_review(&retry, "overflow", "extra", "question")
+            .is_err()
+    );
+    assert!(apply(&db, &retry, "extra", Action::ListChildren).is_err());
+}

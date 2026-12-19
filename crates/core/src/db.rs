@@ -62,6 +62,7 @@ row_model!(Task {
     backend,
     phase,
     project,
+    autonomous,
     prompt,
     status,
     result,

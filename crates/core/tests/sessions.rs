@@ -134,7 +134,7 @@ fn v2_tasks_and_sessions_migrate_without_project_access() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        3
+        4
     );
     let view = store.snapshot().unwrap();
     assert_eq!(view.tasks.len(), 3);
@@ -145,4 +145,29 @@ fn v2_tasks_and_sessions_migrate_without_project_access() {
     store.retry("c").unwrap();
     let active = store.claim(4, 2).unwrap().unwrap();
     assert!(store.project_grant(&active).unwrap().is_none());
+}
+
+#[test]
+fn v3_upgrade_preserves_the_tree_and_defaults_to_owner_guidance() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v3.db");
+    let db = legacy(&path);
+    db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    db.execute_batch(include_str!("../src/sessions_v2.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("../src/projects_v3.sql"))
+        .unwrap();
+    let store = Store::open(&path).unwrap();
+    let view = store.snapshot().unwrap();
+    assert!(view.tasks.iter().all(|task| !task.autonomous));
+    store.retry("c").unwrap();
+    let child = store.claim(1, 1).unwrap().unwrap();
+    assert_eq!(
+        store.review_route(&child).unwrap()[0].prompt.as_deref(),
+        Some("父任务")
+    );
+    store
+        .begin_review(&child, "question", "call", "question")
+        .unwrap();
+    store.finish_review(&child, "question", "已答复").unwrap();
 }
