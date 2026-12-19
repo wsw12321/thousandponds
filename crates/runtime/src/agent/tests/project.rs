@@ -207,7 +207,14 @@ class TestProject(unittest.TestCase):
     }
 
     fn run_check(&self, id: &Value, socket: TcpStream, (name, label): (&str, &str)) -> bool {
-        native::call(socket, MODEL, name, "project_run", json!({"command":name}));
+        native::call_ending(
+            socket,
+            MODEL,
+            name,
+            "project_run",
+            json!({"command":name}),
+            native::End::IdOnly,
+        );
         let state = self
             .wait(|v| v["projectApprovals"][0].is_object() || task(v, id)["status"] != "running");
         if task(&state, id)["status"] == "running" {
@@ -251,12 +258,13 @@ class TestProject(unittest.TestCase):
     }
 
     fn pending_write(&self, id: &Value, socket: TcpStream) -> Value {
-        native::call(
+        native::call_ending(
             socket,
             MODEL,
             "write",
             "project_write",
             json!({"path":"main.js","content":AFTER}),
+            native::End::IdOnly,
         );
         let row = self.approval(id);
         assert!(row["action"].as_str().unwrap().contains("main.js"));
@@ -394,6 +402,11 @@ fn nested_leaf_respects_local_source() {
 }
 
 fn verify_tree(source: &str) {
+    // The provider delivers complete output items and only an ID in
+    // response.completed, including every planner and both joins.
+    let compact = |socket, value: &str| {
+        native::split_text(socket, MODEL, value, "", || {}, native::End::IdOnly)
+    };
     let c = Case::new();
     if source == "local" {
         send(&c.app, json!({"op":"set_codex_source","source":"local"}));
@@ -413,7 +426,7 @@ fn verify_tree(source: &str) {
                 serde_json::from_str(request["input"][0]["content"].as_str().unwrap()).unwrap();
             if let Some(children) = data["children"].as_array() {
                 assert!(children.iter().all(|row| row["status"] == "succeeded"));
-                native::text(socket, "阶段完成");
+                compact(socket, "阶段完成");
                 continue;
             }
             let plan = match data["prompt"].as_str().unwrap() {
@@ -423,14 +436,14 @@ fn verify_tree(source: &str) {
                     {"name":"程序员","prompt":CHANGE},{"name":"审阅员","prompt":"检查接口"}]}),
                 _ => json!({"kind":"leaf","reason":"独立交付"}),
             };
-            native::text(socket, &plan.to_string());
+            compact(socket, &plan.to_string());
             continue;
         }
         native::assert_request(&request);
         assert!(native::has_tool(&request, "project_write"));
         assert!(!native::has_tool(&request, "delegate"));
         if !native::has_message(&request, "user", CHANGE) {
-            native::text(socket, "已核对");
+            compact(socket, "已核对");
             continue;
         }
         let view = c.snapshot();
@@ -457,7 +470,7 @@ fn verify_tree(source: &str) {
             assert!(c.run_check(&writer["id"], socket, check));
             checks = remaining;
         } else {
-            native::text(socket, "修改完成");
+            compact(socket, "修改完成");
         }
     }
     let view = c.finished(&root, "succeeded");

@@ -46,7 +46,23 @@ fn command(id: &str) -> Result<&'static [&'static str]> {
 
 #[cfg(unix)]
 fn executable(program: &str) -> Result<PathBuf> {
-    ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"]
+    // macOS :minimal includes /usr/bin but cannot execute arbitrary
+    // Homebrew installations or their dependency trees. Accept an exact
+    // standalone Node binary, never broaden the profile to a package prefix.
+    #[cfg(target_os = "macos")]
+    if program == "node" {
+        let standalone = PathBuf::from("/usr/local/bin/node");
+        if standalone.symlink_metadata().is_ok_and(|m| m.is_file())
+            && standalone.canonicalize().as_ref().ok() == Some(&standalone)
+        {
+            return Ok(standalone);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let folders = ["/usr/bin"];
+    #[cfg(not(target_os = "macos"))]
+    let folders = ["/usr/bin", "/usr/local/bin"];
+    folders
         .into_iter()
         .map(|dir| Path::new(dir).join(program))
         .find(|path| path.is_file())
@@ -154,6 +170,10 @@ check_for_update_on_startup = false
             return Err(unavailable());
         }
         config.push_str(&format!("{} = \"read\"\n", json!(path)));
+    }
+    #[cfg(target_os = "macos")]
+    if tool == Path::new("/usr/local/bin/node") {
+        config.push_str("\"/usr/local/bin/node\" = \"read\"\n");
     }
     config.push_str(
         r#"[permissions.build.filesystem.":workspace_roots"]

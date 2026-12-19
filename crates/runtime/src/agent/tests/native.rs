@@ -102,6 +102,17 @@ impl Stream {
 }
 
 pub(super) fn call(socket: TcpStream, model: &str, id: &str, name: &str, args: Value) {
+    call_ending(socket, model, id, name, args, End::Normal)
+}
+
+pub(super) fn call_ending(
+    socket: TcpStream,
+    model: &str,
+    id: &str,
+    name: &str,
+    args: Value,
+    end: End,
+) {
     let mut s = Stream::new(socket, model);
     let item_id = format!("fc_{id}");
     let mut item = json!({"type":"function_call","status":"in_progress","id":item_id,
@@ -116,7 +127,7 @@ pub(super) fn call(socket: TcpStream, model: &str, id: &str, name: &str, args: V
         json!({"type":"response.function_call_arguments.done","output_index":0,
         "item_id":item_id,"name":name,"arguments":item["arguments"]}),
     );
-    s.finish(item, End::Normal);
+    s.finish(item, end);
 }
 
 pub(super) fn text(socket: TcpStream, text: &str) {
