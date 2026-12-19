@@ -5,9 +5,9 @@ mod coordination;
 mod messages;
 mod stream;
 
-pub(crate) use coordination::coordinate;
+pub(crate) use coordination::{coordinate, task_guidance};
 #[cfg(test)]
-pub(crate) use coordination::coordinate_local;
+pub(crate) use coordination::{coordinate_local, task_guidance_local};
 pub(crate) use stream::Preview;
 
 use crate::credentials::ApiKey;

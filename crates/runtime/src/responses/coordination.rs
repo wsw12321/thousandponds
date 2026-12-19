@@ -10,13 +10,40 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+// Only the host can select the task-local, fixed-instruction question path.
+// It cannot run planning or review prompts on a non-delegating service.
+enum Purpose<'a> {
+    Delegate(&'a str),
+    TaskGuidance,
+}
+
+pub(crate) fn task_guidance(
+    service: &Service,
+    key: &ApiKey,
+    input: &str,
+) -> Result<String, TurnError> {
+    request(
+        service,
+        key,
+        Purpose::TaskGuidance,
+        input,
+        endpoint(service)?,
+    )
+}
+
 pub(crate) fn coordinate(
     service: &Service,
     key: &ApiKey,
     instructions: &str,
     input: &str,
 ) -> Result<String, TurnError> {
-    request(service, key, instructions, input, endpoint(service)?)
+    request(
+        service,
+        key,
+        Purpose::Delegate(instructions),
+        input,
+        endpoint(service)?,
+    )
 }
 
 // Route only after validating the same persisted URL as in production.
@@ -28,12 +55,38 @@ pub(crate) fn coordinate_local(
     input: &str,
     addr: std::net::SocketAddr,
 ) -> Result<String, TurnError> {
+    request(
+        service,
+        key,
+        Purpose::Delegate(instructions),
+        input,
+        local_url(service, addr)?,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn task_guidance_local(
+    service: &Service,
+    key: &ApiKey,
+    input: &str,
+    addr: std::net::SocketAddr,
+) -> Result<String, TurnError> {
+    request(
+        service,
+        key,
+        Purpose::TaskGuidance,
+        input,
+        local_url(service, addr)?,
+    )
+}
+
+#[cfg(test)]
+fn local_url(service: &Service, addr: std::net::SocketAddr) -> Result<Url, TurnError> {
     if !addr.ip().is_loopback() {
         return Err(protocol());
     }
     let path = endpoint(service)?;
-    let url = Url::parse(&format!("http://{addr}{}", path.path())).map_err(|_| protocol())?;
-    request(service, key, instructions, input, url)
+    Url::parse(&format!("http://{addr}{}", path.path())).map_err(|_| protocol())
 }
 
 fn endpoint(service: &Service) -> Result<Url, TurnError> {
@@ -55,12 +108,16 @@ fn sensitive(text: &str, key: &ApiKey) -> bool {
 fn request(
     service: &Service,
     key: &ApiKey,
-    instructions: &str,
+    purpose: Purpose<'_>,
     input: &str,
     url: Url,
 ) -> Result<String, TurnError> {
+    let instructions = match purpose {
+        Purpose::TaskGuidance => crate::review::GUIDANCE,
+        Purpose::Delegate(prompt) if service.allow_delegation => prompt,
+        Purpose::Delegate(_) => return Err(TurnError::Failed("当前服务未授权分派".into())),
+    };
     if !service.configured
-        || !service.allow_delegation
         || instructions.trim().is_empty()
         || input.trim().is_empty()
         || sensitive(input, key)
