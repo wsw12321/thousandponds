@@ -2,7 +2,7 @@
 //! environment context and built-in tool schemas. Only the authenticated next
 //! request unlocks a provider call, reconstructed from the leased job so that
 //! memory revocation, provider scope and durable tool history remain in force.
-use super::{Job, Request, Result, Turn, invalid, stopped};
+use super::{Exchange, Job, Request, Result, Turn, invalid, stopped};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Request as HttpRequest, Response,
@@ -29,6 +29,7 @@ impl Relay {
         req: HttpRequest<Incoming>,
         job: &Job<'_>,
         prior: Option<&str>,
+        next: Option<Exchange>,
     ) -> Result<Turn> {
         let headers = req.headers();
         if req.method() != "POST"
@@ -61,15 +62,20 @@ impl Relay {
             return Err(invalid());
         }
         let (tx, rx) = oneshot::channel();
-        self.tx.send(tx).map_err(|_| stopped())?;
+        self.tx.send((tx, next)).map_err(|_| stopped())?;
         rx.await.map_err(|_| stopped())?
     }
 
-    pub(super) async fn exchange(&self, job: &Job<'_>, prior: Option<&str>) -> Result<Turn> {
+    pub(super) async fn exchange(
+        &self,
+        job: &Job<'_>,
+        prior: Option<&str>,
+        next: Option<Exchange>,
+    ) -> Result<Turn> {
         let socket = self.listener.accept().await.map_err(|_| stopped())?.0;
         let result = RefCell::new(None);
         let service = service_fn(|req| async {
-            let turn = self.fetch(req, job, prior).await;
+            let turn = self.fetch(req, job, prior, next.clone()).await;
             let (status, body) = match &turn {
                 Ok(value) => (200, stream(value, &job.bound.service.model)),
                 Err(_) => (400, String::new()),
@@ -99,6 +105,12 @@ fn stream(turn: &Turn, model: &str) -> String {
     let item = match turn {
         Turn::Final(text) => json!({"type":"message","id":format!("msg_{id}"),"role":"assistant",
             "status":"completed","content":[{"type":"output_text","text":text,"annotations":[]}]}),
+        Turn::Project {
+            name,
+            call_id,
+            arguments,
+        } => json!({"type":"function_call","id":format!("fc_{id}"),"name":name,
+                   "arguments":arguments.to_string(),"call_id":call_id,"status":"completed"}),
         Turn::Call {
             output, call_id, ..
         } => {

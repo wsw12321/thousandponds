@@ -34,7 +34,7 @@ pub(super) async fn launch(
             format!("http://{addr}{}", url.path().trim_end_matches('/'))
         }
     };
-    configure_model(&mut cmd, profile, &service.model)?;
+    configure_model(&mut cmd, profile, &service.model, job.lease.task.project)?;
     // Only the name of this private environment variable is passed through -c.
     cmd.env("PONDS_TOKEN", job.key.expose());
     super::launch(cmd, job, &base, None).await
@@ -43,12 +43,12 @@ pub(super) async fn launch(
 // Pin tool capabilities independently of the model name. Otherwise the
 // built-in catalog can re-enable execution or collaboration namespaces
 // for some slugs, even when the corresponding features are disabled.
-fn configure_model(cmd: &mut Command, profile: &Path, model: &str) -> Result<()> {
+fn configure_model(cmd: &mut Command, profile: &Path, model: &str, project: bool) -> Result<()> {
     let catalog = profile.join("models.json");
     let capabilities = json!({"models":[{
         "slug":model, "display_name":model, "supported_reasoning_levels":[],
         "shell_type":"disabled","visibility":"list","supported_in_api":true,
-        "priority":1, "base_instructions":responses::INSTRUCTIONS,
+        "priority":1, "base_instructions":responses::instructions(project),
         "supports_reasoning_summary_parameter":false, "support_verbosity":false,
         "truncation_policy":{"mode":"tokens","limit":10000},
         "experimental_supported_tools":[]
@@ -135,6 +135,7 @@ async fn next_action(job: &Job<'_>, rpc: &mut rpc::Session) -> Result<rpc::Event
 }
 
 pub(super) async fn drive(job: &Job<'_>, rpc: &mut rpc::Session) -> Result<Option<String>> {
+    let mut transient = super::Transient::default();
     let mut history = input(job)?;
     timeout(Duration::from_secs(20), rpc.begin(job, Some(&history)))
         .await
@@ -153,28 +154,41 @@ pub(super) async fn drive(job: &Job<'_>, rpc: &mut rpc::Session) -> Result<Optio
                 return Ok(Some(text));
             }
             rpc::Event::Call { id, params } => {
-                let Turn::Call {
-                    output,
-                    call_id,
-                    action,
-                } = responses::native_call(
+                let turn = responses::native_call(
                     params["tool"].as_str().ok_or_else(invalid)?,
                     params["callId"].as_str().ok_or_else(invalid)?,
                     &params["arguments"],
                     &job.bound.service,
                     job.key,
                     &history,
-                )?
-                else {
-                    return Err(invalid());
+                    job.lease.task.project,
+                )?;
+                let (call_id, next) = match turn {
+                    Turn::Call {
+                        output,
+                        call_id,
+                        action,
+                    } => {
+                        if job.apply(&output, &call_id, action)? == Step::Waiting {
+                            return Ok(None);
+                        }
+                        (call_id, None)
+                    }
+                    Turn::Project {
+                        name,
+                        call_id,
+                        arguments,
+                    } => {
+                        let pair = super::project_exchange(job, &name, &call_id, &arguments)?;
+                        (call_id, Some(pair))
+                    }
+                    _ => return Err(invalid()),
                 };
-                if job.apply(&output, &call_id, action)? == Step::Waiting {
-                    return Ok(None);
-                }
                 // A running Codex thread cannot forget previously sent data.
                 // If any earlier recall was withdrawn, stop before passing back
                 // the tool result. A manual retry starts a fresh thread.
-                let updated = input(job)?;
+                let mut updated = input(job)?;
+                transient.merge(&mut updated, next)?;
                 if !updated.starts_with(&history) {
                     return Err(TurnError::Interrupted(
                         "会话或记忆已变更，请确认后重试以使用最新上下文".into(),

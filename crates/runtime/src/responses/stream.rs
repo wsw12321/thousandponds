@@ -3,8 +3,8 @@
 mod messages;
 
 use super::{
-    ApiKey, MAX_RESPONSE, MAX_RESULT, Service, Turn, TurnError, Value, interrupted, parse_response,
-    protocol,
+    ApiKey, MAX_RESPONSE, MAX_RESULT, Service, Turn, TurnError, Value, interrupted,
+    parse_agent_response, protocol,
 };
 use std::io::{BufRead, BufReader, Read};
 use zeroize::Zeroizing;
@@ -102,6 +102,17 @@ pub(super) fn read(
     history: &[Value],
     on_text: &mut dyn FnMut(&str),
 ) -> Result<Turn, TurnError> {
+    read_agent(input, service, key, history, false, on_text)
+}
+
+pub(super) fn read_agent(
+    input: impl Read,
+    service: &Service,
+    key: &ApiKey,
+    history: &[Value],
+    project: bool,
+    on_text: &mut dyn FnMut(&str),
+) -> Result<Turn, TurnError> {
     let mut preview = Preview::new(key, on_text);
     let mut events = events(input);
     let bytes = messages::read(service.protocol, &mut events, &mut |part| {
@@ -110,7 +121,7 @@ pub(super) fn read(
     if bytes.len() > MAX_RESPONSE {
         return Err(protocol());
     }
-    let turn = parse_response(&bytes, service, key, history)?;
+    let turn = parse_agent_response(&bytes, service, key, history, project)?;
     preview.finish();
     Ok(turn)
 }

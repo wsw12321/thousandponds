@@ -1,6 +1,6 @@
 //! Translate message-based APIs at the HTTP boundary. All protocols use the
-//! same call IDs, action checks and redacted function_call history in storage.
-use super::{ApiKey, Args, INSTRUCTIONS, Item, TurnError, bounded, decode, protocol};
+//! same call IDs and action checks. Project exchanges are held only in memory.
+use super::{ApiKey, Args, Item, TurnError, bounded, decode, protocol};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use thousandponds_core::{MAX_RESULT, Protocol, Service};
@@ -9,11 +9,12 @@ pub(super) fn request(
     service: &Service,
     input: &[Value],
     tools: Vec<Value>,
+    instructions: &str,
 ) -> Result<Value, TurnError> {
     let claude = service.protocol == Protocol::Claude;
     let mut messages = Vec::with_capacity(input.len() + 1);
     if !claude {
-        messages.push(json!({"role":"system","content":INSTRUCTIONS}));
+        messages.push(json!({"role":"system","content":instructions}));
     }
     for item in input {
         let field = |name: &str| item[name].as_str().ok_or_else(protocol);
@@ -52,7 +53,7 @@ pub(super) fn request(
     }
     let mut body = json!({"model":service.model,"messages":messages,"tools":tools,"stream":false});
     if claude {
-        body["system"] = json!(INSTRUCTIONS);
+        body["system"] = json!(instructions);
         body["max_tokens"] = json!(4096);
         body["tool_choice"] = json!({"type":"auto","disable_parallel_tool_use":true});
     } else {

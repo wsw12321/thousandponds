@@ -23,7 +23,55 @@ mod rpc;
 mod tests;
 
 type Result<T> = std::result::Result<T, TurnError>;
-type Request = oneshot::Sender<Result<Turn>>;
+type Exchange = [Value; 2];
+type Request = (oneshot::Sender<Result<Turn>>, Option<Exchange>);
+
+// Project arguments and file contents live only for this app-server session.
+// Reinsert them between durable calls after every fresh context lookup, so
+// revoking a memory still takes effect and tool call IDs cannot be reused.
+#[derive(Default)]
+struct Transient(Vec<(usize, Exchange)>);
+
+impl Transient {
+    fn merge(&mut self, history: &mut Vec<Value>, next: Option<Exchange>) -> Result<()> {
+        if self.0.is_empty() && next.is_none() {
+            return Ok(());
+        }
+        let positions: Vec<_> = history
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item["type"] == "function_call")
+            .map(|(index, _)| index)
+            .chain(std::iter::once(history.len()))
+            .collect();
+        if let Some(pair) = next {
+            self.0.push((positions.len() - 1, pair));
+        }
+        for (ordinal, pair) in self.0.iter().rev() {
+            let index = *positions.get(*ordinal).ok_or_else(invalid)?;
+            history.splice(index..index, pair.clone());
+        }
+        if serde_json::to_vec(history).map_err(|_| invalid())?.len() > responses::MAX_REQUEST {
+            return Err(TurnError::Failed("项目内容超出单次请求限制，已停止".into()));
+        }
+        Ok(())
+    }
+}
+
+fn project_exchange(job: &Job<'_>, name: &str, call_id: &str, args: &Value) -> Result<Exchange> {
+    if !job.lease.task.project {
+        return Err(invalid());
+    }
+    let text = job.project_call(name, args)?;
+    job.check()?;
+    if text.contains(job.key.expose()) || text.contains('\0') {
+        return Err(invalid());
+    }
+    Ok([
+        json!({"type":"function_call","name":name,"call_id":call_id,"arguments":args.to_string()}),
+        json!({"type":"function_call_output","call_id":call_id,"output":text}),
+    ])
+}
 
 fn stopped() -> TurnError {
     TurnError::Interrupted("Codex 连接中断或超时，请核对任务后再重试".into())
@@ -72,11 +120,14 @@ fn display<'a>(job: &'a Job<'_>) -> impl FnMut(&str) + 'a {
 // thread cannot outlive the lease or initiate another POST on its own.
 fn provider(job: &Job<'_>, target: Destination, requests: mpsc::Receiver<Request>) {
     let service = &job.bound.service;
-    for reply in requests {
+    let project = job.lease.task.project;
+    let mut history = Transient::default();
+    for (reply, next) in requests {
         if reply.is_closed() {
             break;
         }
-        let result = job.input().and_then(|input| {
+        let result = job.input().and_then(|mut input| {
+            history.merge(&mut input, next)?;
             let mut display = display(job);
             let mut on_text = |chunk: &str| {
                 if !reply.is_closed() {
@@ -85,11 +136,18 @@ fn provider(job: &Job<'_>, target: Destination, requests: mpsc::Receiver<Request
             };
             job.check()?;
             match target {
-                Destination::Bound => responses::agent_turn(service, job.key, &input, &mut on_text),
-                #[cfg(test)]
-                Destination::Local(addr) => {
-                    responses::agent_turn_local(service, job.key, &input, &mut on_text, addr)
+                Destination::Bound => {
+                    responses::agent_turn(service, job.key, &input, project, &mut on_text)
                 }
+                #[cfg(test)]
+                Destination::Local(addr) => responses::agent_turn_local(
+                    service,
+                    job.key,
+                    &input,
+                    project,
+                    &mut on_text,
+                    addr,
+                ),
             }
         });
         if reply.send(result).is_err() {
@@ -119,6 +177,7 @@ fn start(binary: &Path, job: &Job<'_>, target: Destination) -> Result<Option<Str
             (path, pinned)
         }
     };
+    job.binary.set(binary.clone()).map_err(|_| invalid())?;
     let profile = interactive::profile().map_err(TurnError::Failed)?;
     let cmd = interactive::agent_command(&binary, profile.path()).map_err(TurnError::Failed)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -319,12 +378,13 @@ async fn drive_translated(
         .await
         .map_err(|_| stopped())??;
     let mut prior = None;
+    let mut next = None;
     for _ in 0..=MAX_ROUNDS {
         // Neither a provider tool proposal nor a server RPC on its own can
         // cause a side effect. Both must agree on this exact call and turn.
         let pair = async {
             tokio::try_join!(
-                relay.exchange(job, prior.as_deref()),
+                relay.exchange(job, prior.as_deref(), next.take()),
                 rpc.action(|_| Ok(()))
             )
         };
@@ -335,6 +395,27 @@ async fn drive_translated(
         match (turn, event) {
             (Turn::Final(text), rpc::Event::Final(actual)) if text == actual => {
                 return Ok(Some(text));
+            }
+            (
+                Turn::Project {
+                    name,
+                    call_id,
+                    arguments,
+                },
+                rpc::Event::Call { id, params },
+            ) => {
+                if params["callId"] != call_id
+                    || params["tool"] != name
+                    || params["arguments"] != arguments
+                    || !params["namespace"].is_null()
+                {
+                    return Err(invalid());
+                }
+                let pair = project_exchange(job, &name, &call_id, &arguments)?;
+                rpc.respond(id, pair[1]["output"].as_str().ok_or_else(invalid)?)
+                    .await?;
+                next = Some(pair);
+                prior = Some(call_id);
             }
             (
                 Turn::Call {

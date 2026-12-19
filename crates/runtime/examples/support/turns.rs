@@ -12,6 +12,7 @@ pub(super) fn drive(
         let turn = reply(&input)?;
         job.check()?;
         match turn {
+            Turn::Project { .. } => return Err(TurnError::Failed("测试数据不支持此操作".into())),
             Turn::Final(text) => return Ok(Some(text)),
             Turn::Call {
                 output,

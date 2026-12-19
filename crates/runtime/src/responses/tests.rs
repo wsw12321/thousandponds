@@ -142,7 +142,15 @@ fn gateway_reply(
 fn native_tools_preserve_one_durable_call_and_reject_replayed_ids() {
     let args = json!({"name":"笔记"});
     let verify = |history: &[Value]| {
-        native_call("create_child", "call_7", &args, &service(), &key(), history)
+        native_call(
+            "create_child",
+            "call_7",
+            &args,
+            &service(),
+            &key(),
+            history,
+            false,
+        )
     };
     let Turn::Call {
         output,
@@ -168,7 +176,7 @@ fn native_tools_preserve_one_durable_call_and_reject_replayed_ids() {
 #[test]
 fn native_calls_reject_unknown_tools_invalid_arguments_and_key_echoes() {
     let invoke = |name: &str, id: &str, args: Value, service: &Service| {
-        native_call(name, id, &args, service, &key(), &input())
+        native_call(name, id, &args, service, &key(), &input(), false)
     };
     let mut s = service();
     for id in ["", "id with spaces", "bad\nid", &"a".repeat(257), KEY] {
@@ -217,8 +225,8 @@ fn responses_cannot_use_the_translation_gateway() {
         url: format!("https://{addr}/v1/responses"),
         ..service()
     };
-    assert!(agent_turn_local(&svc, &key(), &input(), &mut |_| panic!(), addr).is_err());
-    assert!(agent_turn(&svc, &key(), &input(), &mut |_| panic!()).is_err());
+    assert!(agent_turn_local(&svc, &key(), &input(), false, &mut |_| panic!(), addr).is_err());
+    assert!(agent_turn(&svc, &key(), &input(), false, &mut |_| panic!()).is_err());
     assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
 }
 
@@ -245,11 +253,11 @@ fn capabilities_and_tool_arguments_are_checked_locally() {
     ] {
         assert!(parse_action(name, &args.to_string(), true, &key).is_ok());
         assert!(matches!(
-            native_call(name, "call", &args, &service(), &key, &input()),
+            native_call(name, "call", &args, &service(), &key, &input(), false),
             Ok(Turn::Call { .. })
         ));
         assert_eq!(
-            native_call(name, "call", &args, &limited, &key, &input()).is_ok(),
+            native_call(name, "call", &args, &limited, &key, &input(), false).is_ok(),
             name.ends_with("_memory")
         );
         assert_eq!(
@@ -337,7 +345,7 @@ fn limits_and_uncertain_transport_are_distinguished() {
         url: format!("http://{addr}/"),
         ..chat_service()
     };
-    assert!(agent_turn(&insecure, &key(), &input(), &mut |_| panic!()).is_err());
+    assert!(agent_turn(&insecure, &key(), &input(), false, &mut |_| panic!()).is_err());
     assert!(matches!(absent.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
 }
 
@@ -554,9 +562,9 @@ fn message_protocols_reject_unauthorized_duplicate_and_incomplete_actions() {
 
 #[test]
 fn batch_schema_and_authorization_are_identical_on_both_sides() {
-    let tools = dynamic_tools(true);
+    let tools = dynamic_tools(true, false);
     assert_eq!(tools.len(), 8);
-    assert_eq!(dynamic_tools(false).len(), 2);
+    assert_eq!(dynamic_tools(false, false).len(), 2);
     for (tool, spec) in available(true).zip(tools) {
         assert_eq!(tool.name, spec["name"]);
         assert_eq!(spec["type"], "function");
@@ -591,6 +599,103 @@ fn batch_schema_and_authorization_are_identical_on_both_sides() {
     assert!(batch(json!([{"assistant_id":id,"prompt":KEY}]), true).is_err());
     let duplicate = format!(r#"{{"tasks":[{{"assistant_id":"{id}","prompt":"x","prompt":"y"}}]}}"#);
     assert!(parse_action("delegate_batch", &duplicate, true, &key()).is_err());
+}
+
+#[test]
+fn project_tools_require_scope_and_reject_extra_authority() {
+    let leaf = Service {
+        allow_delegation: false,
+        ..service()
+    };
+    let tools = dynamic_tools(false, true);
+    assert_eq!(tools.len(), 6);
+    assert!(tools.iter().all(|tool| tool["name"] != "delegate"));
+    assert!(
+        !dynamic_tools(true, false)
+            .iter()
+            .any(|tool| tool["name"].as_str().unwrap().starts_with("project_"))
+    );
+    for (name, arguments) in [
+        ("project_list", json!({"path":"."})),
+        ("project_read", json!({"path":"app.js"})),
+        (
+            "project_write",
+            json!({"path":"app.js","content":"export default 1;"}),
+        ),
+        ("project_run", json!({"command":"node_test"})),
+    ] {
+        let invoke = |scope, history: &[Value]| {
+            native_call(name, "p", &arguments, &leaf, &key(), history, scope)
+        };
+        assert!(matches!(invoke(true, &input()), Ok(Turn::Project { .. })));
+        assert!(invoke(false, &input()).is_err());
+        assert!(invoke(true, &[json!({"call_id":"p"})]).is_err());
+        assert!(
+            invoke(
+                true,
+                &vec![json!({"type":"function_call_output"}); thousandponds_core::MAX_ROUNDS]
+            )
+            .is_err()
+        );
+    }
+    for (name, args) in [
+        (
+            "delegate",
+            json!({"assistant_id":Uuid::new_v4().to_string(),"prompt":"read file"}),
+        ),
+        ("project_read", json!({"path":"app.js","cwd":"elsewhere"})),
+        ("project_read", json!(["app.js"])),
+        ("project_read", json!({"path":KEY})),
+        ("project_write", json!({"path":"app.js","content":KEY})),
+        (
+            "project_write",
+            json!({"path":"app.js","content":"文".repeat(22000)}),
+        ),
+        (
+            "project_run",
+            json!({"command":"node_test","approved":true}),
+        ),
+        ("project_run", json!({"command":"node_test --help"})),
+        ("review_project", json!({"id":"a","approved":true})),
+    ] {
+        assert!(native_call(name, "p", &args, &leaf, &key(), &input(), true).is_err());
+    }
+    assert!(project_args("project_read", r#"{"path":"a","path":"b"}"#, &key()).is_err());
+    assert!(
+        project_args(
+            "project_write",
+            r#"{"path":"a","content":"fake-\u0073ecret-only"}"#,
+            &key()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn translated_streams_reject_project_calls_without_a_grant() {
+    for (protocol, frames) in [
+        (Protocol::OpenaiChat, vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"type":"function","id":"p",
+                "function":{"name":"project_run","arguments":"{\"command\":\"node_test\"}"}}]},
+                "finish_reason":"tool_calls"}]}).to_string(),
+            "[DONE]".into(),
+        ]),
+        (Protocol::Claude, vec![
+            json!({"type":"message_start","message":{"type":"message","role":"assistant","content":[]}}).to_string(),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"p","name":"project_run","input":{}}}).to_string(),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"node_test\"}"}}).to_string(),
+            json!({"type":"content_block_stop","index":0}).to_string(),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}).to_string(),
+            json!({"type":"message_stop"}).to_string(),
+        ]),
+    ] {
+        let wire = frames.iter().map(|s| format!("data: {s}\n\n")).collect::<String>();
+        let service = Service {protocol, ..service()};
+        let parse = |project| stream::read_agent(wire.as_bytes(), &service, &key(), &input(), project, &mut |_| panic!());
+        assert!(parse(false).is_err());
+        assert!(matches!(parse(true), Ok(Turn::Project {name,arguments,..})
+            if name == "project_run" && arguments == json!({"command":"node_test"})));
+    }
 }
 
 #[test]
@@ -677,13 +782,13 @@ fn agent_streams_chat_and_messages_and_accepts_json_from_the_same_request() {
         assert_coordination(&service, &wire, &fallback);
         let (addr, server) = gateway_reply(kind, "200 OK","text/event-stream",&wire);
         let mut shown = Vec::new();
-        let result = agent_turn_local(&service, &key(), &input(), &mut |s| shown.push(s.to_owned()),addr);
+        let result = agent_turn_local(&service, &key(), &input(), false, &mut |s| shown.push(s.to_owned()),addr);
         assert!(matches!(result,Ok(Turn::Final(s)) if s=="已完成"));
         assert_eq!(shown,["已","完成"]);
         assert_eq!(server.join().unwrap()["stream"],true);
 
         let (addr, server) = provider_gateway(kind,"200 OK",&fallback.to_string());
-        let result=agent_turn_local(&service,&key(),&input(),&mut |_|{},addr);
+        let result=agent_turn_local(&service,&key(),&input(),false,&mut |_|{},addr);
         assert!(matches!(result,Ok(Turn::Final(s)) if s=="已完成"));
         assert_eq!(server.join().unwrap()["stream"],true);
     }
