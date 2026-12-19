@@ -4,6 +4,8 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { codexNames, protocols, type ConnectRequest, type Reply } from './ipc'
 import { useApp } from './state'
 
+const origin = 'https://ai.water555.com'
+
 function dispatch(request: ConnectRequest) {
   return invoke<Reply>('dispatch', { request })
 }
@@ -20,7 +22,8 @@ export function Connect() {
   const { show, write, busy, snapshot, setError } = useApp()
   const active = useRef<Attempt | null>(null)
   const [step, setStep] = useState<Step>('idle')
-  const [name, setName] = useState('百川阁')
+  const [name, setName] = useState(() =>
+    snapshot.providers.some((p) => p.name === '百川阁') ? '百川阁（ai.water555.com）' : '百川阁')
   const [model, select] = useState('')
   const session = typeof step === 'object' ? step : null
   const models = session?.models
@@ -133,7 +136,7 @@ export function Connect() {
       <h2 id="provider-title">一键接入百川阁</h2>
       {models ? (
         <>
-          <p role="status">已获取 {models.length} 个模型 · {protocols.openai} · https://codex.water555.com/v1</p>
+          <p role="status">已获取 {models.length} 个模型 · {protocols.openai} · {origin}/v1</p>
           <div className="provider-fields">
             <label>
               供应商名称
@@ -161,13 +164,13 @@ export function Connect() {
           </p>
           <dl className="box">
             <dt>授权页</dt>
-            <dd>https://codex.water555.com/connect/authorize</dd>
+            <dd>{origin}/connect/authorize</dd>
             <dt>应用</dt>
             <dd>千潭阁 · thousandponds</dd>
             {session && <><dt>返回地址</dt><dd>{session.redirectOrigin}</dd></>}
           </dl>
           <p className="warning">
-            浏览器应显示「官方应用 ID · 千潭阁」。白名单只标记 ID，无法验证客户端身份。若提示未加入官方白名单，说明千潭阁尚未注册，请取消接入并联系百川阁运营者。
+            只在上述授权页确认。若网址不符、未显示「官方应用 ID · 千潭阁」或提示未加入官方白名单，请取消接入并联系百川阁运营者。白名单只标记 ID，无法验证客户端身份。
           </p>
           <p>接入时只获取模型列表。授权后，应用可使用账户的模型权限，调用可能产生费用。</p>
         </>

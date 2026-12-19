@@ -430,7 +430,9 @@ mod tests {
         assert!(denied.to_string().contains("not allowed"), "{denied}");
         let connect = json!({"op":"start_connect"});
         assert!(invoke(&other, local, "dispatch", connect.clone()).is_err());
-        assert!(invoke(&main, "https://codex.water555.com/", "dispatch", connect).is_err());
+        for origin in ["https://ai.water555.com/", "https://codex.water555.com/"] {
+            assert!(invoke(&main, origin, "dispatch", connect.clone()).is_err());
+        }
         let pick = json!({"op":"pick_project"});
         assert!(invoke(&other, local, "dispatch", pick.clone()).is_err());
         assert!(invoke(&main, "https://example.org/", "dispatch", pick).is_err());

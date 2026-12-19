@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import { test, expect } from '@playwright/test'
 import { connect, start } from './fixture'
 
-const origin = 'https://codex.water555.com'
+const origin = 'https://ai.water555.com'
+const legacyOrigin = 'https://codex.water555.com'
 const identity = { id: 'thousandponds', name: '千潭阁' }
 const token = (n = 32) => randomBytes(n).toString('base64url')
 
@@ -32,20 +33,22 @@ const authorizePage = `<!doctype html><meta charset="utf-8">
 
 test('百川阁官方接入经浏览器确认、一次性兑换和模型发现，明确保存后才新增供应商', async ({ browser, page, baseURL }) => {
   const key = 'cgk_v1_' + token(12) + '_' + token()
-  const secrets = new Set([key])
+  const oldKey = 'old-' + token()
+  const customKey = 'custom-' + token()
+  const secrets = new Set([key, oldKey, customKey])
   const calls: string[] = []
   const errors: string[] = []
   const launches: URL[] = []
   let code = ''
   let challenge = ''
-  let wrongBase = false
+  let baseUrl = origin + '/v1'
   let registered = true
   let connectionId = ''
   const gateway = createServer(async (req, res) => {
     res.setHeader('Content-Type', 'application/json')
     const operation = req.method + ' ' + req.url
+    calls.push(operation)
     if (operation === 'POST /api/connect/exchange') {
-      calls.push(operation)
       let body = ''
       for await (const chunk of req) body += chunk
       let grant
@@ -67,11 +70,10 @@ test('百川阁官方接入经浏览器确认、一次性兑换和模型发现�
       code = ''
       return res.end(JSON.stringify({
         app_id: identity.id, app_name: identity.name, api_key: key, expires_at: null,
-        base_url: origin + (wrongBase ? '/other' : '/v1'),
+        base_url: baseUrl,
       }))
     }
     if (operation === 'GET /v1/models' && req.headers.authorization === 'Bearer ' + key && !req.headers.cookie) {
-      calls.push(operation)
       return res.end(JSON.stringify({ data: [{ id: 'codex-auto-review' }, { id: 'model-a' }, { id: 'model-b' }] }))
     }
     errors.push('不允许的网关请求')
@@ -96,8 +98,18 @@ test('百川阁官方接入经浏览器确认、一次性兑换和模型发现�
     }
   }
 
+  async function settings() {
+    const reply = await runtime.dispatch({ op: 'snapshot' })
+    if (!reply.ok || !('snapshot' in reply)) throw Error()
+    safe(reply)
+    const { providers, assistants, services, tasks } = reply.snapshot
+    return { providers, assistants, services, tasks }
+  }
+
   async function open() {
     const count = launches.length
+    await expect(dialog).toContainText(origin + '/connect/authorize')
+    await expect(dialog).not.toContainText(legacyOrigin)
     await launch.click()
     await expect(dialog).toContainText('等待浏览器确认')
     expect(launches).toHaveLength(count + 1)
@@ -137,7 +149,7 @@ test('百川阁官方接入经浏览器确认、一次性兑换和模型发现�
   }
 
   try {
-    // No forwarding to either public host. Only the exact callback reaches a socket.
+    // Only the exact loopback callback reaches a socket in the simulated OS browser.
     await system.route('**/*', async (route) => {
       const req = route.request()
       const url = new URL(req.url())
@@ -148,6 +160,7 @@ test('百川阁官方接入经浏览器确认、一次性兑换和模型发现�
         }
         return route.continue()
       }
+      safe([req.url(), req.headers(), req.postData()])
       if (url.origin === origin) {
         if (url.pathname === '/connect/authorize') {
           if (assets) return route.fulfill({ path: join(assets, 'index.html') })
@@ -184,10 +197,23 @@ test('百川阁官方接入经浏览器确认、一次性兑换和模型发现�
       errors.push('桌面页面发出了外部请求')
       return route.abort()
     })
+    // Reproduce preview.9's stored endpoint and an existing assistant bound to it.
+    const legacy = await runtime.dispatch({
+      op: 'save_provider', id: null, protocol: 'openai', name: '百川阁', isDefault: true,
+      url: legacyOrigin + '/v1', apiKey: oldKey, models: ['old'], customModels: [], defaultModel: 'old',
+    })
+    if (!legacy.ok || !('id' in legacy) || !legacy.id) throw Error()
     expect((await runtime.dispatch({
-      op: 'save_provider', id: null, protocol: 'openai', name: '原供应商', isDefault: true,
-      url: 'https://example.invalid/v1', apiKey: 'old-fixture', models: ['old'], customModels: [], defaultModel: 'old',
+      op: 'create_assistant', parentId: null, name: '旧助手', deletable: false,
+      providerId: legacy.id, model: 'old', allowDelegation: false,
     })).ok).toBe(true)
+    expect((await runtime.dispatch({
+      op: 'save_provider', id: null, protocol: 'openai', name: '自建供应商', isDefault: false,
+      url: legacyOrigin + '.example.invalid/v1', apiKey: customKey, models: ['own'], customModels: [], defaultModel: 'own',
+    })).ok).toBe(true)
+    const before = await settings()
+    expect(before.services).toMatchObject([{ providerId: legacy.id, url: legacyOrigin + '/v1/responses' }])
+    expect(before.assistants[0].serviceId).toBe(before.services[0].id)
     await connect(page, async (request) => {
       const reply = await runtime.dispatch(request)
       safe([request, reply])
@@ -196,6 +222,17 @@ test('百川阁官方接入经浏览器确认、一次性兑换和模型发现�
     })
     await page.getByRole('button', { name: '全局设置' }).click()
     await page.getByRole('button', { name: '供应商设置' }).click()
+    const oldCard = page.getByRole('article').filter({ hasText: '旧助手' })
+    await expect(oldCard).toContainText('重新授权')
+    await expect(oldCard).toContainText('不会自动将旧密钥转发')
+    await expect(page.getByRole('article').filter({ hasText: '自建供应商' })).not.toContainText('重新授权')
+    await oldCard.getByRole('button', { name: '编辑' }).click()
+    const edit = page.getByRole('dialog', { name: '编辑供应商' })
+    await edit.getByLabel('服务 URL').fill(origin + '/v1')
+    await expect(edit.getByLabel('API Key')).toBeEmpty()
+    await expect(edit.getByRole('button', { name: '获取模型' })).toBeDisabled()
+    await expect(edit.getByRole('button', { name: '保存供应商' })).toBeDisabled()
+    await edit.getByRole('button', { name: '取消' }).click()
     await entry.click()
     await expect(dialog).toContainText('未加入官方白名单')
     await expect(dialog).toContainText('thousandponds')
@@ -214,12 +251,19 @@ test('百川阁官方接入经浏览器确认、一次性兑换和模型发现�
 
     registered = true
     await entry.click()
-    wrongBase = true
-    await open()
-    await finish('confirm')
-    await expect(dialog.getByRole('alert')).toContainText('不匹配')
-    expect(calls).toEqual(['POST /api/connect/exchange'])
-    wrongBase = false
+    const rejected = [legacyOrigin + '/v1', origin + '.example.invalid/v1', origin + '/other']
+    for (const unexpected of rejected) {
+      baseUrl = unexpected
+      const from = calls.length
+      await open()
+      await finish('confirm')
+      await expect(dialog.getByRole('alert')).toContainText('不匹配')
+      await expect(dialog.getByRole('button', { name: '保存供应商' })).toHaveCount(0)
+      expect(calls.slice(from)).toEqual(['POST /api/connect/exchange'])
+      expect(errors).toEqual([])
+      expect(await settings()).toEqual(before)
+    }
+    baseUrl = origin + '/v1'
     await open()
     await finish('confirm')
     await expect(dialog.getByLabel('默认模型').locator('option')).toHaveText(['model-a', 'model-b'])
@@ -231,26 +275,28 @@ test('百川阁官方接入经浏览器确认、一次性兑换和模型发现�
     await open()
     await finish('confirm')
     await dialog.getByLabel('默认模型').selectOption('model-b')
-    const before = await runtime.dispatch({ op: 'snapshot' })
-    if (!before.ok || !('snapshot' in before)) throw Error()
-    safe(before)
-    expect(before.snapshot.providers).toHaveLength(1)
+    await expect(dialog).toContainText(origin + '/v1')
+    const newName = '百川阁（ai.water555.com）'
+    await expect(dialog.getByLabel('供应商名称')).toHaveValue(newName)
+    expect(await settings()).toEqual(before)
     await dialog.getByRole('button', { name: '保存供应商' }).click()
     await expect(dialog).toHaveCount(0)
-    await expect(page.getByRole('article').filter({ hasText: '百川阁' })).toContainText('model-b')
-    const after = await runtime.dispatch({ op: 'snapshot' })
-    if (!after.ok || !('snapshot' in after)) throw Error()
-    safe(after)
-    expect(after.snapshot.providers).toHaveLength(2)
-    expect(after.snapshot.providers).toContainEqual(before.snapshot.providers[0])
-    expect(after.snapshot.providers).toContainEqual(expect.objectContaining({
-      name: '百川阁', defaultModel: 'model-b', isDefault: false, protocol: 'openai', url: origin + '/v1/responses',
+    const newCard = page.getByRole('article').filter({ hasText: newName })
+    await expect(newCard).toContainText('model-b')
+    await expect(newCard).not.toContainText('重新授权')
+    await expect(oldCard.getByText('默认供应商', { exact: true })).toBeVisible()
+    const after = await settings()
+    expect(after.providers).toHaveLength(before.providers.length + 1)
+    expect(after.providers).toEqual(expect.arrayContaining(before.providers))
+    expect(after.providers).toContainEqual(expect.objectContaining({
+      name: newName, defaultModel: 'model-b', isDefault: false, protocol: 'openai', url: origin + '/v1/responses',
     }))
-    expect(after.snapshot.tasks).toEqual([])
-    expect(after.snapshot.services).toEqual([])
-    expect(launches).toHaveLength(5)
+    expect(after.tasks).toEqual([])
+    expect(after.services).toEqual(before.services)
+    expect(after.assistants).toEqual(before.assistants)
+    expect(launches).toHaveLength(4 + rejected.length)
     expect(calls).toEqual([
-      'POST /api/connect/exchange',
+      ...rejected.map(() => 'POST /api/connect/exchange'),
       'POST /api/connect/exchange', 'GET /v1/models',
       'POST /api/connect/exchange', 'GET /v1/models',
     ])

@@ -29,9 +29,11 @@ CHROMIUM_PATH=/usr/bin/chromium npm run test:ui
 
 ## 验证百川阁接入
 
-按[使用说明](../docs/v1/桌面运行说明.md#一键接入百川阁)操作。千潭阁只向[协议指定版本](https://github.com/wsw12321/ai-hub/blob/5fc8789d2ae8bf1fa6b318144390b0c168e78219/docs/connect.md)对应的[网关](https://github.com/wsw12321/ai-hub/blob/5fc8789d2ae8bf1fa6b318144390b0c168e78219/docs/browser-cors.md)发起授权，采用 `thousandponds` 和 `千潭阁`。官方标记取决于服务器白名单，不验证安装包或客户端来源。
+按[使用说明](../docs/v1/桌面运行说明.md#一键接入百川阁)操作。千潭阁采用[百川阁 Connect 协议](https://github.com/wsw12321/ai-hub/blob/5fc8789d2ae8bf1fa6b318144390b0c168e78219/docs/connect.md)，官方接入固定使用 `https://ai.water555.com`。浏览器打开 `/connect/authorize`，由授权页在登录后请求 `GET /api/connect/info`。Rust 后台向同一来源发送 `POST /api/connect/exchange`，只接受 `app_id=thousandponds`、`app_name=千潭阁`、`base_url=https://ai.water555.com/v1`。通过校验后才携带密钥请求 `/v1/models`，保存时使用固定的 `/v1/responses`。兑换和模型发现不跟随重定向，不回退到其他域名。
 
-`npm run test:ui -- connect.spec.ts` 用隔离浏览器与 Rust 回环服务测试接入。可将 `AI_HUB_ASSETS` 指向上述版本的 `internal/server/assets` 目录，加载原版授权页再次运行同一命令。两种方式均拦截公网请求，用本地模拟账户核验 PKCE、取消、未注册、错误配置和保存流程。只有测试进程启用 `connect-fixture`，桌面端不接收测试端口。
+[服务端](https://github.com/wsw12321/ai-hub/blob/58d5cb1553c779518b3f163cce0890df9fda3f93/internal/server/connect.go#L189-L192)从 `GATEWAY_PUBLIC_URL` 生成返回的 API 地址。部署时请核对该值和 `GATEWAY_CONNECT_APPS`。网页版工作台的跨域配置无法确定 Connect 的实际部署地址。官方标记仅表示 ID 在白名单中，无法验证客户端来源。
+
+`npm run test:ui -- connect.spec.ts` 用隔离浏览器与 Rust 回环服务测试接入。可将 `AI_HUB_ASSETS` 指向上述版本的 `internal/server/assets` 目录，加载原版授权页再次运行同一命令。两种方式均拦截公网请求，用本地模拟账户核验 PKCE、取消、未注册、错误地址、旧绑定和保存流程。隔离测试不能确认生产白名单或真实兑换结果。只有测试进程启用 `connect-fixture`，桌面端不接收测试端口。
 
 ## 验证 Linux AppImage 中文输入
 

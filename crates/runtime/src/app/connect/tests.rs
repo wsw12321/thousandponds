@@ -16,7 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const KEY: &str = "synthetic-opaque-connect-key";
 
 fn config() -> Value {
-    json!({"app_id":ID,"app_name":NAME,"base_url":BASE,"api_key":KEY,"expires_at":null})
+    json!({"app_id":"thousandponds","app_name":"千潭阁","base_url":"https://ai.water555.com/v1","api_key":KEY,"expires_at":null})
 }
 
 #[test]
@@ -29,11 +29,14 @@ fn only_accept_the_pinned_identity_gateway_and_live_key() {
     for (field, value) in [
         ("app_id", "thirdparty_thousandponds"),
         ("app_name", "千潭阁 "),
-        ("base_url", "https://ai.water555.com/v1"),
-        ("base_url", "https://codex.water555.com.evil.invalid/v1"),
-        ("base_url", "https://codex.water555.com/v1/"),
-        ("base_url", "https://codex.water555.com/v1#fragment"),
-        ("base_url", "http://codex.water555.com/v1"),
+        ("base_url", "https://codex.water555.com/v1"),
+        ("base_url", "https://ai.water555.com.evil.invalid/v1"),
+        ("base_url", "https://ai.water555.com@evil.invalid/v1"),
+        ("base_url", "https://ai.water555.com:8443/v1"),
+        ("base_url", "https://ai.water555.com/v1/"),
+        ("base_url", "https://ai.water555.com/v1#fragment"),
+        ("base_url", "https://ai.water555.com/v1?next=foo"),
+        ("base_url", "http://ai.water555.com/v1"),
         ("api_key", ""),
         ("api_key", "secret\nvalue"),
         ("expires_at", "1970-01-01T00:00:00Z"),
@@ -140,6 +143,10 @@ impl Vault for VaultFixture {
         Ok(id)
     }
     fn read(&self, reference: &str, url: &str, scope: &str) -> Result<ApiKey, String> {
+        assert!(
+            !self.locked.load(Ordering::Relaxed),
+            "unexpected credential read"
+        );
         assert_eq!(
             self.entries.lock().unwrap().get(reference),
             Some(&(url.into(), scope.into()))
@@ -162,19 +169,79 @@ impl Autostart for Login {
     }
 }
 
-#[test]
-fn owner_save_is_one_shot_validated_and_atomic_across_vault_and_sqlite() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("private");
-    let vault = Arc::new(VaultFixture::default());
-    let desktop = Desktop::start(&path, Login, vault.clone(), |store, vault| {
+fn open_desktop(path: &std::path::Path, vault: &Arc<VaultFixture>) -> Desktop {
+    Desktop::start(path, Login, vault.clone(), |store, vault| {
         let cli = CliGrants::unavailable();
         Ok((
             Worker::start(store, vault, cli.clone(), Default::default())?,
             Box::new(cli),
         ))
     })
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn native_connect_pins_all_destinations_without_reusing_a_preview_9_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(VaultFixture::default());
+    let desktop = open_desktop(&dir.path().join("private"), &vault);
+    let mut provider = json!({
+        "op":"save_provider", "id":null, "name":"百川阁", "protocol":"openai",
+        "url":"https://codex.water555.com/v1", "apiKey":KEY, "isDefault":true,
+        "models":["model-a"], "customModels":[], "defaultModel":"model-a"
+    });
+    let saved = desktop.dispatch(provider.clone());
+    assert_eq!(saved["ok"], true);
+    let before = desktop.dispatch(json!({"op":"snapshot"}))["snapshot"]["providers"].clone();
+    // Fail on any credential read, before a regression could send a request.
+    vault.locked.store(true, Ordering::Relaxed);
+    let mut opened = String::new();
+    desktop
+        .start_connect(|url| {
+            opened.push_str(url);
+            true
+        })
+        .unwrap();
+    desktop.cancel_connect();
+    assert_eq!(
+        opened.split_once('?').unwrap().0,
+        "https://ai.water555.com/connect/authorize"
+    );
+    let (exchange, models) = Gateway::Production.endpoints();
+    assert_eq!(exchange, "https://ai.water555.com/api/connect/exchange");
+    assert_eq!(models, "https://ai.water555.com/v1/models");
+
+    provider["id"] = saved["id"].clone();
+    provider["url"] = json!("https://ai.water555.com/v1");
+    provider["apiKey"] = json!("");
+    let fetch = json!({
+        "op":"fetch_models", "id":saved["id"], "protocol":"openai",
+        "url":provider["url"], "apiKey":""
+    });
+    for request in [fetch, provider] {
+        let result = desktop.dispatch(request);
+        assert_eq!(result["ok"], false);
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("重新填写 API Key")
+        );
+    }
+    assert_eq!(
+        desktop.dispatch(json!({"op":"snapshot"}))["snapshot"]["providers"],
+        before
+    );
+    assert_eq!(vault.entries.lock().unwrap().len(), 1);
+    desktop.shutdown();
+}
+
+#[test]
+fn owner_save_is_one_shot_validated_and_atomic_across_vault_and_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private");
+    let vault = Arc::new(VaultFixture::default());
+    let desktop = open_desktop(&path, &vault);
     let prepare = || {
         let mut grant = gateway::validate(config().to_string().as_bytes()).unwrap();
         grant.models = vec!["model-a".into()];
@@ -196,7 +263,10 @@ fn owner_save_is_one_shot_validated_and_atomic_across_vault_and_sqlite() {
         .runtime_provider(saved["id"].as_str().unwrap())
         .unwrap();
     assert!(provider.provider.is_default);
-    assert_eq!(provider.provider.url, format!("{BASE}/responses"));
+    assert_eq!(
+        provider.provider.url,
+        "https://ai.water555.com/v1/responses"
+    );
     vault
         .read(
             &provider.credential_ref,

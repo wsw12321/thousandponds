@@ -7,12 +7,12 @@ use std::time::Duration;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use zeroize::Zeroizing;
 
-pub(super) const ORIGIN: &str = "https://codex.water555.com";
+pub(super) const ORIGIN: &str = "https://ai.water555.com";
 pub(super) const ID: &str = "thousandponds";
 pub(super) const NAME: &str = "千潭阁";
-pub(super) const BASE: &str = "https://codex.water555.com/v1";
+pub(super) const BASE: &str = "https://ai.water555.com/v1";
 
-const MISMATCH: &str = "百川阁返回的应用或网关配置不匹配，未保存。";
+const MISMATCH: &str = "百川阁返回的应用或网关配置不匹配，未获取模型或保存供应商。请联系百川阁运营者核对应用和 API 地址。";
 const FAILED: &str = "百川阁领取失败，领取码可能已失效。请检查网络与授权后重新接入。";
 const MODELS: &str = "未能获取百川阁的可用模型，请检查网络和账户权限后重新接入。";
 
@@ -99,12 +99,26 @@ async fn read(
 }
 
 impl Gateway {
-    pub(super) async fn exchange(self, code: &str, verifier: &str) -> Result<Grant, String> {
-        let origin = match self {
-            Self::Production => ORIGIN.to_owned(),
+    // Keep the model host pinned even when a gateway returns a different URL.
+    // The fixture changes only the sockets, never the expected grant or stored URL.
+    pub(super) fn endpoints(self) -> (String, String) {
+        let (origin, base) = match self {
+            Self::Production => (ORIGIN.to_owned(), BASE.to_owned()),
             #[cfg(any(test, feature = "connect-fixture"))]
-            Self::Fixture(port) => format!("http://127.0.0.1:{port}"),
+            Self::Fixture(port) => {
+                let local = format!("http://127.0.0.1:{port}");
+                let base = format!("{local}/v1");
+                (local, base)
+            }
         };
+        (
+            format!("{origin}/api/connect/exchange"),
+            format!("{base}/models"),
+        )
+    }
+
+    pub(super) async fn exchange(self, code: &str, verifier: &str) -> Result<Grant, String> {
+        let (exchange_url, models_url) = self.endpoints();
         let client = Client::builder()
             .https_only(matches!(self, Self::Production))
             .redirect(redirect::Policy::none())
@@ -114,16 +128,14 @@ impl Gateway {
             .build()
             .map_err(|_| FAILED)?;
         let request = client
-            .post(format!("{origin}/api/connect/exchange"))
+            .post(exchange_url)
             .header("Cache-Control", "no-store")
             .json(&Exchange {
                 code,
                 code_verifier: verifier,
             });
         let mut grant = validate(&read(request, 16 * 1024, FAILED).await?)?;
-        let request = client
-            .get(format!("{origin}/v1/models"))
-            .bearer_auth(grant.key.expose());
+        let request = client.get(models_url).bearer_auth(grant.key.expose());
         let bytes = read(request, discovery::MAX_BYTES, MODELS).await?;
         let mut models = discovery::openai_catalog(&bytes, &grant.key).map_err(|_| MODELS)?;
         if models

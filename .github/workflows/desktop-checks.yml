@@ -26,7 +26,7 @@ jobs:
     uses: ./.github/workflows/preview-platform.yml
     with:
       platform: linux
-      version: 0.1.1-preview.9
+      version: 0.1.1-preview.10
       stage: false
 
   native:
