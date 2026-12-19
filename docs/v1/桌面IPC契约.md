@@ -24,6 +24,8 @@ type Request =
   | { op: 'set_update_channel', channel: UpdateChannel }
   | { op: 'install_update', channel: UpdateChannel, version: string, authorized: true }
   | { op: 'snapshot' }
+  | { op: 'pick_project' }
+  | { op: 'review_project', id: ID, approved: boolean }
   | { op: 'open_interactive', backend: Cli, mode: 'login'|'api', authorized: true } // 仅原生主窗口
   | ({ op: 'create_assistant', parentId: ID|null, name: string, deletable: boolean } & Partial<Binding>)
   | { op: 'fetch_models', id: ID|null, protocol: Protocol, url: string, apiKey: string }
@@ -34,7 +36,7 @@ type Request =
   | { op: 'delete_assistant', id: ID }
   | { op: 'configure', assistantId: ID, url: string, model: string, apiKey: string, allowDelegation: boolean }
   | { op: 'bind_service', assistantId: ID, serviceId: ID|null }
-  | { op: 'submit', assistantId: ID, sessionId: ID|null, prompt: string, serviceId: ID, recursive?: boolean, authorized: true }
+  | { op: 'submit', assistantId: ID, sessionId: ID|null, prompt: string, serviceId: ID, recursive?: boolean, authorized: true, projectId?: ID, projectAuthorized?: true }
   | { op: 'submit_cli', assistantId: ID, backend: Cli, model: string, prompt: string, apiKey: string, authorized: true }
   | { op: 'cancel', taskId: ID }
   | { op: 'retry', taskId: ID }
@@ -44,6 +46,7 @@ type Request =
   | { op: 'set_autostart', enabled: boolean }
 
 type Reply =
+  | { ok: true, project: {id: ID, path: string} | null }
   | { ok: true, models: string[] } // 仅 fetch_models
   | { ok: true, update: UpdateStatus }
   | { ok: true, snapshot: Snapshot } // 仅 snapshot
@@ -55,7 +58,8 @@ type Snapshot = {
   assistants: {id: ID, rootId: ID, parentId: ID|null, creatorId: ID|null, name: string, deletable: boolean, serviceId: ID|null, createdAt: number, deletedAt: number|null}[]
   services: {id: ID, providerId: ID|null, protocol: Protocol, rootId: ID, url: string, model: string, allowDelegation: boolean, configured: boolean, createdAt: number}[]
   sessions: {id: ID, assistantId: ID, serviceId: ID, createdAt: number}[]
-  tasks: {id: ID, rootId: ID, assistantId: ID, initiatorId: ID|null, parentId: ID|null, sessionId: ID|null, serviceId: ID|null, backend: 'responses'|Cli, phase: 'standard'|'planning'|'leaf'|'summarizing', prompt: string, status: 'queued'|'running'|'waiting'|'succeeded'|'failed'|'cancelled'|'interrupted', result: string|null, createdAt: number, updatedAt: number}[]
+  projectApprovals: {id: ID, taskId: ID, path: string, action: string, detail: string, before?: string|null, after?: string}[]
+  tasks: {id: ID, project: boolean, rootId: ID, assistantId: ID, initiatorId: ID|null, parentId: ID|null, sessionId: ID|null, serviceId: ID|null, backend: 'responses'|Cli, phase: 'standard'|'planning'|'leaf'|'summarizing', prompt: string, status: 'queued'|'running'|'waiting'|'succeeded'|'failed'|'cancelled'|'interrupted', result: string|null, createdAt: number, updatedAt: number}[]
   memories: {id: ID, assistantId: ID, taskId: ID|null, body: string, state: 'pending'|'retained'|'retired', createdAt: number, confirmedAt: number|null}[]
   events: {seq: number, taskId: ID, assistantId: ID, kind: string, detail: string, createdAt: number}[]
   live?: Record<ID, string> // 按任务 ID 返回当前执行中的文本预览
@@ -75,7 +79,9 @@ type Snapshot = {
 - 「全局设置」中的发送快捷键和新助手默认管理授权保存在 WebView 本地存储 `thousandponds.preferences.v1`。初始值为 `ctrlToSend=false` 和 `defaultDelegation=true`。这两项偏好无独立 IPC。供应商、登录和更新仍经各自的请求处理。
 - `fetch_models` 仅在用户点击时发起 GET 请求，成功返回去重后的模型 ID。新建时 `id: null`，编辑时传已有供应商 ID。仅当协议和标准化后的端点都不变时，才可传空密钥复用该供应商的凭证。保存前由后端检查默认模型在列表中、所有在用模型仍可选。快照不含密钥和凭证引用。
 - `save_provider` 返回供应商 ID。创建助手省略供应商或模型时使用相应默认值。创建或首次绑定模型时，界面按全局偏好预选管理授权并显式传入 `allowDelegation`，用户可取消。兼容旧调用方，`create_assistant` 缺少此字段时宿主仍按 `false` 处理。未配置供应商可先创建未绑定助手。更改全局默认值不影响已有绑定。`bind_provider` 在同水系内按供应商、模型和授权复用活动版本。更换地址、协议或密钥时轮换受影响的服务版本。
-- `create_assistant` 返回助手 ID，兼容旧版的 `configure` 返回服务 ID，`submit` 和 `submit_cli` 返回任务 ID，`add_memory` 返回记忆 ID。点击「发送」或使用发送快捷键即提交 `authorized: true`，不再逐条弹窗。宿主拒绝缺少标记或标记为假的提交。
+- `create_assistant` 返回助手 ID，兼容旧版的 `configure` 返回服务 ID，`submit` 和 `submit_cli` 返回任务 ID，`add_memory` 返回记忆 ID。普通聊天点击「发送」或使用发送快捷键即提交 `authorized: true`，不再逐条弹窗。宿主拒绝缺少标记或标记为假的提交。
+- `pick_project` 仅接受操作名，由原生目录选择器返回一次性标识与展示路径，取消返回空值。项目提交需同时提供匹配的 `projectId` 和 `projectAuthorized: true`，另需原有的服务授权。缺字段、空值或不匹配直接拒绝。两字段均省略时只允许原有受限聊天。任何请求均不能直接提交目录、命令或自定义启动参数。
+- `review_project` 仅由主窗口提交一次性审批标识和决定。待处理记录包含执行任务、根目录和操作，写入分别展示原内容与待写内容。取消、应用退出或审批失效后不会执行。历史只保留 `kind='project'` 的操作摘要，详见[项目开发](内置Codex助手.md#项目开发)。
 - `submit` 一并发送当前的 `serviceId` 和 `sessionId`，入队事务复核助手、服务版本和会话归属。传 `sessionId: null` 创建新会话，再按返回的任务 ID 查询实际会话 ID。已有任务时可向同一会话追加消息，须等前序任务结束再执行。中断任务阻塞后续消息，用户可重试或取消。已删除助手保留历史身份，历史会话不可跨助手或版本继续。
 - 新会话的 `recursive: true` 需要当前服务已授权管理下级。普通任务为 `standard`，递归任务从 `planning` 开始，之后为 `leaf` 或 `summarizing`。已有会话省略 `recursive` 时继承模式。所有分派都有独立 `sessionId`，`initiatorId` 对应分派者，`parentId` 对应上级任务。用户在此会话中提交的后续消息另有任务 ID，发件人为用户且上级为空，入队成功回执不表示正在执行的模型已收到消息。
 - 使用 `bind_service` 共用服务时须显式选择同水系的活动版本。旧配置中无人使用的版本会回收凭证。全局供应商凭证则在删除或轮换后回收。
