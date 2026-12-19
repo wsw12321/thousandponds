@@ -1234,6 +1234,30 @@ fn coordinator_diagnoses_responses_without_echoing_service_data() {
 }
 
 #[test]
+fn an_unfinished_second_message_cannot_reuse_a_previous_decision() {
+    let mut item = message(r#"{"kind":"leaf","reason":"单项检查"}"#);
+    item["id"] = json!("m1");
+    let done = json!({"type":"response.output_item.done","output_index":0,"item":item});
+    let added = json!({"type":"response.output_item.added","output_index":1,
+        "item":{"id":"m2","type":"message","role":"assistant","status":"in_progress","content":[]}});
+    for output in [json!([]), json!([item])] {
+        let end =
+            json!({"type":"response.completed","response":{"status":"completed","output":output}});
+        assert!(responses_stream(&[done.clone(), added.clone(), end]).is_err());
+    }
+    // A single message may still be supplied in full by the terminal event.
+    let first = json!({"type":"response.output_item.added","output_index":0,
+        "item":{"id":"m1","type":"message","role":"assistant","status":"in_progress","content":[]}});
+    let end =
+        json!({"type":"response.completed","response":{"status":"completed","output":[item]}});
+    assert!(responses_stream(&[first.clone(), added, end.clone()]).is_err());
+    assert_eq!(
+        responses_stream(&[first, end]).unwrap(),
+        item["content"][0]["text"]
+    );
+}
+
+#[test]
 fn compact_terminal_event_cannot_clear_a_draft_refusal_or_incomplete_message() {
     let mut item = message(r#"{"kind":"leaf","reason":"单项检查"}"#);
     item["id"] = json!("m");

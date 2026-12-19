@@ -343,10 +343,13 @@ fn read_stream(response: impl std::io::Read) -> Result<String, TurnError> {
                 append(item, &mut done)?;
             }
             Some("response.completed") => {
-                // Missing pairs are ambiguous without an explicit final status.
-                // Never allow an unpaired draft to become an assignment.
+                // A full final envelope can supply a single message without
+                // its done event. Never use an earlier decision while a
+                // second message is unfinished, even with explicit status.
                 if !pending.is_empty()
-                    && (event["response"].get("status").is_none()
+                    && (pending.len() > 1
+                        || done.is_some()
+                        || event["response"].get("status").is_none()
                         || pending.values().any(|&draft| draft))
                 {
                     return Err(conflict());
