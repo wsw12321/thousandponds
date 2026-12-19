@@ -1,5 +1,5 @@
 import { Activity, ChevronRight } from 'lucide-react'
-import { codexNames, shortId, states, tools, type CodexProcess, type ID, type Snapshot, type Task } from './ipc'
+import { codexModes, codexNames, shortId, states, tools, type CodexProcess, type ID, type Snapshot, type Task } from './ipc'
 import { Empty, Jump } from './shared'
 import { useApp, type View } from './state'
 
@@ -84,10 +84,17 @@ export function taskScope(task: Task, compact = true) {
     : !compact && task.status === 'succeeded' ? '未授权项目，未读取本地文件' : '未授权项目'
 }
 
+function codexPolicy(task: Task) {
+  if (task.backend !== 'responses' || !task.codexMode) return null
+  if (task.codexMode === 'legacy') return '沿用旧版授权'
+  return `${codexModes[task.codexMode]} · ${task.assistantInteraction ? '允许助手进行交互' : '交互直接交给我'}`
+}
+
 export function TaskExecution({ task, compact = false }: { task: Task; compact?: boolean }) {
   const { snapshot } = useApp()
   const execution = runner(task, snapshot.codexProcesses)
-  return <small className="task-execution">{execution} · {taskScope(task, compact)}</small>
+  const policy = !compact && codexPolicy(task)
+  return <small className="task-execution">{execution} · {taskScope(task, compact)}{policy && ' · ' + policy}</small>
 }
 
 export function ProcessFacts({ p, task, showTask }: { p: CodexProcess; task?: Task; showTask: boolean }) {
@@ -96,6 +103,7 @@ export function ProcessFacts({ p, task, showTask }: { p: CodexProcess; task?: Ta
     <dl>
       <dt>进程号 PID</dt>
       <dd>{p.pid ?? '未取得'}</dd>
+      {task && codexPolicy(task) && <><dt>提交设置</dt><dd>{codexPolicy(task)}</dd></>}
       <dt>开始时间</dt>
       <dd>{preciseTime(p.startedAt)}</dd>
       <dt>结束时间</dt>

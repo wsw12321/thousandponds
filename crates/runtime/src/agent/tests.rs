@@ -175,6 +175,45 @@ fn run(
     run_with_binary(&pinned_binary(), store, lease, script)
 }
 
+// Inspect the real response independently of the request builder. A UI mode
+// or an audit row alone cannot establish an effective app-server permission.
+pub(super) fn assert_thread(job: &Job<'_>, thread: &Value) {
+    use thousandponds_core::CodexMode;
+
+    assert_eq!(thread["thread"]["cliVersion"], "0.178.0");
+    let work = PathBuf::from(thread["cwd"].as_str().unwrap());
+    assert!(work.ends_with("work") && work.is_absolute());
+    assert!(work.parent().unwrap().join("config").is_dir());
+    let writable = if job.lease.task.project {
+        let roots = job.projects.paths(job.store, job.lease).unwrap();
+        assert!(!roots.is_empty() && !roots.contains(&work));
+        assert_eq!(thread["runtimeWorkspaceRoots"], json!(roots));
+        roots
+    } else {
+        assert_eq!(thread["runtimeWorkspaceRoots"], json!([work]));
+        vec![]
+    };
+    let mode = job.lease.task.codex_mode;
+    let reviewer = match mode {
+        CodexMode::AutoReview => "auto_review",
+        CodexMode::Manual | CodexMode::FullAccess => "user",
+        CodexMode::Legacy => panic!("legacy task was upgraded"),
+    };
+    assert_eq!(thread["approvalsReviewer"], reviewer);
+    if mode == CodexMode::FullAccess {
+        assert!(job.lease.task.project);
+        assert_eq!(thread["approvalPolicy"], "never");
+        assert_eq!(thread["sandbox"], json!({"type":"dangerFullAccess"}));
+    } else {
+        assert_eq!(thread["approvalPolicy"], "on-request");
+        assert_eq!(
+            thread["sandbox"],
+            json!({"type":"workspaceWrite", "writableRoots":writable,
+                   "networkAccess":false, "excludeTmpdirEnvVar":true, "excludeSlashTmp":true})
+        );
+    }
+}
+
 fn pinned_binary() -> PathBuf {
     PathBuf::from(env::var_os("PONDS_CODEX_TEST_BINARY").expect("provide a pinned binary path"))
 }
@@ -598,6 +637,15 @@ fn loopback_desktop(dir: &Path, gateway: &Gateway) -> Desktop {
             input: &str,
         ) -> Result<String, TurnError> {
             crate::responses::coordinate_local(service, key, instructions, input, self.0)
+        }
+
+        fn task_guidance(
+            &self,
+            service: &thousandponds_core::Service,
+            key: &ApiKey,
+            input: &str,
+        ) -> Result<String, TurnError> {
+            crate::responses::task_guidance_local(service, key, input, self.0)
         }
 
         fn agent(&self, job: &Job<'_>) -> Result<Option<String>, TurnError> {

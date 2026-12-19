@@ -7,7 +7,7 @@ use std::{
     sync::{Mutex, mpsc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use thousandponds_core::{Lease, Store};
+use thousandponds_core::{CodexMode, Lease, Store};
 
 const TTL: Duration = Duration::from_secs(600);
 const EXPIRED: &str = "待办已失效或已处理，请查看最新任务记录。";
@@ -157,7 +157,8 @@ impl Inbox {
             || view["treeId"] != lease.tree_id()
             || view["rootId"] != task.root_id
             || view["sessionId"].as_str() != task.session_id.as_deref()
-            || !((view["kind"] == "question" && !task.autonomous)
+            || !((view["kind"] == "question"
+                && (!task.autonomous || task.codex_mode != CodexMode::Legacy))
                 || (view["kind"] == "project" && task.project))
         {
             return Err(invalid());

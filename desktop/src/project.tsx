@@ -1,7 +1,7 @@
 import { Clock3, ShieldCheck } from 'lucide-react'
 import { useState } from 'react'
 import {
-  agentEngine, shortId, type ActiveGrant, type ID, type ProjectApproval, type ReviewHistory, type Task,
+  agentEngine, codexModes, shortId, type ActiveGrant, type ID, type Project, type ProjectApproval, type ReviewHistory, type Task,
 } from './ipc'
 import { useApp, type Modal } from './state'
 
@@ -10,6 +10,9 @@ const visible = (text: string) => text.replace(
   /[\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/gu,
   (ch) => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'),
 )
+export const projectPaths = ({ paths }: Project) => paths.map((path, i) =>
+  (paths.length > 1 ? `@${i + 1}  ` : '') + visible(path)).join('\n')
+
 // SQLite review events identify their host-generated request by its UUID prefix.
 const reviewId = (id: ID) => '#' + id.slice(0, 8)
 const expiry = (ms: number) => new Date(ms).toLocaleTimeString('zh-CN', { hour12: false })
@@ -30,12 +33,17 @@ export function ProjectGrant({ modal }: { modal: Extract<Modal, { name: 'project
   const { snapshot, byId, who, busy, show, write } = useApp()
   const { project, command, then } = modal
   const [confirmed, confirm] = useState(false)
+  const [fullAccessConfirmed, confirmFullAccess] = useState(false)
   const [delegated, delegate] = useState(false)
   const [paths, setPaths] = useState('')
   const [allowed, setAllowed] = useState<string[]>([])
   const [duration, setDuration] = useState('10')
   const service = snapshot.services.find((s) => s.id === command.serviceId)
   const assistant = byId.get(command.assistantId)
+  const full = command.codexMode === 'full_access'
+  const manual = command.codexMode === 'manual'
+  const canDelegate = command.codexMode === 'auto_review' && project.paths.length === 1 &&
+    command.assistantInteraction && service?.allowDelegation
   if (!service?.configured || !assistant || assistant.deletedAt !== null || assistant.serviceId !== service.id) {
     return <p className="warning">助手或模型服务已变更，请关闭窗口后重新核对。</p>
   }
@@ -50,6 +58,7 @@ export function ProjectGrant({ modal }: { modal: Extract<Modal, { name: 'project
       ? '请检查相对路径。不能含有隐藏项、通配符、首尾空格或末尾斜杠。'
       : ''
   const preapproval = { writePaths, commands: allowed, minutes }
+  const blocked = busy || (delegated && (!canDelegate || !!invalid))
   function fillScope(all: boolean) {
     confirm(false)
     setPaths(all ? '.' : '')
@@ -59,33 +68,43 @@ export function ProjectGrant({ modal }: { modal: Extract<Modal, { name: 'project
     <>
       <h2 id="project-title">授权本次项目任务</h2>
       <dl>
-        <dt>项目目录</dt>
-        <dd><bdi>{visible(project.path)}</bdi></dd>
+        <dt>项目目录 · {project.paths.length}</dt>
+        <dd><bdi>{projectPaths(project)}</bdi></dd>
         <dt>执行助手</dt>
         <dd>{visible(who(assistant.id))} · {command.recursive ? '递归委派' : '普通任务'}</dd>
         <dt>当前来源</dt>
         <dd>{agentEngine(snapshot.codexSource)}（启动时按全局设置选择）</dd>
         <dt>模型服务</dt>
         <dd>{service.model}<br /><bdi>{service.url}</bdi></dd>
+        <dt>Codex 审批</dt>
+        <dd>{codexModes[command.codexMode]}{!full && ' · 工作区写入沙箱'}</dd>
         <dt>技术询问</dt>
-        <dd>{command.autonomous ? '完全自主模式 · 仍受操作授权限制' : '必要时由源泉向我提问'}</dd>
+        <dd>{!command.assistantInteraction ? '直接交给我' : command.autonomous
+          ? '完全自主模式 · 无法判断时交给我' : '允许助手进行交互，无法判断时交给我'}</dd>
       </dl>
       <p className="copy box project-prompt">{visible(command.prompt)}</p>
       <p>
         {command.recursive ? '仅叶子助手执行，上级拆分并汇总。' : ''}
-        本次任务{service.allowDelegation && '及其分派的子任务'}可读取此项目的代码，并将读取的内容发送给上述服务。
+        本次任务{service.allowDelegation && '及其分派的子任务'}可读取所选目录，并将目录名、文件名和读取的内容发送给上述服务。
         请仅选择可信且不含密钥或其他敏感信息的项目。
       </p>
-      <label>
-        写入与离线执行
-        <select
-          value={delegated ? 'delegated' : 'manual'} disabled={busy}
-          onChange={(e) => { confirm(false); delegate(e.target.value === 'delegated') }}
-        >
-          <option value="manual">每次由我批准</option>
-          <option value="delegated" disabled={!service.allowDelegation}>限时预授权上级审阅</option>
-        </select>
-      </label>
+      {canDelegate && (
+        <label>
+          写入与离线执行
+          <select
+            value={delegated ? 'delegated' : 'standard'} disabled={busy}
+            onChange={(e) => { confirm(false); delegate(e.target.value === 'delegated') }}
+          >
+            <option value="standard">允许项目内写入，离线命令逐项审批</option>
+            <option value="delegated">限时预授权上级审阅</option>
+          </select>
+        </label>
+      )}
+      {!delegated && (manual ? (
+        <p>每次写入和离线命令都由你审批。助手不能代批。</p>
+      ) : (
+        <p className="warning">授权后，助手可直接新建或覆盖上述所有目录中受支持的源文件。取消任务不会回滚写入。离线命令仍需你逐项批准。</p>
+      ))}
       {delegated && (
         <div className="box grant-scope" onChange={() => confirm(false)}>
           <p>仅本次任务树中的上级能按授权放行下级操作。根助手自己执行或没有上级审阅时，仍由你逐项批准。</p>
@@ -123,25 +142,32 @@ export function ProjectGrant({ modal }: { modal: Extract<Modal, { name: 'project
         </div>
       )}
       <small>
-        {!service.allowDelegation && '当前服务未授权分派，只能逐项审批。'}
-        {delegated && '仅所列操作可由上级按授权放行。可随时撤销，到期或撤销后恢复逐项审批。'}
+        {delegated && '仅所列操作可由上级按授权放行。其他操作、到期或撤销后的操作均由你逐项审批。'}
         追问需重新选择项目，退出应用后授权失效。
       </small>
       {navigator.userAgent.includes('Windows') && (
         <small className="caution">Windows 上的构建和测试仅支持具备 MXC 的 Windows 11。缺少该沙箱时不会执行命令。</small>
       )}
+      {full && (
+        <label className="check warning">
+          <input type="checkbox" checked={fullAccessConfirmed} disabled={busy} onChange={(e) => confirmFullAccess(e.target.checked)} />
+          我明确启用 Full Access，取消本次任务树的 Codex 文件和网络沙箱。千潭阁仍限制项目工具和操作授权，不允许越界、联网、安装或发布。
+        </label>
+      )}
       <label className="check">
-        <input type="checkbox" checked={confirmed} disabled={busy || (delegated && !!invalid)} onChange={(e) => confirm(e.target.checked)} />
+        <input type="checkbox" checked={confirmed} disabled={blocked} onChange={(e) => confirm(e.target.checked)} />
         我有权共享项目代码，同意本次授权{delegated && '及上述限时预授权'}
       </label>
       <footer>
         <button className="outline" onClick={() => show(null)}>取消</button>
         <button
-          className="primary" disabled={busy || !confirmed || (delegated && !!invalid)}
+          className="primary" disabled={blocked || !confirmed || (full && !fullAccessConfirmed)}
           onClick={() => {
             confirm(false)
+            confirmFullAccess(false)
             void write({
               ...command, projectId: project.id, projectAuthorized: true, ...(delegated && { preapproval }),
+              ...(full && fullAccessConfirmed && { fullAccessConfirmed: true as const }),
             }, '项目任务已提交', then)
           }}
         >
@@ -210,7 +236,7 @@ export function ProjectRequests() {
             <span className="cut" title={id && who(id)}>{id ? visible(who(id)) : '核对中'}</span>
             {pending.filter((item) => root(item) === id).map((approval) => {
               const task = tasks.get(approval.taskId)
-              const action = approval.kind === 'question' ? '技术询问' : visible(approval.action)
+              const action = visible(approval.action)
               return (
                 <button
                   key={approval.id} className="outline" aria-haspopup="dialog"
@@ -243,7 +269,7 @@ function ReviewChain({ item }: { item: ProjectApproval | ReviewHistory }) {
         <ol aria-label="逐级审阅">
           {item.reviews.map((step, i) => (
             <li key={i}>
-              <strong>{step.source === 'assistant' ? '上级建议' : '系统策略'}</strong>
+              <strong>{step.source === 'assistant' ? '助手建议' : '系统策略'}</strong>
               {step.assistantId && <small>{visible(who(step.assistantId))}</small>}
               <p>{visible(step.advice)}</p>
             </li>
@@ -293,15 +319,18 @@ function currentReview(approval: ProjectApproval, task: Task, tasks: Task[]) {
   return head.id === approval.treeId
 }
 
+const acceptsQuestions = (task: Task) => !task.autonomous || (!!task.codexMode && task.codexMode !== 'legacy')
+const answerLabel = (action: string) => action === 'Codex 询问' ? '答复 Codex 询问' : '答复技术询问'
+
 export function TaskQuestion({ task }: { task: Task }) {
   const { snapshot, show } = useApp()
-  if (task.status !== 'running' || task.autonomous) return null
+  if (task.status !== 'running' || !acceptsQuestions(task)) return null
   const approval = snapshot.projectApprovals?.find((a) =>
     a.kind === 'question' && a.taskId === task.id && currentReview(a, task, snapshot.tasks))
   if (!approval) return null
   return (
     <button className="text" aria-haspopup="dialog" onClick={() => show({ name: 'review', approval })}>
-      等待答复技术询问 · 查看问题
+      等待{answerLabel(approval.action)} · 查看问题
     </button>
   )
 }
@@ -316,7 +345,7 @@ export function ReviewProject({ approval }: { approval: ProjectApproval }) {
   const process = snapshot.codexProcesses.find((p) => p.taskId === taskId && p.endedAt === null)
   const grant = snapshot.preapprovals?.find((g) => g.treeId === treeId)
   const service = snapshot.services.find((s) => s.id === task?.serviceId)
-  if (!request || !task || task.status !== 'running' || (question ? task.autonomous : !task.project) ||
+  if (!request || !task || task.status !== 'running' || (question ? !acceptsQuestions(task) : !task.project) ||
     !currentReview(approval, task, snapshot.tasks) || JSON.stringify(request) !== JSON.stringify(approval)) {
     return <p className="warning">该操作已失效，请关闭窗口查看最新任务记录。</p>
   }
@@ -330,7 +359,7 @@ export function ReviewProject({ approval }: { approval: ProjectApproval }) {
   }
   return (
     <>
-      <h2 id="project-title">{question ? '答复技术询问' : '审批项目操作'}</h2>
+      <h2 id="project-title">{question ? answerLabel(action) : '审批项目操作'}</h2>
       <dl>
         <dt>汇总源泉</dt>
         <dd>{visible(who(task.rootId))}</dd>

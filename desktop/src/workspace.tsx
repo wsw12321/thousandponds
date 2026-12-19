@@ -14,10 +14,14 @@ import {
   Waves,
   X,
 } from 'lucide-react'
-import { type Assistant, type ID, type Project, type Task, agentEngine, clients, codexNames, shortId, unfinished } from './ipc'
+import {
+  type Assistant, type CodexMode, type ID, type Project, type Task,
+  agentEngine, clients, codexModes, codexNames, shortId, unfinished,
+} from './ipc'
 import { useApp } from './state'
 import { Avatar, Jump, PageTitle } from './shared'
 import { Conversation } from './conversation'
+import { projectPaths } from './project'
 
 export function Workspace({ assistant: a, selected }: { assistant: Assistant; selected?: ID | null }) {
   const { snapshot, active, go, show, who, serviceOf, busy, write, preferences, pickProject } = useApp()
@@ -31,8 +35,10 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
   const [draftService, setDraftService] = useState(a.serviceId)
   const [recursiveService, setRecursiveService] = useState<ID | null>(null)
   const [autonomousService, setAutonomousService] = useState<ID | null>(null)
-  const autonomous = !!service && service.id === autonomousService
-  const [project, selectProject] = useState<Project | null>(null)
+  const [assistantInteraction, setInteraction] = useState(true)
+  const [codexMode, setMode] = useState<CodexMode>('auto_review')
+  const autonomous = assistantInteraction && !!service && service.id === autonomousService
+  const [project, setProject] = useState<Project | null>(null)
   const [backend, choose] = useState<Task['backend']>('responses')
   const [model, setModel] = useState('')
   const [hasKey, setHasKey] = useState(false)
@@ -55,12 +61,20 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
   const memories = snapshot.memories.filter((m) => m.assistantId === a.id)
   const openService = () => show({ name: 'service', id: a.id })
 
+  function selectProject(next: Project | null) {
+    // Never carry Full Access to a different selection or the next task.
+    if (codexMode === 'full_access') setMode('auto_review')
+    setProject(next)
+  }
+
   function switchBackend(next: Task['backend']) {
     setHasKey(false)
     setModel('')
     setRecursiveService(null)
     setAutonomousService(null)
-    selectProject(null)
+    setProject(null)
+    setMode('auto_review')
+    setInteraction(true)
     choose(next)
   }
   function openSession(id: ID | null) {
@@ -80,9 +94,10 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
     if (!canSend) return
     const base = { assistantId: a.id, prompt: prompt.trim(), authorized: true } as const
     if (backend === 'responses') {
-      if (!service) return
+      if (!service || (!project && codexMode === 'full_access')) return
       const command = {
         op: 'submit', ...base, sessionId: session, serviceId: service.id,
+        codexMode, assistantInteraction,
         ...(recursive && { recursive }), ...(autonomous && { autonomous }),
       } as const
       const then = (id: ID | null) => {
@@ -210,8 +225,8 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                     ? '只处理本次文本。需要操作自己的项目时，请在终端打开原版 CLI。'
                     : service
                       ? project
-                        ? '发送时核对项目和模型服务。写入、构建和测试默认逐项审批。'
-                        : '查看目录、读取文件或修改代码前，请点「选择项目」，选取本机 Git 项目根目录并确认授权。'
+                        ? '发送前请核对全部目录、写入权限和模型服务。'
+                        : '若需读写本机文件，请点「选择项目」并授权一个或多个文件夹，无需 Git 仓库。'
                       : snapshot.cliTextSupported
                         ? '配置模型服务，或在下方选择单次文本任务。'
                         : '配置模型服务后可发送任务，也可为本次任务选择项目。'}
@@ -254,6 +269,36 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
             )}
             {!cli && !old && service?.configured && (
               <div className="autonomous-mode">
+                <select
+                  aria-label="Codex 审批模式"
+                  title="自动审核和手动审批使用工作区写入沙箱。Full Access 需先选择项目并单独确认。"
+                  disabled={busy} value={codexMode}
+                  onChange={(e) => setMode(e.target.value as CodexMode)}
+                >
+                  {Object.entries(codexModes).map(([id, name]) => (
+                    <option key={id} value={id} disabled={id === 'full_access' && !project}>{name}</option>
+                  ))}
+                </select>
+                <label className="check">
+                  <input
+                    type="checkbox" checked={assistantInteraction} disabled={busy}
+                    aria-describedby="interaction-note"
+                    onChange={(e) => {
+                      setInteraction(e.target.checked)
+                      setAutonomousService(null)
+                    }}
+                  />
+                  允许助手进行交互
+                </label>
+                <small id="interaction-note">
+                  {codexMode === 'full_access'
+                    ? '将取消 Codex 文件和网络沙箱。'
+                    : assistantInteraction ? '助手可答技术问题，不代你授权。' : '问题直接交给你，不改变审批模式。'}
+                </small>
+              </div>
+            )}
+            {!cli && !old && service?.configured && assistantInteraction && (
+              <div className="autonomous-mode">
                 <label className="check">
                   <input
                     type="checkbox"
@@ -265,9 +310,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                   完全自主模式
                 </label>
                 <small id="autonomous-note">
-                  {autonomous
-                    ? '本次任务及下级自行判断技术问题，无法安全决定时停止。操作仍按授权审批。'
-                    : '仅本次任务自行处理技术问题，不扩大操作权限。'}
+                  仅本次任务可让下级额外核对一次现有资料，仍有疑问时交给你。
                 </small>
               </div>
             )}
@@ -301,9 +344,16 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
             {!cli && !old && project && (
               <div className="project-path">
                 <FolderOpen size={15} />
-                <bdi className="grow">{project.path}</bdi>
+                <bdi className="grow">{projectPaths(project)}</bdi>
                 <button
-                  className="icon" aria-label="移除项目" title="改为无项目聊天"
+                  className="text project-pick" disabled={busy || project.paths.length >= 16}
+                  title="向本次项目添加其他目录，最多 16 个，不能重复或相互包含"
+                  onClick={() => void pickProject(selectProject, project.id)}
+                >
+                  <Plus size={15} />添加目录
+                </button>
+                <button
+                  className="icon" aria-label="移除项目" title="清空全部目录，改为无项目聊天"
                   disabled={busy} onClick={() => selectProject(null)}
                 >
                   <X size={15} />
@@ -369,7 +419,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
               {!cli && !old && service?.configured && (
                 <button
                   className="text project-pick" disabled={busy}
-                  title={project ? '为本次任务重新选择 Git 项目根目录' : '选择本机 Git 项目根目录，发送前确认授权。未选择时只聊天。'}
+                  title={project ? '重新选择全部目录' : '选择一个或多个本机文件夹，发送前确认授权。未选择时只聊天。'}
                   onClick={() => void pickProject(selectProject)}
                 >
                   <FolderOpen size={15} />

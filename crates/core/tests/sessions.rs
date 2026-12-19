@@ -1,5 +1,5 @@
 use rusqlite::Connection;
-use thousandponds_core::{CodexSource, Phase, Status, Store};
+use thousandponds_core::{CodexMode, CodexSource, Phase, Status, Store};
 
 fn legacy(path: &std::path::Path) -> Connection {
     let db = Connection::open(path).unwrap();
@@ -134,7 +134,7 @@ fn v2_tasks_and_sessions_migrate_without_project_access() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        4
+        5
     );
     let view = store.snapshot().unwrap();
     assert_eq!(view.tasks.len(), 3);
@@ -170,4 +170,39 @@ fn v3_upgrade_preserves_the_tree_and_defaults_to_owner_guidance() {
         .begin_review(&child, "question", "call", "question")
         .unwrap();
     store.finish_review(&child, "question", "已答复").unwrap();
+}
+
+#[test]
+fn v4_queue_and_interrupted_tree_keep_legacy_settings_after_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v4.db");
+    let db = legacy(&path);
+    db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    for migration in [
+        include_str!("../src/sessions_v2.sql"),
+        include_str!("../src/projects_v3.sql"),
+        include_str!("../src/reviews_v4.sql"),
+    ] {
+        db.execute_batch(migration).unwrap();
+    }
+    db.execute_batch(
+        "UPDATE tasks SET status='queued', result=NULL WHERE id='latest';
+         UPDATE tasks SET autonomous=1 WHERE tree_id='p';",
+    )
+    .unwrap();
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.recover().unwrap(), 0);
+    let queued = store.claim(1, 1).unwrap().unwrap();
+    assert_eq!(queued.task.id, "latest");
+    assert_eq!(queued.task.codex_mode, CodexMode::Legacy);
+    assert!(!queued.task.assistant_interaction && !queued.task.project);
+    store.finish(&queued, true, "答复").unwrap();
+    store.retry("c").unwrap();
+    for id in ["c", "p"] {
+        let job = store.claim(1, 1).unwrap().unwrap();
+        assert_eq!(job.task.id, id);
+        assert_eq!(job.task.codex_mode, CodexMode::Legacy);
+        assert!(job.task.autonomous && !job.task.assistant_interaction);
+        store.finish(&job, true, "完成").unwrap();
+    }
 }
