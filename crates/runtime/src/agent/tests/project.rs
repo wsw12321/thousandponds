@@ -488,6 +488,10 @@ fn verify_tree(source: &str) {
         assert_eq!(row["exitCode"], 0);
     }
     assert_eq!(c.main_js(), AFTER);
+    assert!(checks.is_empty());
+    eprintln!(
+        "Verified nested {source}: host main.js changed from 17 to 42, three leaf processes, zero coordinator processes"
+    );
 }
 
 #[test]
@@ -637,6 +641,7 @@ fn offline_builds_and_tests_or_explicit_sandbox_refusal() {
             c.finished(&id, "failed");
         }
         assert_eq!(c.main_js(), AFTER);
+        eprintln!("Verified ordinary bundled: host main.js changed from 17 to 42");
     }
 }
 

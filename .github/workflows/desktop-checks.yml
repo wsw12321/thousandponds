@@ -98,3 +98,45 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: desktop
         run: CHROMIUM_PATH="$(command -v google-chrome)" npm run test:ui
+
+  windows-mxc:
+    # The public Windows 11 runner executes the same pinned x64 binaries via
+    # Windows emulation. Server 2022 above covers the unsupported native host.
+    if: github.repository == 'wsw12321/thousandponds' && github.event.repository.private == false
+    runs-on: windows-11-vs2026-arm
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUSTUP_TOOLCHAIN: '1.100.1'
+      PONDS_CODEX_TEST_BINARY: ${{ github.workspace }}/desktop/src-tauri/codex-agent/codex.exe
+      PONDS_REQUIRE_PROJECT_COMMANDS: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.13.17'
+          architecture: x64
+      - name: Stage verified x64 Codex and system Python on disposable Windows 11
+        run: |
+          Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' |
+            Select-Object DisplayVersion, CurrentBuild, UBR
+          python -IB scripts/windows_cli_fixture.py --codex-only
+          if ($LASTEXITCODE -ne 0) { throw 'Codex distribution verification failed' }
+          $local = Join-Path $env:APPDATA 'npm/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe'
+          Copy-Item -LiteralPath $local -Destination $env:PONDS_CODEX_TEST_BINARY
+          $pin = (Get-Content -Raw scripts/codex.json | ConvertFrom-Json).platforms.'win32-x64'
+          if ((Get-FileHash $env:PONDS_CODEX_TEST_BINARY).Hash -ne $pin.sha256) { throw 'Incorrect Codex digest' }
+          $python = Join-Path $env:ProgramFiles 'Python313'
+          if (-not (Test-Path -LiteralPath $python)) {
+            Copy-Item -Recurse -LiteralPath $env:pythonLocation -Destination $python
+          }
+          & "$python/python.exe" -I --version
+      - name: Build the Windows x64 runtime test executable
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --target x86_64-pc-windows-msvc
+          cargo test --locked --target x86_64-pc-windows-msvc -p thousandponds-runtime --lib --no-run
+      - name: Require host edits, real MXC Python build and tests through ordinary and nested desktop IPC
+        run: |
+          cargo test --locked --target x86_64-pc-windows-msvc -p thousandponds-runtime --lib agent::tests::project:: -- --ignored --test-threads=1 --nocapture

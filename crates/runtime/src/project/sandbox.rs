@@ -210,6 +210,12 @@ enabled = false
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // Disposable integration runner only. The probe runs a fixed no-op,
+    // never user scripts or project commands, with no provider configuration.
+    #[cfg(all(test, windows))]
+    if args.is_none() && std::env::var("PONDS_REQUIRE_PROJECT_COMMANDS").as_deref() == Ok("1") {
+        cmd.stderr(Stdio::inherit());
+    }
     Ok(())
 }
 

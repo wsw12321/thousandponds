@@ -33,7 +33,8 @@ const KEY: &str = "fixture-credential-for-loopback-only";
 const MODEL: &str = "third-party/DeepSeek-V3.2";
 const PROMPT: &str = "安排下级协作并汇总";
 const RESULT: &str = "已完成分工和汇总";
-const DEADLINE: Duration = Duration::from_secs(15);
+// A cold Windows 11 runner may translate the pinned x64 binaries on first use.
+const DEADLINE: Duration = Duration::from_secs(if cfg!(windows) { 60 } else { 15 });
 
 fn prepare(protocol: Protocol, allow: bool) -> (tempfile::TempDir, Store, Lease) {
     prepare_model(protocol, allow, MODEL)
