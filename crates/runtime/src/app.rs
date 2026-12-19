@@ -29,6 +29,16 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(d).map(Some)
 }
 
+// A positional JSON array must never stand in for named permission fields.
+fn explicit_preapproval<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<crate::project::Preapproval>, D::Error> {
+    let obj = serde_json::Map::<String, Value>::deserialize(d)?;
+    serde_json::from_value(Value::Object(obj))
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
 #[derive(Deserialize)]
 #[serde(
     tag = "op",
@@ -103,7 +113,7 @@ enum Request {
         project_authorized: Option<bool>,
         #[serde(default)]
         autonomous: bool,
-        #[serde(default, deserialize_with = "present")]
+        #[serde(default, deserialize_with = "explicit_preapproval")]
         preapproval: Option<crate::project::Preapproval>,
         prompt: String,
     },
@@ -322,6 +332,11 @@ impl Desktop {
     pub fn select_project(&self, path: &Path) -> Result<Value, String> {
         let _active = self.worker.begin_mutation()?;
         self.worker.projects().select(path)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_fixture_server(&self, id: &str) {
+        self.worker.projects().inbox.stop_fixture(id);
     }
 
     pub fn shutdown(&self) {
@@ -622,6 +637,8 @@ mod tests {
             json!({"op":"review_project","id":"test","approved":true,"rootId":"fake"}),
             json!({"op":"submit","assistantId":"a","serviceId":"s","sessionId":null,
                 "prompt":"p","authorized":true,"preapproval":null}),
+            json!({"op":"submit","assistantId":"a","serviceId":"s","sessionId":null,
+                "prompt":"p","authorized":true,"preapproval":[["."],[],10]}),
             json!({"op":"submit","assistantId":"a","serviceId":"s","sessionId":null,
                 "prompt":"p","authorized":true,"autonomous":null}),
         ] {

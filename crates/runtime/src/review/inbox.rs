@@ -1,6 +1,6 @@
 //! Owner replies are addressed to a fresh host ID. The model's tool ID
 //! never indexes this map. Only a live waiter can receive a decision.
-use crate::{responses::TurnError, worker::Job};
+use crate::{agent::ServerProcess, responses::TurnError, worker::Job};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
@@ -44,6 +44,7 @@ impl Reply {
 
 struct Pending {
     view: Value,
+    server: ServerProcess,
     lease: Lease,
     reply: mpsc::Sender<Reply>,
     deadline: Instant,
@@ -51,6 +52,10 @@ struct Pending {
 }
 
 impl Pending {
+    fn active(&self) -> bool {
+        !self.expired() && self.server.running()
+    }
+
     // Wall clock accounts for suspend. A clock rollback cannot extend the TTL.
     fn expired(&self) -> bool {
         Instant::now() >= self.deadline || SystemTime::now() >= self.expires_at
@@ -64,6 +69,11 @@ pub(crate) struct Inbox {
 }
 
 impl Inbox {
+    #[cfg(test)]
+    pub(crate) fn stop_fixture(&self, id: &str) {
+        self.requests.lock().unwrap()[id].server.stop_fixture();
+    }
+
     pub(crate) fn prune(&self, store: &Store) {
         if let Ok(mut requests) = self.requests.lock() {
             requests.retain(|id, item| {
@@ -81,7 +91,11 @@ impl Inbox {
         let Ok(requests) = self.requests.lock() else {
             return json!([]);
         };
-        let mut items: Vec<_> = requests.values().map(|item| &item.view).collect();
+        let mut items: Vec<_> = requests
+            .values()
+            .filter(|item| item.active())
+            .map(|item| &item.view)
+            .collect();
         items.sort_by_key(|item| (item["expiresAt"].as_u64(), item["id"].as_str()));
         json!(items)
     }
@@ -119,18 +133,23 @@ impl Inbox {
             let _ = store.finish_review(&item.lease, id, TIMEOUT);
             return Err(EXPIRED.into());
         }
-        // The transaction revalidates the entire lease, root, mode, service
-        // and parent chain before consuming the unique open review.
-        store
-            .finish_review(&item.lease, id, outcome)
+        // Acquiring the database write lock can outlast the deadline. Check
+        // both the clock and the server inside the single-use audit update.
+        let accepted = store
+            .finish_review_if_current(&item.lease, id, outcome, || item.active())
             .map_err(|_| EXPIRED)?;
-        if item.expired() {
+        if !accepted {
             return Err(EXPIRED.into());
         }
         item.reply.send(reply).map_err(|_| EXPIRED.into())
     }
 
-    fn register(&self, lease: &Lease, view: &Value) -> Result<mpsc::Receiver<Reply>, TurnError> {
+    fn register(
+        &self,
+        lease: &Lease,
+        view: &Value,
+        server: ServerProcess,
+    ) -> Result<mpsc::Receiver<Reply>, TurnError> {
         let invalid = || TurnError::Failed(EXPIRED.into());
         let id = view["id"].as_str().ok_or_else(invalid)?;
         let task = &lease.task;
@@ -158,6 +177,7 @@ impl Inbox {
         );
         slot.insert(Pending {
             view,
+            server,
             lease: lease.clone(),
             reply,
             deadline: Instant::now() + TTL,
@@ -171,7 +191,7 @@ impl Inbox {
             .as_str()
             .ok_or_else(|| TurnError::Failed(EXPIRED.into()))?;
         job.check()?;
-        let rx = self.register(job.lease, view)?;
+        let rx = self.register(job.lease, view, job.server.clone())?;
         let result = loop {
             if let Err(e) = job.check() {
                 break Err(e);
@@ -187,7 +207,7 @@ impl Inbox {
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    break Err(TurnError::Failed(EXPIRED.into()));
+                    break job.check().and(Err(TurnError::Failed(EXPIRED.into())));
                 }
             }
         };
@@ -249,7 +269,7 @@ mod tests {
     fn expired_approval_is_never_delivered_or_replayed() {
         let (_dir, store, lease, view) = request("project");
         let inbox = Inbox::default();
-        let rx = inbox.register(&lease, &view).unwrap();
+        let rx = inbox.register(&lease, &view, Default::default()).unwrap();
         assert!(inbox.pending(&store)[0]["expiresAt"].is_u64());
         inbox
             .requests
@@ -288,12 +308,16 @@ mod tests {
         for field in ["taskId", "sessionId", "treeId", "rootId"] {
             let mut forged = view.clone();
             forged[field] = json!("other");
-            assert!(inbox.register(&lease, &forged).is_err());
+            assert!(inbox.register(&lease, &forged, Default::default()).is_err());
         }
         let mut automatic = lease.clone();
         automatic.task.autonomous = true;
-        assert!(inbox.register(&automatic, &view).is_err());
-        let rx = inbox.register(&lease, &view).unwrap();
+        assert!(
+            inbox
+                .register(&automatic, &view, Default::default())
+                .is_err()
+        );
+        let rx = inbox.register(&lease, &view, Default::default()).unwrap();
         assert!(
             inbox
                 .reply(&store, "request", Reply::Project(true))
@@ -324,7 +348,7 @@ mod tests {
     fn cancellation_invalidates_even_an_already_displayed_owner_request() {
         let (_dir, store, lease, view) = request("question");
         let inbox = Inbox::default();
-        let rx = inbox.register(&lease, &view).unwrap();
+        let rx = inbox.register(&lease, &view, Default::default()).unwrap();
         store.cancel(lease.tree_id()).unwrap();
         assert!(
             inbox

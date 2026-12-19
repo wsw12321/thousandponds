@@ -161,7 +161,7 @@ impl Projects {
         Ok(match &grant.policy {
             Some(p) if p.matches(op) => (
                 true,
-                "申请时在用户预授权范围内。如上级未核准，仍需用户单次批准。",
+                "执行助手不能自行放行。申请在用户预授权内，须经有权上级审阅，否则仍需用户单次批准。",
             ),
             Some(_) => (false, "超出用户预授权范围，需用户单次批准。"),
             None => (false, "无有效预授权，需用户逐项批准。"),
@@ -175,8 +175,10 @@ pub(super) struct Permit<'a>(Option<Operation<'a>>);
 
 impl Permit<'_> {
     pub(super) fn valid(&self, job: &Job<'_>) -> bool {
-        self.0
-            .is_none_or(|op| matches!(job.projects.scope(job.lease.tree_id(), op), Ok((true, _))))
+        job.server.running()
+            && self.0.is_none_or(|op| {
+                matches!(job.projects.scope(job.lease.tree_id(), op), Ok((true, _)))
+            })
     }
 
     pub(super) fn check(&self, job: &Job<'_>) -> Result<()> {

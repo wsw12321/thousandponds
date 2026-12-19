@@ -786,3 +786,19 @@ class TestProject(unittest.TestCase):
     assert!(!c.root.join("test-finished.txt").exists());
     assert_eq!(c.main_js(), BEFORE);
 }
+
+#[test]
+#[ignore = "requires the packaged Codex executable"]
+fn losing_the_waiting_app_server_invalidates_an_edit() {
+    let c = Case::new();
+    let id = c.submit(CHANGE, false);
+    let (socket, _) = c.next();
+    let row = c.pending_write(&id, socket);
+    // Terminate only this fixture's child, through its owned OS handle.
+    c.app.stop_fixture_server(row["id"].as_str().unwrap());
+    c.wait(|v| v["projectApprovals"] == json!([]));
+    assert_eq!(c.app.dispatch(review(&row, true))["ok"], false);
+    let view = c.finished(&id, "interrupted");
+    assert_eq!(c.main_js(), BEFORE);
+    assert_eq!(project_events(&view, &id).count(), 0);
+}

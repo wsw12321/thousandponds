@@ -7,7 +7,13 @@ use crate::{
     worker::Job,
 };
 use serde_json::{Value, json};
-use std::{path::Path, process::Stdio, sync::mpsc, thread, time::Duration};
+use std::{
+    path::Path,
+    process::Stdio,
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::Duration,
+};
 use thousandponds_core::{Backend, CodexSource, MAX_RESULT, MAX_ROUNDS, Protocol, Step};
 use tokio::{
     net::TcpListener,
@@ -21,6 +27,32 @@ mod relay;
 mod rpc;
 #[cfg(test)]
 mod tests;
+
+// Keep the actual child handle available to the synchronous review worker
+// and owner IPC while the async RPC loop is waiting. A PID alone can be reused.
+// The offline test fixture never attaches a child.
+#[derive(Clone, Default)]
+pub(crate) struct ServerProcess(Arc<Mutex<Option<tokio::process::Child>>>);
+
+impl ServerProcess {
+    pub(crate) fn running(&self) -> bool {
+        self.0.lock().is_ok_and(|mut slot| {
+            slot.as_mut()
+                .is_none_or(|child| matches!(child.try_wait(), Ok(None)))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_fixture(&self) {
+        self.0
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .start_kill()
+            .unwrap();
+    }
+}
 
 type Result<T> = std::result::Result<T, TurnError>;
 type Exchange = [Value; 2];
@@ -337,6 +369,7 @@ async fn launch(
         .map_err(|_| TurnError::Failed("Codex 进程启动失败，请检查安装和执行权限".into()))?;
     job.attempt.spawned(child.id());
     let mut rpc = rpc::Session::attach(&mut child)?;
+    *job.server.0.lock().map_err(|_| stopped())? = Some(child);
     let cancelled = async {
         loop {
             sleep(Duration::from_millis(150)).await;
@@ -360,6 +393,13 @@ async fn launch(
     }
     drop(rpc);
     drop(relay);
+    let mut child = job
+        .server
+        .0
+        .lock()
+        .map_err(|_| stopped())?
+        .take()
+        .ok_or_else(stopped)?;
     let exited = match timeout(Duration::from_secs(2), child.wait()).await {
         Ok(Ok(status)) => {
             job.attempt.exited(status.code());

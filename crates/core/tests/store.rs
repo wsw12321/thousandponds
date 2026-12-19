@@ -985,6 +985,53 @@ fn review_has_one_winner_and_cannot_be_replayed_on_a_new_lease() {
 }
 
 #[test]
+fn stale_owner_reply_is_checked_under_the_audit_write_lock_and_consumed_once() {
+    let (dir, db, owner) = fixture();
+    db.submit(&owner, None, "核对").unwrap();
+    let lease = claim(&db);
+    db.begin_review(&lease, "delayed", "call", "question")
+        .unwrap();
+    let probe = rusqlite::Connection::open(dir.path().join("store.db")).unwrap();
+    probe.busy_timeout(std::time::Duration::ZERO).unwrap();
+    probe.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").unwrap();
+    let accepted = db
+        .finish_review_if_current(&lease, "delayed", "用户已答复", || {
+            // No sleeps or scheduling races. This second connection can prove
+            // the expiry check happens while the first owns the write lock.
+            let err = probe.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+            assert_eq!(
+                err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            false
+        })
+        .unwrap();
+    assert!(!accepted);
+    assert!(db.finish_review(&lease, "delayed", "用户已答复").is_err());
+    assert!(
+        db.begin_review(&lease, "replay", "call", "question")
+            .is_err()
+    );
+    let outcome: String = probe
+        .query_row(
+            "SELECT outcome FROM reviews WHERE id='delayed' AND closed_at IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(outcome.contains("未送达"));
+    let events = db.snapshot().unwrap().events;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.detail.contains(&outcome))
+            .count(),
+        1
+    );
+    assert!(!events.iter().any(|e| e.detail.contains("用户已答复")));
+}
+
+#[test]
 fn reviews_and_durable_actions_share_ids_and_budget_across_retries() {
     let (_dir, db, owner) = fixture();
     let task = db.submit(&owner, None, "核对").unwrap();

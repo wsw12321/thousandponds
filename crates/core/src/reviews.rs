@@ -181,17 +181,37 @@ impl Store {
 
     /// Only the winner of this transaction can continue the live request.
     pub fn finish_review(&self, lease: &Lease, id: &str, outcome: &str) -> Result<()> {
+        self.finish_review_if_current(lease, id, outcome, || true)
+            .map(|_| ())
+    }
+
+    /// Evaluate host liveness after acquiring SQLite's write lock. A reply
+    /// that expired while waiting is consumed with a failure audit only.
+    pub fn finish_review_if_current(
+        &self,
+        lease: &Lease,
+        id: &str,
+        outcome: &str,
+        current: impl FnOnce() -> bool,
+    ) -> Result<bool> {
         valid_detail(outcome)?;
         self.write(|db| {
             route(db, lease)?;
             let task = &lease.task.id;
+            let accepted = current();
+            let outcome = if accepted {
+                outcome
+            } else {
+                "待办已超时或 Codex 已退出，答复未送达"
+            };
             let changed = db.execute(
                 "UPDATE reviews SET outcome=?1,closed_at=?2
                  WHERE id=?3 AND task_id=?4 AND closed_at IS NULL",
                 params![outcome, now(), id, task],
             )?;
             require(changed == 1, INVALID)?;
-            audit(db, task, id, outcome)
+            audit(db, task, id, outcome)?;
+            Ok(accepted)
         })
     }
 
