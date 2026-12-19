@@ -153,7 +153,7 @@ pub(super) async fn drive(job: &Job<'_>, rpc: &mut rpc::Session) -> Result<Optio
                 }
                 return Ok(Some(text));
             }
-            rpc::Event::Call { id, params } => {
+            rpc::Event::Call { params } => {
                 let turn = responses::native_call(
                     params["tool"].as_str().ok_or_else(invalid)?,
                     params["callId"].as_str().ok_or_else(invalid)?,
@@ -174,12 +174,12 @@ pub(super) async fn drive(job: &Job<'_>, rpc: &mut rpc::Session) -> Result<Optio
                         }
                         (call_id, None)
                     }
-                    Turn::Project {
+                    Turn::Transient {
                         name,
                         call_id,
                         arguments,
                     } => {
-                        let pair = super::project_exchange(job, &name, &call_id, &arguments)?;
+                        let pair = super::transient_exchange(job, &name, &call_id, &arguments)?;
                         (call_id, Some(pair))
                     }
                     _ => return Err(invalid()),
@@ -202,7 +202,7 @@ pub(super) async fn drive(job: &Job<'_>, rpc: &mut rpc::Session) -> Result<Optio
                     .and_then(|item| item["output"].as_str())
                     .ok_or_else(invalid)?;
                 job.check()?;
-                rpc.respond(id, result).await?;
+                rpc.respond(&call_id, result).await?;
                 history = updated;
             }
         }

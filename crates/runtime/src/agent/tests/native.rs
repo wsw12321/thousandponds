@@ -24,6 +24,7 @@ pub(super) fn assert_request(request: &Value) {
     assert!(input.iter().all(|item| item["type"] != "additional_tools"));
     assert!(request["reasoning"]["summary"].is_null());
     assert!(has_tool(request, "search_memory"));
+    assert!(has_tool(request, "ask_guidance"));
     assert!(
         request["tools"]
             .as_array()
