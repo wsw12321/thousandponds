@@ -1199,3 +1199,34 @@ test('助手资料在窄窗仍可展开，滚动回最新和调整宽度不会�
   await expect(history.getByText('查看任务记录')).toBeInViewport({ ratio: 1 })
   await expect(draft).toHaveValue('继续阅读')
 })
+
+test('任务和记忆可重置筛选，切换到关联任务时自动定位列表的当前行', async ({ page }) => {
+  await page.setViewportSize({ width: 880, height: 620 })
+  const snapshot = sample()
+  for (let i = 0; i < 25; i++) {
+    snapshot.tasks.push({
+      id: 'task-' + i, rootId: 'assistant', assistantId: 'assistant', initiatorId: null, parentId: null,
+      sessionId: null, serviceId: 'v1', backend: 'responses', prompt: '简报 ' + i, status: 'succeeded',
+      result: '整理完毕', createdAt: i, updatedAt: i,
+    })
+  }
+  snapshot.memories.push({
+    id: 'memory', assistantId: 'assistant', taskId: 'task-0', body: '保留简报', state: 'retained',
+    createdAt: 0, confirmedAt: 0,
+  })
+  await connect(page, async () => ({ ok: true, snapshot }))
+  const reset = page.getByRole('button', { name: '重置筛选' })
+  await page.getByRole('navigation').getByText('记忆库').click()
+  await page.getByLabel('搜索记忆内容').fill('不匹配')
+  await expect(page.getByText('没有符合条件的记忆。')).toBeVisible()
+  await reset.click()
+  await page.getByRole('button', { name: /来源任务/ }).click()
+  const current = page.locator('.task-list [aria-pressed=true]')
+  await expect(current).toContainText('简报 0')
+  await expect(current).toBeInViewport({ ratio: 0.99 })
+  await choose(combo(page, '按状态筛选'), '失败')
+  await expect(page.getByText('没有符合条件的任务。')).toBeVisible()
+  await reset.click()
+  await expect(current).toBeInViewport({ ratio: 0.99 })
+  await expect(page.locator('.task-info').getByText('整理完毕')).toBeInViewport({ ratio: 1 })
+})

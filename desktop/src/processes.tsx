@@ -53,8 +53,8 @@ export function ProcessLink({ p }: { p: CodexProcess }) {
         onClick={() => go({ name: 'process', id: p.id, taskId: p.taskId, startedAt: p.startedAt })}
       >
         <Activity size={15} />
-        <span>
-          <span>Codex 进程 #{p.id}</span>
+        <span className="grow">
+          <span className="cut">Codex 进程 #{p.id}</span>
           <small>{p.source === 'bundled' ? '内置' : '本机'} <ProcessBadge p={p} /></small>
         </span>
       </button>
@@ -116,7 +116,7 @@ export function ProcessFacts({ p, task, showTask }: { p: CodexProcess; task?: Ta
 }
 
 export function CodexProcesses({ taskId }: { taskId?: ID }) {
-  const { snapshot, who } = useApp()
+  const { snapshot, who, go } = useApp()
   const rows = snapshot.codexProcesses.filter((p) => !taskId || p.taskId === taskId)
   if (taskId && !rows.length) return null
   const tasks = new Map(snapshot.tasks.map((t) => [t.id, t]))
@@ -130,7 +130,11 @@ export function CodexProcesses({ taskId }: { taskId?: ID }) {
           <p>仅显示助手的 Codex 进程。{retention}</p>
         </>
       )}
-      {!rows.length ? <Empty text="暂无进程。发送助手任务后，可在这里查看进度。" /> : (
+      {!rows.length ? (
+        <Empty text="暂无进程。发送助手任务后，可在这里查看进度。">
+          <Jump onClick={() => go({ name: 'tasks' })}>查看任务记录</Jump>
+        </Empty>
+      ) : (
         <div className="process-list">
           {rows.map((p) => {
             const task = tasks.get(p.taskId)
