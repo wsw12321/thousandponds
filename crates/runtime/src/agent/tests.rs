@@ -207,6 +207,7 @@ fn run_with_binary(
                 stopping: &AtomicBool::new(false),
                 live: &gateway.live,
                 projects: &crate::project::Projects::default(),
+                runtime: None,
                 binary: std::sync::OnceLock::new(),
             };
             run_local(binary, &job, gateway.listener.local_addr().unwrap())

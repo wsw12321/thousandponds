@@ -1,7 +1,10 @@
 //! Use the same verified Codex as the current app-server. Build scripts run
 //! only under its named offline sandbox, in a fresh, filtered copy. There is
 //! no path from command output or generated files back to the original tree.
-use super::{Job, Result, Root, TurnError};
+use super::{
+    Job, Result, Root, TurnError,
+    policy::{Operation, Permit},
+};
 use crate::{cli, interactive};
 use serde_json::json;
 use std::{
@@ -30,7 +33,7 @@ fn unavailable() -> TurnError {
 
 // Never split a model string into arguments, even after approval. The first
 // argument always identifies a tool from our sanitized system path.
-fn command(id: &str) -> Result<&'static [&'static str]> {
+pub(super) fn command(id: &str) -> Result<&'static [&'static str]> {
     match id {
         "node_build" => Ok(&["node", "--check", "main.js"]),
         "node_test" => Ok(&["node", "--test"]),
@@ -243,10 +246,10 @@ impl Build {
         }
     }
 
-    fn wait(&mut self, job: &Job<'_>) -> Result<i32> {
+    fn wait(&mut self, job: &Job<'_>, permit: &Permit<'_>) -> Result<i32> {
         let start = Instant::now();
         loop {
-            job.check()?;
+            permit.check(job)?;
             if let Some(status) = self.child.try_wait().map_err(|_| unavailable())? {
                 #[cfg(windows)]
                 self.job.finish().map_err(|_| unavailable())?;
@@ -281,7 +284,7 @@ impl Drop for Build {
     }
 }
 
-pub(super) fn run(job: &Job<'_>, root: &Root, id: &str) -> Result<String> {
+pub(super) fn run(job: &Job<'_>, root: &Root, call_id: &str, id: &str) -> Result<String> {
     let args = command(id)?;
     let label = args.join(" ");
     let binary = job.binary.get().ok_or_else(unavailable)?;
@@ -300,7 +303,14 @@ pub(super) fn run(job: &Job<'_>, root: &Root, id: &str) -> Result<String> {
     let detail = format!(
         "在离线 Codex 沙箱中执行 {label}。源文件副本共 {files} 个文件，可能运行项目脚本。副本仅含支持的源码和清单，省略隐藏文件、敏感文件和依赖目录。不会回写构建产物。退出码不代表覆盖了所有测试。"
     );
-    job.projects.confirm(job, root, &label, &detail, None)?;
+    let permit = job.confirm_operation(
+        call_id,
+        Operation::Command(id),
+        json!({
+            "taskId":job.lease.task.id, "path":root.path(), "action":label, "detail":detail,
+            "risk":"构建和测试可能执行项目脚本。仅限隔离副本，禁止联网和安装依赖。"
+        }),
+    )?;
     job.record_project(&format!("请求运行 {label}"))?;
     let unchanged = || {
         if root.fingerprint().map_err(TurnError::Failed)? != fingerprint {
@@ -308,7 +318,7 @@ pub(super) fn run(job: &Job<'_>, root: &Root, id: &str) -> Result<String> {
                 "源文件已变更，沙箱副本已失效。请检查最新文件后重新运行。".into(),
             ));
         }
-        job.check()
+        permit.check(job)
     };
     prepare(&mut probe, binary, profile.path(), None)?;
     // Both local and bundled paths already passed their source-specific
@@ -319,7 +329,7 @@ pub(super) fn run(job: &Job<'_>, root: &Root, id: &str) -> Result<String> {
         unchanged()?;
         Build::spawn(&mut probe)?
     };
-    if check.wait(job)? != 0 {
+    if check.wait(job, &permit)? != 0 {
         return Err(unavailable());
     }
     drop(check);
@@ -333,7 +343,7 @@ pub(super) fn run(job: &Job<'_>, root: &Root, id: &str) -> Result<String> {
     };
     let started = Instant::now();
     job.record_project(&format!("Codex 沙箱 · {label} · PID {}", build.child.id()))?;
-    let code = build.wait(job)?;
+    let code = build.wait(job, &permit)?;
     drop(build);
     profile
         .close()

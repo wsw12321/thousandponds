@@ -358,6 +358,7 @@ impl State {
             stopping: &self.stopping,
             live: &self.live,
             projects: &self.projects,
+            runtime: Some(self.runtime.as_ref()),
             binary: std::sync::OnceLock::new(),
         };
         let result = self.runtime.agent(&job).and_then(|reply| {
@@ -386,6 +387,7 @@ pub struct Job<'a> {
     pub(crate) stopping: &'a AtomicBool,
     pub(crate) live: &'a Live,
     pub(crate) projects: &'a Projects,
+    pub(crate) runtime: Option<&'a dyn Runtime>,
     pub(crate) binary: std::sync::OnceLock<PathBuf>,
 }
 
