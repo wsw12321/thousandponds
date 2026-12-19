@@ -895,3 +895,81 @@ fn coordinator_rejects_even_well_formed_tool_calls_and_requires_authorization() 
     assert!(coordinate_local(&denied, &key(), "分派", "检查", addr).is_err());
     assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
 }
+
+fn responses_coordinator(mime: &str, body: &str) -> Result<String, TurnError> {
+    let svc = Service {
+        url: "https://api.example.invalid/v1".into(),
+        ..service()
+    };
+    let (addr, server) = gateway_reply(Protocol::Openai, "200 OK", mime, body);
+    let result = coordinate_local(&svc, &key(), "分派", "检查", addr);
+    let request = server.join().unwrap();
+    assert_eq!(request["stream"], true);
+    assert!(request.get("tools").is_none());
+    result
+}
+
+fn responses_stream(events: &[Value]) -> Result<String, TurnError> {
+    let wire = events
+        .iter()
+        .map(|e| format!("data: {e}\n\n"))
+        .collect::<String>();
+    responses_coordinator("text/event-stream; charset=utf-8", &wire)
+}
+
+#[test]
+fn coordinator_accepts_codex_terminal_event_with_only_an_id_after_a_final_item() {
+    let plan = r#"{"kind":"leaf","reason":"独立检查"}"#;
+    let item = json!({"type":"message","role":"assistant",
+        "content":[{"type":"output_text","text":plan}]});
+    let done = json!({"type":"response.output_item.done","item":item});
+    let start = json!({"type":"response.created","response":{"id":"resp1","status":"in_progress"}});
+    for response in [
+        json!({"id":"resp1"}),
+        json!({"id":"resp1","output":[]}),
+        json!({"id":"resp1","output":[item]}),
+        json!({"status":"completed","output":[]}),
+    ] {
+        let end = json!({"type":"response.completed","response":response});
+        assert_eq!(
+            responses_stream(&[start.clone(), done.clone(), end]),
+            Ok(plan.into())
+        );
+    }
+}
+
+#[test]
+fn coordinator_still_requires_unambiguous_finality_even_after_an_item() {
+    let item = message("已完成");
+    let done = json!({"type":"response.output_item.done","item":item});
+    let start = json!({"type":"response.created","response":{"id":"resp1"}});
+    for response in [
+        json!({}),
+        json!(null),
+        json!({"id":" "}),
+        json!({"id":"resp2"}),
+        json!({"id":"resp1","status":null}),
+        json!({"id":"resp1","status":"failed"}),
+        json!({"id":"resp1","status":"in_progress"}),
+        json!({"id":"resp1","end_turn":false}),
+        json!({"id":"resp1","error":{"message":KEY}}),
+        json!({"id":"resp1","incomplete_details":{"reason":"content_filter"}}),
+        json!({"id":"resp1","output":[message("改写")]}),
+        json!({"id":"resp1","output":[{"type":"function_call"}]}),
+    ] {
+        let end = json!({"type":"response.completed","response":response});
+        assert!(responses_stream(&[start.clone(), done.clone(), end]).is_err());
+    }
+    let minimal = json!({"type":"response.completed","response":{"id":"resp1"}});
+    for event in [
+        json!({"type":"response.output_text.delta","delta":"已完成"}),
+        json!({"type":"response.output_text.done","text":"已完成"}),
+        json!({"type":"response.content_part.done","part":item["content"][0]}),
+        json!({"type":"response.output_item.done","item":{"type":"reasoning"}}),
+    ] {
+        assert!(responses_stream(&[event, minimal.clone()]).is_err());
+    }
+    let json = json!({"id":"resp1","output":[item]});
+    assert!(responses_coordinator("application/json", &json.to_string()).is_err());
+    assert!(responses_stream(&[done]).is_err());
+}
