@@ -35,11 +35,15 @@
 | OpenAI Chat Completions | 千潭阁转换为 `/chat/completions`，使用 Bearer 认证 | 支持流式响应或同次请求返回完整 JSON |
 | Claude Messages | 千潭阁转换为 `/messages`，使用 `x-api-key` | 支持流式响应或同次请求返回完整 JSON |
 
-**Responses 需要原生 SSE 事件流**。调试自建网关时，请检查响应头 `Content-Type: text/event-stream` 和下面几类事件。
+**普通任务和递归叶子的 Responses 直连需要原生 SSE 事件流**。调试自建网关时，请检查响应头 `Content-Type: text/event-stream` 和下面几类事件。
 
 - `response.output_text.delta` 传输文字增量，`response.output_item.done` 交付完整文本或函数调用。
 - `response.completed` 标记整轮结束。收到完整输出项后，最终事件的 `response.output` 字段可以缺失、为空或内容不同。千潭阁依据 Codex 报告的 `agentMessage` 和成功的 `turn/completed` 确认最终文本。
 - 只返回普通 JSON 不支持直连。若传完文字后直接断开，或只用 `[DONE]` 结尾，任务可能显示「已中断」。若服务仅支持 Chat Completions，请在供应商设置中选择该协议。
+
+**如果普通会话成功，递归会话停在「评估拆分」**，请先核对两个会话绑定的协议和模型，再查看任务详情。使用 OpenAI Responses 时，后台会区分没有最终正文、拒答或过滤、输出截断和前后结果不一致。仅有思考过程或文本片段不能触发执行。排查时只需提供协议、阶段和应用显示的错误提示，请勿发送密钥、服务地址或原始响应。
+
+拆分与汇总的 Responses 流已经通过 `response.output_item.done` 给出完整助手正文时，后台兼容 [Codex 0.178.0 的精简结束事件](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/codex-api/src/sse/responses.rs#L851-L883)，即 `response.completed` 中的 `response` 只有 ID。单独的 `[DONE]` 不能确认完成。非流式 JSON 仍需明确返回 `status: "completed"`。拆分判断还须符合规定的 JSON 结构，失败后不会自动改由叶子执行。
 
 管理和分派任务需要模型支持函数调用。对要求在工具回合回传明文 `reasoning_content` 的 Chat Completions 服务，请使用非思考模式或兼容模型。千潭阁的协议转换不会保存或回传明文推理。
 

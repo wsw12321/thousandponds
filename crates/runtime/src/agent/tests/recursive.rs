@@ -101,13 +101,27 @@ fn verify_recursive_desktop(source: &str) {
                 assert!(!plans.contains(prompt) && joins.remove(prompt));
                 assert!(!data.to_string().contains(FOLLOW));
                 assert!(!data.to_string().contains(PRIVATE));
-                native::text(socket, summarize(prompt, children));
+                native::split_text(
+                    socket,
+                    super::MODEL,
+                    summarize(prompt, children),
+                    "",
+                    || {},
+                    super::End::IdOnly,
+                );
             } else {
                 assert!(plans.remove(prompt), "unexpected plan for {prompt}");
                 if prompt == FOLLOW {
                     assert_eq!(task(&snapshot(), PAGES)["status"], "succeeded");
                 }
-                native::text(socket, &plan(prompt).to_string());
+                native::split_text(
+                    socket,
+                    super::MODEL,
+                    &plan(prompt).to_string(),
+                    "",
+                    || {},
+                    super::End::IdOnly,
+                );
             }
             continue;
         }
@@ -254,5 +268,132 @@ fn cancelling_parallel_planners_blocks_late_execution_and_new_assignments() {
     assert_eq!(
         gateway.listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
+    );
+}
+
+// Exercise the same owner request as the conversation composer. A successful
+// HTTP status is not a planning decision, even if a complete-looking item
+// arrives before a refusal, truncation or conflicting final envelope.
+fn failed_planning_stream(events: &[Value], diagnostic: &str) {
+    use std::io::{ErrorKind, Write};
+
+    let (_dir, desktop, gateway, assistant, service) = desktop_fixture();
+    let submitted = send(
+        &desktop,
+        json!({"op":"submit","assistantId":assistant["id"],"sessionId":null,
+            "serviceId":service,"prompt":PROMPT,"authorized":true,"recursive":true}),
+    );
+    let (mut socket, request) = gateway.receive("/custom/v1");
+    assert_eq!(coordination_input(&request)["prompt"], PROMPT);
+    let mut response = String::from(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+    );
+    for event in events {
+        let kind = event["type"].as_str().unwrap();
+        response.push_str(&format!("event: {kind}\ndata: {event}\n\n"));
+    }
+    socket.write_all(response.as_bytes()).unwrap();
+    drop(socket);
+
+    let start = Instant::now();
+    loop {
+        assert_eq!(
+            gateway.listener.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        let view = send(&desktop, json!({"op":"snapshot"}))["snapshot"].take();
+        let visible = view.to_string();
+        for private in [PRIVATE, CHECK, LAYOUT] {
+            assert!(!visible.contains(private), "provider text leaked");
+        }
+        assert_eq!(view["codexProcesses"], json!([]));
+        for field in ["assistants", "sessions", "tasks"] {
+            assert_eq!(view[field].as_array().unwrap().len(), 1, "{field}");
+        }
+        let root = &view["tasks"][0];
+        assert_eq!(root["id"], submitted["id"]);
+        assert_eq!(root["phase"], "planning");
+        if root["status"] != "running" {
+            assert_eq!(root["status"], "failed");
+            let events = view["events"].as_array().unwrap();
+            assert_eq!(events.iter().filter(|e| e["kind"] == "model").count(), 1);
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| e["kind"] == "cli" || e["kind"] == "tool")
+            );
+            let message = root["result"].as_str().unwrap();
+            assert!(!message.contains(PROMPT));
+            assert!(
+                message.contains(diagnostic),
+                "expected {diagnostic}, got {message}"
+            );
+            break;
+        }
+        assert!(start.elapsed() < DEADLINE, "planner did not terminate");
+        thread::sleep(Duration::from_millis(20));
+    }
+    desktop.shutdown();
+    assert_eq!(
+        gateway.listener.accept().unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+}
+
+fn planning_message(decision: Value) -> Value {
+    json!({"type":"message","role":"assistant","status":"completed",
+        "content":[{"type":"output_text","text":decision.to_string()}]})
+}
+
+#[test]
+fn desktop_planner_rejects_reasoning_without_an_answer() {
+    let item = json!({"type":"reasoning","status":"completed",
+        "summary":[{"type":"summary_text","text":PRIVATE}]});
+    failed_planning_stream(
+        &[
+            json!({"type":"response.output_item.done","item":item}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[item]}}),
+        ],
+        "正文",
+    );
+}
+
+#[test]
+fn desktop_planner_reports_a_refusal_without_echoing_it() {
+    let item = json!({"type":"message","role":"assistant","status":"completed",
+        "content":[{"type":"refusal","refusal":PRIVATE}]});
+    failed_planning_stream(
+        &[
+            json!({"type":"response.refusal.delta","delta":PRIVATE}),
+            json!({"type":"response.output_item.done","item":item}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[item]}}),
+        ],
+        "拒绝",
+    );
+}
+
+#[test]
+fn desktop_planner_rejects_truncation_after_a_valid_leaf_item() {
+    let item = planning_message(json!({"kind":"leaf","reason":PRIVATE}));
+    failed_planning_stream(
+        &[
+            json!({"type":"response.output_item.done","item":item}),
+            json!({"type":"response.incomplete","response":{"status":"incomplete","output":[item],
+                "incomplete_details":{"reason":"max_output_tokens"}}}),
+        ],
+        "截断",
+    );
+}
+
+#[test]
+fn desktop_planner_rejects_conflicting_leaf_and_split_results() {
+    let leaf = planning_message(json!({"kind":"leaf","reason":PRIVATE}));
+    let split = planning_message(plan(PROMPT));
+    failed_planning_stream(
+        &[
+            json!({"type":"response.output_item.done","item":leaf}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[split]}}),
+        ],
+        "不一致",
     );
 }
