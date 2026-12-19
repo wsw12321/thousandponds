@@ -198,9 +198,7 @@ class TestProject(unittest.TestCase):
             // command that then fails. Python must actually pass in CI.
             name.starts_with("node_") && missing
         } else {
-            missing
-                || reason.contains("预检")
-                || (cfg!(target_os = "linux") && reason.contains("Codex 沙箱"))
+            missing || reason.contains("预检")
         };
         assert!(expected, "unexpected sandbox or test failure: {reason}");
         assert!(!project_events(view, id).any(|e| e.contains(label) && e.contains("PID")));
@@ -691,9 +689,9 @@ fn changing_a_source_during_command_review_invalidates_the_copy() {
     assert_eq!(c.main_js(), AFTER);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
-#[ignore = "requires the packaged Codex executable and Linux sandbox"]
+#[ignore = "requires the packaged Codex executable and a Unix sandbox"]
 fn cancelling_a_running_test_reaps_the_sandbox() {
     let c = Case::new();
     fs::write(
@@ -725,14 +723,21 @@ class TestProject(unittest.TestCase):
         Case::assert_unavailable(&view, &id, PYTHON[1]);
         return;
     };
-    let process = PathBuf::from(format!("/proc/{pid}"));
+    let pid = i32::try_from(pid).unwrap();
+    assert!(pid > 0);
+    let exited = || {
+        // SAFETY: signal zero queries the existence of the reported PID on
+        // both Linux and macOS without signalling the process.
+        (unsafe { libc::kill(pid, 0) == -1 })
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    };
     // Let the launcher get past startup. A failed sandbox preflight or an
     // immediately exiting command must never count as a cancellation.
     thread::sleep(Duration::from_secs(1));
-    assert!(process.is_dir());
+    assert!(!exited());
     assert_eq!(task(&c.snapshot(), &id)["status"], "running");
     send(&c.app, json!({"op":"cancel","taskId":id}));
-    let view = c.wait(|v| !process.exists() && v["codexProcesses"][0]["endedAt"].is_number());
+    let view = c.wait(|v| exited() && v["codexProcesses"][0]["endedAt"].is_number());
     assert_eq!(view["codexProcesses"][0]["status"], "cancelled");
     assert_eq!(task(&view, &id)["status"], "cancelled");
     assert!(!project_events(&view, &id).any(|e| e.contains("退出码 0")));
