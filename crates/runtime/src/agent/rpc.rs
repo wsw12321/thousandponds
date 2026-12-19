@@ -1,14 +1,23 @@
 //! Narrow stdio client for the reviewed Codex 0.178.0 app-server protocol.
+use super::permissions::{Permissions, incompatible};
 use super::{Job, Result, TurnError, invalid, native, stopped};
 use crate::responses::{dynamic_tools, instructions};
 use serde_json::{Value, json};
+use std::path::PathBuf;
+use thousandponds_core::CodexMode;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout},
 };
 
 pub(super) enum Event {
-    Call { params: Value },
+    Call {
+        params: Value,
+    },
+    OwnerInput {
+        item: String,
+        questions: Vec<(String, String)>,
+    },
     Final(String),
 }
 
@@ -18,27 +27,46 @@ pub(super) enum Event {
 #[derive(Default)]
 struct Requests {
     seen: Vec<(Value, String)>,
-    pending: bool,
+    pending: Option<Kind>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Tool,
+    OwnerInput,
 }
 
 impl Requests {
     fn accept(&mut self, msg: &Value, thread: &str, turn: &str) -> Result<()> {
+        let params = &msg["params"];
+        if msg["method"] != "item/tool/call"
+            || !params["namespace"].is_null()
+            || !params["arguments"].is_object()
+            || !params["tool"].is_string()
+        {
+            return Err(invalid());
+        }
+        let call = params["callId"].as_str().ok_or_else(invalid)?;
+        self.reserve(msg, thread, turn, call, Kind::Tool)
+    }
+
+    fn reserve(
+        &mut self,
+        msg: &Value,
+        thread: &str,
+        turn: &str,
+        call: &str,
+        kind: Kind,
+    ) -> Result<()> {
         let id = &msg["id"];
         let params = &msg["params"];
-        let call = params["callId"].as_str().ok_or_else(invalid)?;
-        // The built-in requestUserInput can also represent app approvals.
-        // Only authenticated dynamic calls may enter the guidance path.
-        if self.pending
+        if self.pending.is_some()
             || self.seen.len() >= thousandponds_core::MAX_ROUNDS
-            || msg["method"] != "item/tool/call"
             || msg.get("result").is_some()
             || thread.is_empty()
             || turn.is_empty()
             || params["threadId"] != thread
             || params["turnId"] != turn
-            || !params["namespace"].is_null()
-            || !params["arguments"].is_object()
-            || !params["tool"].is_string()
             || call.is_empty()
             || call.len() > 256
             || !(id.is_i64() || id.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 256))
@@ -50,18 +78,79 @@ impl Requests {
             return Err(invalid());
         }
         self.seen.push((id.clone(), call.to_owned()));
-        self.pending = true;
+        self.pending = Some(kind);
         Ok(())
     }
 
-    fn reply(&mut self, call_id: &str, text: &str) -> Result<Value> {
+    fn consume(&mut self, call_id: &str, kind: Kind) -> Result<&Value> {
         let (id, call) = self.seen.last().ok_or_else(invalid)?;
-        if !self.pending || call != call_id {
+        if self.pending != Some(kind) || call != call_id {
             return Err(invalid());
         }
-        self.pending = false;
+        self.pending = None;
+        Ok(id)
+    }
+
+    fn reply(&mut self, call_id: &str, text: &str) -> Result<Value> {
+        let id = self.consume(call_id, Kind::Tool)?;
         Ok(json!({"id":id,"result":{"success":true,
             "contentItems":[{"type":"inputText","text":text}]}}))
+    }
+
+    // Codex can persist these as verified user answers, including questions
+    // that involve consent. Never send them down the ask_guidance path.
+    fn owner_input(&mut self, msg: &Value, thread: &str, turn: &str) -> Result<Event> {
+        let params = &msg["params"];
+        let item = params["itemId"].as_str().ok_or_else(invalid)?;
+        let prompts = params["questions"].as_array().ok_or_else(invalid)?;
+        if msg["method"] != "item/tool/requestUserInput"
+            || !params["isBlocking"].is_boolean()
+            || !params["autoResolutionMs"].is_null()
+            || !(1..=3).contains(&prompts.len())
+            || item.len() > 250
+        {
+            return Err(invalid());
+        }
+        let mut questions = Vec::new();
+        let text = |v: &Value| -> Result<String> {
+            v.as_str()
+                .filter(|s| !s.trim().is_empty() && s.chars().count() <= 2000)
+                .map(str::to_owned)
+                .ok_or_else(invalid)
+        };
+        for q in prompts {
+            let id = text(&q["id"])?;
+            if q["isSecret"] != false
+                || !q["isOther"].is_boolean()
+                || id.len() > 128
+                || questions.iter().any(|(prev, _)| prev == &id)
+            {
+                return Err(invalid());
+            }
+            let mut detail = format!("{}\n{}", text(&q["header"])?, text(&q["question"])?);
+            if !q["options"].is_null() {
+                let options = q["options"]
+                    .as_array()
+                    .filter(|v| v.len() <= 10)
+                    .ok_or_else(invalid)?;
+                for option in options {
+                    detail.push_str(&format!(
+                        "\n• {} · {}",
+                        text(&option["label"])?,
+                        text(&option["description"])?
+                    ));
+                }
+            }
+            if detail.chars().count() > 2000 {
+                return Err(invalid());
+            }
+            questions.push((id, detail));
+        }
+        self.reserve(msg, thread, turn, item, Kind::OwnerInput)?;
+        Ok(Event::OwnerInput {
+            item: item.to_owned(),
+            questions,
+        })
     }
 }
 
@@ -71,16 +160,18 @@ pub(super) struct Session {
     thread: String,
     turn: String,
     requests: Requests,
+    work: PathBuf,
 }
 
 impl Session {
-    pub fn attach(child: &mut Child) -> Result<Self> {
+    pub fn attach(child: &mut Child, work: PathBuf) -> Result<Self> {
         Ok(Self {
             writer: child.stdin.take().ok_or_else(stopped)?,
             reader: BufReader::new(child.stdout.take().ok_or_else(stopped)?),
             thread: String::new(),
             turn: String::new(),
             requests: Requests::default(),
+            work,
         })
     }
 
@@ -127,31 +218,38 @@ impl Session {
 
     pub async fn begin(&mut self, job: &Job<'_>, history: Option<&[Value]>) -> Result<()> {
         let service = &job.bound.service;
-        self.request(
-            1,
-            "initialize",
-            json!({"clientInfo":{"name":"thousandponds","version":env!("CARGO_PKG_VERSION")},
+        let hello = self
+            .request(
+                1,
+                "initialize",
+                json!({"clientInfo":{"name":"thousandponds","version":env!("CARGO_PKG_VERSION")},
             "capabilities":{"experimentalApi":true}}),
-        )
-        .await?;
+            )
+            .await
+            .map_err(|_| incompatible())?;
+        if !hello["userAgent"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("thousandponds/0.178.0 "))
+        {
+            return Err(incompatible());
+        }
         self.send(json!({"method":"initialized","params":{}}))
             .await?;
+        let permissions = Permissions::new(job, &self.work)?;
+        let mut params = json!({
+            "model":service.model,"modelProvider":"ponds","ephemeral":true,
+            "allowProviderModelFallback":false,
+            "baseInstructions":instructions(job.lease.task.project),
+            "dynamicTools":dynamic_tools(service.allow_delegation, job.lease.task.project)
+        });
+        permissions.configure(&mut params);
+        job.check()?;
         let thread = self
-            .request(
-                2,
-                "thread/start",
-                json!({
-                    "model":service.model,"modelProvider":"ponds","approvalPolicy":"never",
-                    "sandbox":"read-only","ephemeral":true,
-                    "allowProviderModelFallback":false,
-                    "baseInstructions":instructions(job.lease.task.project),
-                    "dynamicTools":dynamic_tools(service.allow_delegation, job.lease.task.project)
-                }),
-            )
-            .await?;
-        if thread["sandbox"] != json!({"type":"readOnly","networkAccess":false})
-            || thread["approvalPolicy"] != "never"
-            || thread["thread"]["ephemeral"] != true
+            .request(2, "thread/start", params)
+            .await
+            .map_err(|_| incompatible())?;
+        permissions.verify(&thread)?;
+        if thread["thread"]["ephemeral"] != true
             || thread["model"] != service.model
             || thread["modelProvider"] != "ponds"
         {
@@ -159,8 +257,23 @@ impl Session {
         }
         self.thread = thread["thread"]["id"]
             .as_str()
+            .filter(|s| !s.is_empty())
             .ok_or_else(invalid)?
             .to_owned();
+        if job.lease.task.codex_mode != CodexMode::Legacy {
+            let features = self
+                .request(
+                    6,
+                    "experimentalFeature/list",
+                    json!({"threadId":self.thread, "limit":512}),
+                )
+                .await
+                .map_err(|_| incompatible())?;
+            permissions.verify_features(&features)?;
+            #[cfg(test)]
+            super::tests::assert_thread(job, &thread);
+        }
+        job.check()?;
         let prompt = if let Some(history) = history {
             let (items, prompt) = native::replay(history)?;
             if !items.is_empty() {
@@ -198,6 +311,16 @@ impl Session {
             let mut msg = self.next().await?;
             let params = &msg["params"];
             if msg.get("id").is_some() {
+                if msg["method"] == "item/tool/requestUserInput" {
+                    return self.requests.owner_input(&msg, &self.thread, &self.turn);
+                }
+                // No native command, permission grant or MCP method belongs to
+                // this tool set. Never answer one with a project authorization.
+                if msg["method"] != "item/tool/call" {
+                    return Err(TurnError::Failed(
+                        "此 Codex 请求不在已授权的工具范围内，已停止，未自动批准。".into(),
+                    ));
+                }
                 self.requests.accept(&msg, &self.thread, &self.turn)?;
                 return Ok(Event::Call {
                     params: msg["params"].take(),
@@ -249,6 +372,12 @@ impl Session {
         self.send(reply).await
     }
 
+    pub async fn answer_owner(&mut self, item: &str, answers: Value) -> Result<()> {
+        let id = self.requests.consume(item, Kind::OwnerInput)?;
+        let response = json!({"id":id,"result":{"answers":answers}});
+        self.send(response).await
+    }
+
     pub async fn interrupt(&mut self) -> Result<()> {
         if self.turn.is_empty() {
             return Ok(());
@@ -295,6 +424,47 @@ mod tests {
             "threadId":"thread", "turnId":"turn", "callId":call,
             "tool":"ask_guidance", "arguments":{"question":"选择哪个版本？"}
         }})
+    }
+
+    #[test]
+    fn native_questions_are_never_tools_and_only_the_owner_reply_consumes_them() {
+        let input = json!({"id":9,"method":"item/tool/requestUserInput","params":{
+            "threadId":"thread","turnId":"turn","itemId":"call","isBlocking":true,"autoResolutionMs":null,
+            "questions":[{"id":"text","header":"编码","question":"使用哪种编码？","isSecret":false,
+                "isOther":true,"options":[{"label":"UTF-8","description":"兼容多语言"}]}]
+        }});
+        let mut requests = Requests::default();
+        for (key, bad) in [
+            ("/params/isBlocking", Value::Null),
+            ("/params/autoResolutionMs", json!(500)),
+            ("/params/questions/0/isSecret", json!(true)),
+            ("/params/questions/0/id", json!("")),
+            ("/params/questions", json!([])),
+            ("/params/turnId", json!("stale")),
+            ("/method", json!("item/permissions/requestApproval")),
+        ] {
+            let mut forged = input.clone();
+            *forged.pointer_mut(key).unwrap() = bad;
+            assert!(requests.owner_input(&forged, "thread", "turn").is_err());
+        }
+        assert!(requests.accept(&input, "thread", "turn").is_err());
+        assert!(matches!(
+            requests.owner_input(&input, "thread", "turn"),
+            Ok(Event::OwnerInput { .. })
+        ));
+        assert!(requests.reply("call", "yes").is_err());
+        assert!(requests.consume("other", Kind::OwnerInput).is_err());
+        assert_eq!(
+            requests.consume("call", Kind::OwnerInput).unwrap(),
+            &json!(9)
+        );
+        assert!(requests.consume("call", Kind::OwnerInput).is_err());
+        assert!(requests.owner_input(&input, "thread", "turn").is_err());
+        assert!(
+            requests
+                .accept(&request(json!(10), "call"), "thread", "turn")
+                .is_err()
+        );
     }
 
     #[test]
