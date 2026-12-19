@@ -1166,3 +1166,36 @@ test('长助手列表可搜索，点到列表外不改筛选，清空选项恢�
   await choose(owner, '全部助手')
   await expect(owner).toHaveText('全部助手')
 })
+
+test('助手资料在窄窗仍可展开，滚动回最新和调整宽度不会丢失草稿', async ({ page }) => {
+  const snapshot = sample()
+  const root = snapshot.assistants[0]
+  root.name = '春水'.repeat(30)
+  snapshot.sessions.push({ id: 's', assistantId: root.id, serviceId: 'v1', createdAt: 0 })
+  snapshot.tasks.push({
+    id: 't', rootId: root.id, assistantId: root.id, initiatorId: null, parentId: null,
+    sessionId: 's', serviceId: 'v1', backend: 'responses', prompt: '阅读长文', status: 'succeeded',
+    project: false, result: '长段落与细节\n'.repeat(60), createdAt: 0, updatedAt: 1,
+  })
+  await connect(page, async () => ({ ok: true, snapshot }))
+  await page.locator('.tree-link').click()
+  const draft = page.getByLabel('任务文本')
+  const panel = page.getByRole('complementary', { name: '助手资料' })
+  const history = page.getByRole('region', { name: '对话记录' })
+  await expect(panel).toBeVisible()
+  await draft.fill('继续阅读')
+  await page.setViewportSize({ width: 880, height: 620 })
+  await expect(panel).toBeHidden()
+  const toggle = page.getByRole('button', { name: '展开助手资料' })
+  await toggle.press('Space')
+  await expect(panel.getByRole('button', { name: '管理记忆' })).toBeVisible()
+  await expect(page.getByRole('button', { name: '发送', exact: true })).toBeInViewport({ ratio: 1 })
+  expect(await page.locator('.compose').evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+  await page.getByRole('button', { name: '收起助手资料' }).press('Enter')
+  await expect(panel).toBeHidden()
+  await history.press('Home')
+  await page.getByRole('button', { name: '回到最新' }).click()
+  await expect(history).toBeFocused()
+  await expect(history.getByText('查看任务记录')).toBeInViewport({ ratio: 1 })
+  await expect(draft).toHaveValue('继续阅读')
+})

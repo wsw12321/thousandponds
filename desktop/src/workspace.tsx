@@ -7,6 +7,8 @@ import {
   FolderOpen,
   GitBranch,
   MessagesSquare,
+  PanelRightClose,
+  PanelRightOpen,
   Plus,
   Settings2,
   SlidersHorizontal,
@@ -28,6 +30,14 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
     selected === undefined ? (sessions.find((s) => s.serviceId === a.serviceId)?.id ?? null) : selected,
   )
   const [submitted, track] = useState<ID | null>(null)
+  // Keep the workspace mounted while resizing or toggling the inspector.
+  const [details, setDetails] = useState(() => matchMedia('(min-width: 1081px)').matches)
+  useEffect(() => {
+    const wide = matchMedia('(min-width: 1081px)')
+    const resize = () => setDetails(wide.matches)
+    wide.addEventListener('change', resize)
+    return () => wide.removeEventListener('change', resize)
+  }, [])
   const [prompt, edit] = useState('')
   const [draftService, setDraftService] = useState(a.serviceId)
   const [recursiveService, setRecursiveService] = useState<ID | null>(null)
@@ -155,26 +165,34 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
       <header className="page-header">
         <Avatar a={a} />
         <div className="grow">
-          <h1 className="cut">{a.name}</h1>
+          <h1 className="cut" title={a.name}>{a.name}</h1>
           <p className="cut">
             {a.parentId ? '支流 · 上级 ' + who(a.parentId) : '源泉'} · {shortId(a.id)}
           </p>
         </div>
-        <button className="outline" onClick={() => show({ name: 'profile', id: a.id })}>
+        <button className="text" onClick={() => show({ name: 'profile', id: a.id })}>
           <Settings2 size={16} />
           助手设置
         </button>
-        <button className="primary" onClick={() => show({ name: 'create', parent: a.id })}>
+        <button className="outline" onClick={() => show({ name: 'create', parent: a.id })}>
           <GitBranch size={16} />
           新建支流
         </button>
+        <button
+          className="icon details-toggle" aria-controls="assistant-details" aria-expanded={details}
+          aria-label={details ? '收起助手资料' : '展开助手资料'}
+          title={details ? '收起助手资料' : '展开助手资料'}
+          onClick={() => setDetails(!details)}
+        >
+          {details ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}
+        </button>
       </header>
-      <div className="desk">
-        <div className="panel chat">
+      <div className={details ? 'desk with-details' : 'desk'}>
+        <div className="chat">
           <div className="chat-controls row">
             <MessagesSquare size={17} />
             <Select
-              className="plain grow" label="选择会话" disabled={busy}
+              className="plain grow" label="选择会话" searchLabel="筛选会话" disabled={busy}
               value={session || ''} onChange={(id) => openSession(id || null)}
               options={[
                 { value: '', label: '新会话' },
@@ -327,7 +345,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                 ref={draft}
               />
             )}
-            <div className="row">
+            <div className="row compose-actions">
               <Select
                 label="执行方式" title="下次发送的执行方式。历史任务以各自的进程记录为准。"
                 value={backend} disabled={busy} onChange={(value) => switchBackend(value as Task['backend'])}
@@ -349,7 +367,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                   在终端打开
                 </button>
               ) : (
-                <button className="text shrink" aria-label="模型服务" onClick={openService}>
+                <button className="text shrink" aria-label="模型服务" title={service?.model ?? '配置模型服务'} onClick={openService}>
                   <SlidersHorizontal size={15} />
                   <span className="cut">{service?.model ?? '配置服务'}</span>
                 </button>
@@ -376,17 +394,20 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
               : cli ? '在空目录运行，不附带历史或记忆。API 可能收费，文本和结果将保留在本机。'
               : old ? '历史会话仅供查看，当前设置只影响后续任务。'
               : <>
-                {project ? '仅新任务使用此项目，发送前需授权'
-                  : service?.configured && '下次发送未授权项目。查看目录前请点「选择项目」并授权新任务。'}
-                {!project && (preferences.ctrlToSend ? ' Ctrl + Enter 发送，Enter 或 Shift + Enter 换行' : ' Enter 发送，Ctrl + Enter 或 Shift + Enter 换行')}
-                {service && (recursive
-                  ? ' · 递归委派可能多次计费'
-                  : ' · ' + (service.allowDelegation ? '已授权管理下级' : '未授权管理下级') + '，可能多次计费')}
+                {service?.configured && (
+                  <span>{project ? '仅新任务使用此项目，发送前需授权' : '未授权项目。查看目录前请点「选择项目」并授权新任务。'}</span>
+                )}
+                {service && <span>{recursive
+                  ? '递归委派可能多次计费'
+                  : (service.allowDelegation ? '已授权管理下级' : '未授权管理下级') + '，可能多次计费'}</span>}
+                {!project && <span className="shortcut">{preferences.ctrlToSend
+                  ? 'Ctrl + Enter 发送，Enter 或 Shift + Enter 换行'
+                  : 'Enter 发送，Ctrl + Enter 或 Shift + Enter 换行'}</span>}
               </>}
           </small>
         </div>
-        <aside className="details">
-          <section className="panel">
+        <aside className="details" id="assistant-details" aria-label="助手资料" hidden={!details}>
+          <section>
             <div className="row">
               <h3>助手资料</h3>
               <Jump onClick={() => go({ name: 'tasks', owner: a.id })}>任务记录</Jump>
@@ -405,7 +426,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
               <ChevronRight size={15} />
             </button>
           </section>
-          <section className="panel">
+          <section>
             <div className="row">
               <h3>记忆库</h3>
               <button
@@ -426,7 +447,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
               <ChevronRight size={15} />
             </button>
           </section>
-          <section className="panel">
+          <section>
             <h3>直属支流 · {children.length}</h3>
             {children.length === 0 && <p>可创建支流，分工处理任务。</p>}
             {children.map((c) => (
