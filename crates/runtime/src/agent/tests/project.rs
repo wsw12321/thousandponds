@@ -444,6 +444,7 @@ fn open_tree(c: &Case, source: &str, root: &Value) -> (Value, TcpStream) {
         if request.get("tools").is_none() {
             let data: Value =
                 serde_json::from_str(request["input"][0]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(data["projectAuthorized"], true);
             assert!(data.get("children").is_none());
             let plan = match data["prompt"].as_str().unwrap() {
                 "完成项目任务" => json!({"kind":"split","tasks":[
@@ -481,6 +482,7 @@ fn close_tree(c: &Case, root: &Value) -> Value {
         assert!(request.get("tools").is_none());
         let data: Value =
             serde_json::from_str(request["input"][0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(data["projectAuthorized"], true);
         let children = data["children"].as_array().unwrap();
         assert!(children.iter().all(|row| row["status"] == "succeeded"));
         compact(socket, "阶段完成");

@@ -57,7 +57,10 @@ fn coordination_input(request: &Value) -> Value {
     assert!(request.get("text").is_none());
     assert_eq!(request["store"], false);
     assert_eq!(request["input"][0]["role"], "user");
-    serde_json::from_str(request["input"][0]["content"].as_str().unwrap()).unwrap()
+    let data: Value =
+        serde_json::from_str(request["input"][0]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(data["projectAuthorized"], false);
+    data
 }
 
 #[test]
