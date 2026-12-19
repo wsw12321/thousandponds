@@ -3,6 +3,7 @@ import { Link2, LockKeyhole, Pencil, Plus, RefreshCw, Server, Star, Trash2 } fro
 import { useRef, useState, type FormEvent } from 'react'
 import { codexNames, protocols, type Binding, type Command, type Protocol, type Provider, type Reply, type Service } from './ipc'
 import { Empty, PageTitle } from './shared'
+import { Select } from './select'
 import { useApp } from './state'
 
 const noKeychain = '无法使用系统凭证库。Linux 用户请前往「全局设置」→「运行设置」检查凭证库。'
@@ -108,21 +109,11 @@ export function ProviderPage() {
   )
 }
 
-function ModelOptions({ models, customModels }: Pick<Provider, 'models' | 'customModels'>) {
-  return (
-    <>
-      {models.length > 0 && (
-        <optgroup label="供应商返回">
-          {models.map((model) => <option key={model} value={model}>{model}</option>)}
-        </optgroup>
-      )}
-      {customModels.length > 0 && (
-        <optgroup label="自定义模型">
-          {customModels.map((model) => <option key={model} value={model}>{model}</option>)}
-        </optgroup>
-      )}
-    </>
-  )
+function modelOptions({ models, customModels }: Pick<Provider, 'models' | 'customModels'>) {
+  return [
+    ...models.map((value) => ({ value, label: value, group: '供应商返回' })),
+    ...customModels.map((value) => ({ value, label: value, group: '自定义模型' })),
+  ]
 }
 
 export function ProviderForm({ provider }: { provider?: Provider }) {
@@ -205,17 +196,15 @@ export function ProviderForm({ provider }: { provider?: Provider }) {
       <div className="provider-fields">
         <label>
           协议
-          <select
-            disabled={busy || loading}
-            value={protocol}
-            onChange={(e) => {
-              selectProtocol(e.target.value as Protocol)
+          <Select
+            label="协议" disabled={busy || loading} value={protocol}
+            options={Object.entries(protocols).map(([value, label]) => ({ value, label }))}
+            onChange={(value) => {
+              selectProtocol(value as Protocol)
               setUrl('')
               resetConnection()
             }}
-          >
-            {Object.entries(protocols).map(([id, title]) => <option key={id} value={id}>{title}</option>)}
-          </select>
+          />
         </label>
         <label>
           供应商名称
@@ -296,10 +285,11 @@ export function ProviderForm({ provider }: { provider?: Provider }) {
       <div className="row provider-default">
         <label className="grow">
           默认模型
-          <select required disabled={!available.size} value={defaultModel} onChange={(e) => select(e.target.value)}>
-            {!available.size && <option value="">请先获取或输入模型</option>}
-            <ModelOptions models={models} customModels={customModels} />
-          </select>
+          <Select
+            label="默认模型" searchable required disabled={!available.size || busy || loading}
+            value={defaultModel} onChange={select}
+            options={available.size ? modelOptions({ models, customModels }) : [{ value: '', label: '请先获取或输入模型' }]}
+          />
         </label>
         <label className="check">
           <input
@@ -354,21 +344,24 @@ export function ProviderChoice({ binding, setBinding, provider, valid }: ReturnT
       <div className="provider-fields">
         <label>
           供应商
-          <select value={binding.providerId} onChange={(e) => {
-            const next = snapshot.providers.find((p) => p.id === e.target.value)!
-            setBinding({ ...binding, providerId: next.id, model: next.defaultModel })
-          }}>
-            {snapshot.providers.map((p) => (
-              <option key={p.id} value={p.id}>{p.name}{p.isDefault && '（默认）'}</option>
-            ))}
-          </select>
+          <Select
+            label="供应商" value={binding.providerId}
+            onChange={(value) => {
+              const next = snapshot.providers.find((p) => p.id === value)
+              if (next) setBinding({ ...binding, providerId: next.id, model: next.defaultModel })
+            }}
+            options={snapshot.providers.map((p) => ({ value: p.id, label: p.name + (p.isDefault ? '（默认）' : '') }))}
+          />
         </label>
         <label>
           模型
-          <select value={binding.model} onChange={(e) => setBinding({ ...binding, model: e.target.value })}>
-            {!valid && <option value={binding.model}>模型已移除，请重新选择</option>}
-            <ModelOptions {...provider} />
-          </select>
+          <Select
+            label="模型" searchable value={binding.model} onChange={(model) => setBinding({ ...binding, model })}
+            options={[
+              ...(valid ? [] : [{ value: binding.model, label: '模型已移除，请重新选择', disabled: true }]),
+              ...modelOptions(provider),
+            ]}
+          />
         </label>
       </div>
       <small>{protocols[provider.protocol]} · {provider.url}</small>

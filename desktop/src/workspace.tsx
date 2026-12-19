@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react'
 import { type Assistant, type ID, type Project, type Task, agentEngine, clients, codexNames, shortId, unfinished } from './ipc'
+import { Select } from './select'
 import { useApp } from './state'
 import { Avatar, Jump, PageTitle } from './shared'
 import { Conversation } from './conversation'
@@ -172,25 +173,19 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
         <div className="panel chat">
           <div className="chat-controls row">
             <MessagesSquare size={17} />
-            <select
-              className="plain grow"
-              aria-label="选择会话"
-              disabled={busy}
-              value={session || ''}
-              onChange={(e) => openSession(e.target.value || null)}
-            >
-              <option value="">新会话</option>
-              {sessions.map((s) => {
-                const first = snapshot.tasks.find((t) => t.sessionId === s.id)
-                return (
-                  <option key={s.id} value={s.id}>
-                    {s.serviceId !== a.serviceId && '历史 · '}
-                    {first?.initiatorId && `来自助手 · ${who(first.initiatorId)} · `}
-                    {first?.prompt.slice(0, 32)} · {shortId(s.id)}
-                  </option>
-                )
-              })}
-            </select>
+            <Select
+              className="plain grow" label="选择会话" disabled={busy}
+              value={session || ''} onChange={(id) => openSession(id || null)}
+              options={[
+                { value: '', label: '新会话' },
+                ...sessions.map((s) => {
+                  const first = snapshot.tasks.find((t) => t.sessionId === s.id)
+                  const source = first?.initiatorId ? '来自助手 · ' + who(first.initiatorId) + ' · ' : ''
+                  const prefix = s.serviceId !== a.serviceId ? '历史 · ' : ''
+                  return { value: s.id, label: prefix + source + (first?.prompt.slice(0, 64) ?? '') + ' · ' + shortId(s.id) }
+                }),
+              ]}
+            />
             <button className="text" disabled={busy} onClick={() => openSession(null)}>
               <Plus size={15} />
               新会话
@@ -333,24 +328,17 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
               />
             )}
             <div className="row">
-              <select
-                aria-label="执行方式"
-                title="下次发送的执行方式。历史任务以各自的进程记录为准。"
-                value={backend}
-                disabled={busy}
-                onChange={(e) => switchBackend(e.target.value as Task['backend'])}
-              >
-                <option value="responses">{agentEngine(snapshot.codexSource)}</option>
-                {snapshot.cliTextSupported && (
-                  <optgroup label="单次文本工具">
-                    {Object.entries(clients).map(([key, client]) => (
-                      <option key={key} value={key}>
-                        {key === 'codex' ? codexNames[snapshot.codexSource] : client.name} · 单次文本
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-              </select>
+              <Select
+                label="执行方式" title="下次发送的执行方式。历史任务以各自的进程记录为准。"
+                value={backend} disabled={busy} onChange={(value) => switchBackend(value as Task['backend'])}
+                options={[
+                  { value: 'responses', label: agentEngine(snapshot.codexSource) },
+                  ...(snapshot.cliTextSupported ? Object.entries(clients).map(([value, client]) => ({
+                    value, group: '单次文本工具',
+                    label: (value === 'codex' ? codexNames[snapshot.codexSource] : client.name) + ' · 单次文本',
+                  })) : []),
+                ]}
+              />
               {backend !== 'responses' ? (
                 <button
                   className="text open-terminal"

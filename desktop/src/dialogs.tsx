@@ -3,6 +3,7 @@ import { AlertCircle, ChevronRight, Server, SlidersHorizontal, Trash2, X } from 
 import {
   agentEngine, dateTime, describe, protocols, shortId, unfinished, type Assistant, type CodexSource, type Service,
 } from './ipc'
+import { Select } from './select'
 import { useApp, type Modal } from './state'
 import { Connect } from './connect'
 import { ProviderForm, ProviderChoice, useBinding } from './providers'
@@ -52,14 +53,13 @@ function Create({ parent }: { parent: string | null }) {
       </label>
       <label>
         上级助手
-        <select value={selected} onChange={(e) => select(e.target.value)}>
-          <option value="">无上级，作为独立源泉</option>
-          {active.map((a) => (
-            <option value={a.id} key={a.id}>
-              {describe(a)}
-            </option>
-          ))}
-        </select>
+        <Select
+          label="上级助手" value={selected} onChange={select}
+          options={[
+            { value: '', label: '无上级，作为独立源泉' },
+            ...active.map((a) => ({ value: a.id, label: describe(a) })),
+          ]}
+        />
       </label>
       <small>创建后无法移动助手。供应商和模型可随时调整。</small>
       <ProviderChoice {...choice} />
@@ -207,11 +207,14 @@ function ServiceForm({ a }: { a: Assistant }) {
       {(current || options.length > 0) && (
         <label>
           服务操作
-          <select value={mode} onChange={(e) => setMode(e.target.value)}>
-            <option value="provider">选择供应商和模型</option>
-            {options.length > 0 && <option value="share">共用同水系服务</option>}
-            {current && <option value="unbind">解除当前绑定</option>}
-          </select>
+          <Select
+            label="服务操作" value={mode} onChange={setMode}
+            options={[
+              { value: 'provider', label: '选择供应商和模型' },
+              ...(options.length ? [{ value: 'share', label: '共用同水系服务' }] : []),
+              ...(current ? [{ value: 'unbind', label: '解除当前绑定' }] : []),
+            ]}
+          />
         </label>
       )}
       {mode === 'provider' && <ProviderChoice {...choice} />}
@@ -219,17 +222,14 @@ function ServiceForm({ a }: { a: Assistant }) {
         <>
           <label>
             选择服务版本
-            <select value={id} onChange={(e) => setId(e.target.value)}>
-              {options.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {active
-                    .filter((b) => b.serviceId === s.id)
-                    .map((b) => b.name)
-                    .join('、')}{' '}
-                  · {s.model} · {shortId(s.id)}
-                </option>
-              ))}
-            </select>
+            <Select
+              label="选择服务版本" searchLabel="筛选服务版本" value={id} onChange={setId}
+              options={options.map((s) => ({
+                value: s.id,
+                label: active.filter((b) => b.serviceId === s.id).map((b) => b.name).join('、') +
+                  ' · ' + s.model + ' · ' + shortId(s.id),
+              }))}
+            />
           </label>
           {next && <ServiceInfo service={next} />}
           <small>将共用此版本的凭证、计费和管理授权。只有同一版本的上下级才能协作。</small>
@@ -264,13 +264,10 @@ function RecordMemory({ owner }: { owner?: string }) {
       <h2>新增记忆</h2>
       <label>
         所属助手
-        <select value={id} onChange={(e) => setId(e.target.value)}>
-          {active.map((a) => (
-            <option key={a.id} value={a.id}>
-              {describe(a)}
-            </option>
-          ))}
-        </select>
+        <Select
+          label="所属助手" value={id} onChange={setId}
+          options={active.map((a) => ({ value: a.id, label: describe(a) }))}
+        />
       </label>
       <label>
         记忆内容
@@ -297,27 +294,28 @@ function Settings() {
       <section className="preferences">
         <label>
           发送快捷键
-          <select
-            value={preferences.ctrlToSend ? 'ctrl' : 'enter'}
-            onChange={(e) => changePreferences({ ctrlToSend: e.target.value === 'ctrl' })}
-          >
-            <option value="enter">Enter 发送，Ctrl + Enter 或 Shift + Enter 换行</option>
-            <option value="ctrl">Ctrl + Enter 发送，Enter 或 Shift + Enter 换行</option>
-          </select>
+          <Select
+            label="发送快捷键" value={preferences.ctrlToSend ? 'ctrl' : 'enter'}
+            onChange={(value) => changePreferences({ ctrlToSend: value === 'ctrl' })}
+            options={[
+              { value: 'enter', label: 'Enter 发送，Ctrl + Enter 或 Shift + Enter 换行' },
+              { value: 'ctrl', label: 'Ctrl + Enter 发送，Enter 或 Shift + Enter 换行' },
+            ]}
+          />
         </label>
         <label>
           助手 Codex 来源
-          <select
-            value={snapshot.codexSource}
-            disabled={busy}
-            onChange={(e) => void write(
-              { op: 'set_codex_source', source: e.target.value as CodexSource },
+          <Select
+            label="助手 Codex 来源" value={snapshot.codexSource} disabled={busy}
+            onChange={(source) => void write(
+              { op: 'set_codex_source', source: source as CodexSource },
               '助手 Codex 来源已更新',
             )}
-          >
-            <option value="bundled">{agentEngine('bundled')}（默认）</option>
-            <option value="local">{agentEngine('local')}（需自行安装）</option>
-          </select>
+            options={[
+              { value: 'bundled', label: agentEngine('bundled') + '（默认）' },
+              { value: 'local', label: agentEngine('local') + '（需自行安装）' },
+            ]}
+          />
         </label>
         <small>
           助手模型服务在启动进程时选用此来源。{snapshot.cliTextSupported && 'Codex 单次文本任务在提交时固定来源。'}
@@ -421,7 +419,7 @@ export function Dialogs({ modal }: { modal: Modal }) {
     // Consent and review dialogs should open at their identity summary.
     if (node.getAttribute('aria-labelledby') !== 'project-title') {
       node.querySelector<HTMLElement>(
-        'input[type=radio]:checked,input:not([type=checkbox]):not([type=radio]),textarea,select',
+        'input[type=radio]:checked,input:not([type=checkbox],[type=radio],[type=hidden],[aria-hidden=true],:disabled),textarea:enabled,[role=combobox]:enabled',
       )?.focus()
     }
     return () => node.close()

@@ -15,6 +15,7 @@ import {
   protocols,
   unfinished,
 } from './ipc'
+import { Select } from './select'
 import { useApp, type View } from './state'
 import { CodexProcesses, matchesProcess, ProcessBadge, ProcessFacts, retention, TaskExecution, taskScope } from './processes'
 import { ReviewRecords, TaskQuestion } from './project'
@@ -23,14 +24,13 @@ import { Empty, Jump, PageTitle, SearchBox, Status } from './shared'
 function OwnerSelect({ owner, change }: { owner: string; change: (value: string) => void }) {
   const { snapshot } = useApp()
   return (
-    <select aria-label="按助手筛选" value={owner} onChange={(e) => change(e.target.value)}>
-      <option value="">全部助手</option>
-      {snapshot.assistants.map((a) => (
-        <option key={a.id} value={a.id}>
-          {describe(a)}
-        </option>
-      ))}
-    </select>
+    <Select
+      label="按助手筛选" searchLabel="筛选助手" value={owner} onChange={change}
+      options={[
+        { value: '', label: '全部助手' },
+        ...snapshot.assistants.map((a) => ({ value: a.id, label: describe(a) })),
+      ]}
+    />
   )
 }
 
@@ -406,14 +406,13 @@ export function TaskPage({ view }: { view: Extract<View, { name: 'tasks' }> }) {
       <PageTitle title="任务记录" subtitle="选择任务，查看上下级协作、调用结果和处理进度。" />
       <div className="filters">
         <OwnerSelect owner={owner} change={select} />
-        <select aria-label="按状态筛选" value={status} onChange={(e) => filter(e.target.value)}>
-          <option value="">全部状态</option>
-          {Object.entries(states).map(([id, label]) => (
-            <option key={id} value={id}>
-              {label}
-            </option>
-          ))}
-        </select>
+        <Select
+          label="按状态筛选" value={status} onChange={filter}
+          options={[
+            { value: '', label: '全部状态' },
+            ...Object.entries(states).map(([value, label]) => ({ value, label })),
+          ]}
+        />
         <SearchBox value={query} change={search} placeholder="搜索任务文本" />
       </div>
       {current ? (

@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test'
 import type { Command, Snapshot } from '../src/ipc'
 import { connect } from './fixture'
+import { choose, combo, expectOptions } from './choices'
 
 function sample(): Snapshot {
   return {
@@ -49,6 +50,96 @@ test('普通浏览器不伪造可用的本机后台', async ({ page }) => {
   await expect(page.locator('input')).toHaveCount(0)
 })
 
+test('选择框中方向键只浏览，Escape 逐层退出，Tab 继续表单，不提前切换执行来源', async ({ page }) => {
+  const changes: Command[] = []
+  await connect(page, async (request) => {
+    if (request.op === 'snapshot') return { ok: true, snapshot: sample() }
+    if (request.op === 'update_status') return { ok: false, error: '未配置更新' }
+    changes.push(request)
+    return { ok: true, id: null }
+  })
+  const settings = page.getByRole('button', { name: '全局设置' })
+  await settings.click()
+  const dialog = page.getByRole('dialog')
+  const shortcut = combo(dialog, '发送快捷键')
+  const source = combo(dialog, '助手 Codex 来源')
+  await expect(shortcut).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(source).toBeFocused()
+  await page.keyboard.press('Enter')
+  const list = page.getByRole('listbox')
+  await expect(list.getByRole('option', { selected: true })).toContainText('内置 Codex')
+  await page.keyboard.press('ArrowDown')
+  await expect(list.getByRole('option', { name: /^本机 Codex/ })).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(list).toBeHidden()
+  await expect(source).toBeFocused()
+  await expect(source).toContainText('内置 Codex')
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeHidden()
+  await expect(settings).toBeFocused()
+  expect(changes).toEqual([])
+})
+
+test('模型搜索支持子串和中文选词，清空或取消不改绑定，Enter 仅选择原始 ID', async ({ page }) => {
+  const snapshot = sample()
+  const id = 'fixture/千潭-Chat-V2'
+  snapshot.providers.push({
+    id: 'provider-1', name: '测试服务', isDefault: true, protocol: 'openai', url: 'https://example.invalid/v1',
+    models: ['default', 'other'], customModels: [id], defaultModel: 'default',
+  })
+  const writes: Command[] = []
+  await connect(page, async (request) => {
+    if (request.op === 'snapshot') return { ok: true, snapshot }
+    writes.push(request)
+    return { ok: true, id: null }
+  })
+  await page.getByRole('button', { name: '添加水系' }).click()
+  const dialog = page.locator('dialog')
+  await dialog.getByLabel('助手名称').fill('助手甲')
+  const create = dialog.getByRole('button', { name: '创建助手' })
+  await expect(create).toBeEnabled()
+  const model = combo(dialog, '模型')
+  const search = page.getByRole('searchbox', { name: '筛选模型' })
+  const options = page.getByRole('option')
+  await model.press('Enter')
+  await expect(search).toBeFocused()
+  await search.fill('hAT-v')
+  await expect(options).toHaveText([id])
+  await search.fill('不存在的型号')
+  await expect(options).toHaveCount(0)
+  await expect(page.getByText(/没有匹配的选项/)).toBeVisible()
+  await search.press('Enter')
+  await page.getByRole('button', { name: '清空筛选' }).click()
+  await expect(search).toHaveValue('')
+  await expect(options).toHaveText(['default', 'other', id])
+  await search.fill('other')
+  await search.press('Escape')
+  await expect(model).toBeFocused()
+  await expect(model).toHaveText('default')
+
+  await model.press('Space')
+  await expect(search).toHaveValue('')
+  await search.dispatchEvent('compositionstart')
+  await search.fill('千潭')
+  await search.dispatchEvent('keydown', { key: 'Enter', isComposing: true, keyCode: 13 })
+  await expect(search).toBeFocused()
+  await search.dispatchEvent('compositionend', { data: '千潭' })
+  await expect(options).toHaveText([id])
+  await search.dispatchEvent('keydown', { key: 'Enter', keyCode: 229 })
+  await expect(search).toBeFocused()
+  await search.press('Enter')
+  await expect(model).toBeFocused()
+  await expect(model).toHaveText(id)
+  expect(writes).toEqual([])
+  await create.click()
+  await expect(dialog).toBeHidden()
+  expect(writes).toEqual([{
+    op: 'create_assistant', parentId: null, name: '助手甲', deletable: false,
+    providerId: 'provider-1', model: id, allowDelegation: true,
+  }])
+})
+
 test('IPC 回执丢失时不回显秘密、不自动重试', async ({ page }) => {
   const snapshot = sample()
   let changes = 0
@@ -63,11 +154,11 @@ test('IPC 回执丢失时不回显秘密、不自动重试', async ({ page }) =>
   await page.getByRole('button', { name: '供应商设置' }).click()
   await page.getByRole('button', { name: '添加供应商' }).click()
   const dialog = page.getByRole('dialog')
-  await dialog.getByLabel('协议').selectOption('openai_chat')
+  await choose(combo(dialog, '协议'), 'OpenAI Chat Completions')
   await dialog.getByLabel('供应商名称').fill('测试')
   await dialog.getByLabel('服务 URL').fill('https://example.invalid/v1')
   await dialog.getByLabel('自定义模型').fill('example')
-  await dialog.getByLabel('默认模型').selectOption('example')
+  await choose(combo(dialog, '默认模型'), 'example')
   const input = dialog.getByLabel('API Key')
   await input.fill(marker)
   await dialog.getByText('保存供应商').click()
@@ -93,12 +184,12 @@ test('获取模型时锁定目标，切换地址或协议后清空旧密钥和�
   await page.getByRole('button', { name: '供应商设置' }).click()
   await page.getByRole('button', { name: '添加供应商' }).click()
   const dialog = page.getByRole('dialog')
-  const protocol = dialog.getByLabel('协议')
+  const protocol = combo(dialog, '协议')
   const url = dialog.getByLabel('服务 URL')
   const key = dialog.getByLabel('API Key')
-  const models = dialog.getByLabel('默认模型')
+  const models = combo(dialog, '默认模型')
   const marker = 'fixture-key'
-  await protocol.selectOption('claude')
+  await choose(protocol, 'Claude Messages')
   await url.fill('https://example.invalid/v1')
   await key.fill(marker)
   await dialog.getByRole('button', { name: '获取模型' }).click()
@@ -107,12 +198,12 @@ test('获取模型时锁定目标，切换地址或协议后清空旧密钥和�
   await expect(url).toBeDisabled()
   await expect(dialog.getByRole('button', { name: '保存供应商' })).toBeDisabled()
   complete()
-  await expect(models.locator('option')).toHaveText(['one', 'two'])
+  await expectOptions(models, ['one', 'two'])
   await url.fill('https://another.invalid/v1')
   await expect(key).toHaveValue('')
   await expect(models).toBeDisabled()
   await key.fill(marker)
-  await protocol.selectOption('openai')
+  await choose(protocol, 'OpenAI Responses')
   await expect(key).toHaveValue('')
   await expect(dialog.getByRole('button', { name: '获取模型' })).toBeDisabled()
   expect(requests).toEqual([{
@@ -203,14 +294,14 @@ test('递归委派需主动勾选，切换到单次 CLI 清除选择，提交失
   })
   await page.locator('.tree-link').click()
   const recursive = page.getByRole('checkbox', { name: '递归委派' })
-  const backend = page.getByLabel('执行方式')
+  const backend = combo(page, '执行方式')
   const draft = page.getByLabel('任务文本')
   await expect(recursive).not.toBeChecked()
   await recursive.check()
   await draft.fill('分别核对目录和正文')
-  await backend.selectOption('codex')
+  await choose(backend, '内置 Codex · 单次文本')
   await expect(recursive).toHaveCount(0)
-  await backend.selectOption('responses')
+  await choose(backend, '内置 Codex 0.178.0')
   await expect(recursive).not.toBeChecked()
   await recursive.check()
   await draft.press('Enter')
@@ -282,14 +373,14 @@ test('切换工具和提交失败后清空单次密钥，保留草稿，不自�
     return { ok: false, error: '未找到本机 CLI 原生程序' }
   })
   await page.locator('.tree-link').click()
-  await page.getByLabel('执行方式').selectOption('opencode')
+  await choose(combo(page, '执行方式'), 'OpenCode · 单次文本')
   await page.getByLabel('任务文本').fill('整理读书笔记')
   const key = page.getByLabel('OpenAI 单次 API Key')
   const send = page.getByRole('button', { name: '发送' })
   await page.getByLabel('OpenAI 模型').fill('fixture-model')
   await key.fill('local-test-only')
   await expect(send).toBeEnabled()
-  await page.getByLabel('执行方式').selectOption('codex')
+  await choose(combo(page, '执行方式'), '内置 Codex · 单次文本')
   await expect(key).toHaveValue('')
   await expect(send).toBeDisabled()
   await page.getByLabel('OpenAI 模型').fill('fixture-model')
@@ -336,7 +427,7 @@ test('交互式 CLI 可独立打开，六种选择只传本次用户确认的工
         await expect(dialog).toContainText('不保证使用订阅额度')
       }
       await expect(
-        dialog.locator('input:not([type=checkbox]):not([type=radio]),textarea,select'),
+        dialog.locator('input:not([type=checkbox]):not([type=radio]),textarea,select,[role=combobox]'),
       ).toHaveCount(0)
       await expect(dialog).toContainText('多次发送项目内容')
       await expect(dialog).toContainText('不会创建任务或记忆')
@@ -365,7 +456,7 @@ test('切换工具或模式会撤销本次确认，取消目录和缺程序时�
     return { ok: false, error: calls.length === 1 ? '已取消选择工作目录，未打开终端。' : '找不到指定终端。' }
   })
   await page.locator('.tree-link').click()
-  await page.getByLabel('执行方式').selectOption('claude')
+  await choose(combo(page, '执行方式'), 'Claude Code · 单次文本')
   const draft = page.getByLabel('任务文本')
   await draft.fill('仅用于单次文本任务的草稿')
   await page.getByRole('button', { name: '在终端打开' }).click()
@@ -439,7 +530,7 @@ test('Windows 不提供单次文本任务，交互式 CLI 由用户从侧栏打�
     return { ok: true, id: null }
   })
   await page.locator('.tree-link').click()
-  await expect(page.getByLabel('执行方式').locator('option')).toHaveText(['内置 Codex 0.178.0'])
+  await expectOptions(combo(page, '执行方式'), ['内置 Codex 0.178.0'])
   await page.getByRole('button', { name: '交互式 CLI' }).click()
   const dialog = page.getByRole('dialog')
   await dialog.getByText('终端要求').click()
@@ -497,7 +588,7 @@ test('递归会话中仅叶子任务展示关联的 Codex 进程和实际运行�
   await page.locator('.subtask').filter({ hasText: '校对员' }).click()
   await expect(page.locator('.assignment')).toContainText('来自助手 · 测试对象')
   await expect(page.locator('.answer > .task-execution')).toContainText('本机 Codex 执行中 · PID 417')
-  await expect(page.getByLabel('执行方式').locator('option:checked')).toContainText('内置 Codex')
+  await expect(combo(page, '执行方式')).toContainText('内置 Codex')
   await page.getByRole('button', { name: '查看任务记录' }).click()
   const task = page.locator('.task-info')
   await expect(task).toContainText('叶子执行')
@@ -765,6 +856,31 @@ test('Codex 进程被最近 64 条结束记录淘汰后不跳到别的尝试，�
   await expect(links).toHaveCount(0)
 })
 
+test('未授权分派时，键盘不能选中禁用的项目预授权或发送任务', async ({ page }) => {
+  const writes: Command[] = []
+  await connect(page, async (request) => {
+    if (request.op === 'snapshot') return { ok: true, snapshot: sample() }
+    if (request.op === 'pick_project') return { ok: true, project: { id: 'repo', path: '/demo' } }
+    writes.push(request)
+    return { ok: true, id: null }
+  })
+  await page.locator('.tree-link').click()
+  await page.getByLabel('任务文本').fill('检查目录')
+  await page.getByRole('button', { name: '选择项目', exact: true }).click()
+  await page.getByRole('button', { name: '发送', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  const permission = combo(dialog, '写入与离线执行')
+  await permission.press('Enter')
+  await expect(page.getByRole('option', { name: '限时预授权上级审阅' })).toBeDisabled()
+  await page.keyboard.press('End')
+  await page.keyboard.press('Enter')
+  await expect(permission).toHaveText('每次由我批准')
+  await expect(dialog.getByLabel('允许写入的路径')).toHaveCount(0)
+  await expect(dialog.getByRole('checkbox')).not.toBeChecked()
+  await expect(dialog.getByRole('button', { name: '授权并发送' })).toBeDisabled()
+  expect(writes).toEqual([])
+})
+
 test('每次项目发送须单独确认，身份变化或回执丢失时不代发也不降级', async ({ page }) => {
   await page.addInitScript(() => Object.defineProperty(navigator, 'userAgent', { value: 'Windows NT 10.0' }))
   const snapshot = sample()
@@ -825,8 +941,8 @@ test('每次项目发送须单独确认，身份变化或回执丢失时不代�
   await draft.press('Enter')
   await expect(confirm).not.toBeChecked()
   await page.keyboard.press('Escape')
-  await page.getByLabel('执行方式').selectOption('codex')
-  await page.getByLabel('执行方式').selectOption('responses')
+  await choose(combo(page, '执行方式'), '内置 Codex · 单次文本')
+  await choose(combo(page, '执行方式'), '内置 Codex 0.178.0')
   await expect(page.locator('.project-path')).toHaveCount(0)
   expect(requests.slice(2)).toEqual([{
     op: 'submit', assistantId: 'assistant', prompt: '改动项目', sessionId: null,
@@ -982,12 +1098,12 @@ test('项目范围快捷填入限于选择目录与离线命令，编辑后需�
   }
   await open()
   const dialog = page.getByRole('dialog')
-  const select = dialog.getByLabel('写入与离线执行')
+  const select = combo(dialog, '写入与离线执行')
   const confirm = dialog.getByLabel(/我有权共享项目代码/)
   const grant = dialog.getByRole('button', { name: '授权并发送' })
   const fill = dialog.getByRole('button', { name: '填入项目内全部受支持操作' })
-  await expect(select).toHaveValue('manual')
-  await select.selectOption('delegated')
+  await expect(select).toHaveText('每次由我批准')
+  await choose(select, '限时预授权上级审阅')
   await fill.click()
   await expect(grant).toBeDisabled()
   await expect(dialog.getByLabel('允许写入的路径')).toHaveValue('.')
@@ -1019,6 +1135,34 @@ test('项目范围快捷填入限于选择目录与离线命令，编辑后需�
   await expect(dialog).toHaveCount(0)
   await expect(page.getByLabel('完全自主模式')).not.toBeChecked()
   await open()
-  await expect(select).toHaveValue('manual')
+  await expect(select).toHaveText('每次由我批准')
   await expect(confirm).not.toBeChecked()
+})
+
+test('长助手列表可搜索，点到列表外不改筛选，清空选项恢复全部助手', async ({ page }) => {
+  const snapshot = sample()
+  const root = snapshot.assistants[0]
+  for (let i = 0; i < 12; i++) {
+    snapshot.assistants.push({ ...root, id: 'fixture-agent-' + i, name: '写作组第' + i + '位', parentId: root.id })
+  }
+  await connect(page, async () => ({ ok: true, snapshot }))
+  await page.getByRole('navigation').getByText('任务记录').click()
+  const heading = page.getByRole('heading', { name: '任务记录' })
+  const point = (await heading.boundingBox())!
+  const owner = combo(page, '按助手筛选')
+  const search = page.getByRole('searchbox', { name: /助手/ })
+  await owner.click()
+  await search.fill('第11位')
+  await expect(page.getByRole('option')).toHaveText(['写作组第11位 · agent-11'])
+  await page.mouse.click(point.x + 2, point.y + 2)
+  await expect(search).toBeHidden()
+  await expect(owner).toHaveText('全部助手')
+  await owner.click()
+  await expect(search).toHaveValue('')
+  await search.fill('TURE-AGENT-11')
+  await expect(page.getByRole('option')).toHaveText(['写作组第11位 · agent-11'])
+  await search.press('Enter')
+  await expect(owner).toContainText('写作组第11位')
+  await choose(owner, '全部助手')
+  await expect(owner).toHaveText('全部助手')
 })

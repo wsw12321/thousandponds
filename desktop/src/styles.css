@@ -3,6 +3,9 @@
   font-size: 14px;
   color: #12343b;
   background: #f7f9f8;
+  --control: #c5d6d1;
+  --focus: #187971;
+  --radius: 8px;
   --ink: #12343b;
   --muted: #607975;
   --green: #176f6a;
@@ -15,7 +18,7 @@
 body, h1, h2, h3, p, ul, dl, dd, ol { margin: 0; padding: 0 }
 #root { display: flex; height: 100vh; overflow: hidden }
 svg { flex-shrink: 0 }
-button, input, select, textarea { font: inherit; color: inherit; min-width: 0 }
+button, input, textarea { font: inherit; color: inherit; min-width: 0 }
 button { cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 7px;
   border: 0; background: none; border-radius: 8px; padding: 0; transition: background .14s, color .14s }
 button:disabled { opacity: .55; cursor: not-allowed }
@@ -237,7 +240,7 @@ dialog[aria-labelledby=project-title] dd { white-space: pre-wrap }
   .chat .ripples { display: none }
   dialog[aria-labelledby=project-title] { padding: 21px 24px; gap: 10px }
 }
-.compose select { flex: none; font-size: 12px; height: 33px; width: auto; max-width: 210px }
+.compose .select-trigger { flex: none; font-size: 12px; height: 33px; width: auto; max-width: 210px }
 .foot { text-align: center; margin: 10px; font-size: 11px }
 .details section { padding: 18px 19px 12px; margin-bottom: 14px }
 .details .row { justify-content: space-between; gap: 4px }
@@ -248,7 +251,7 @@ dialog[aria-labelledby=project-title] dd { white-space: pre-wrap }
 .rail-action svg:last-child { margin-left: auto }
 .details h3 + .rail-action { margin-top: 13px }
 .filters { margin-bottom: 18px }
-.filters select { min-width: 120px; width: auto; max-width: 32% }
+.filters .select-trigger { min-width: 120px; width: auto; max-width: 32% }
 .search { display: flex; flex-direction: row; align-items: center; position: relative; width: min(300px,42%); margin-left: auto }
 .search svg { position: absolute; left: 12px; color: #70938c }
 .search input { padding-left: 36px; margin: 0 }
@@ -284,15 +287,14 @@ dl { display: grid; grid-template-columns: max-content minmax(0,1fr); gap: 8px 2
 dd { font-size: 13px; line-height: 1.6; overflow-wrap: anywhere }
 label { display: flex; flex-direction: column; gap: 7px; font-size: 13px; font-weight: 500 }
 label.check { flex-direction: row; align-items: start; cursor: pointer; line-height: 1.65 }
-input, select, textarea {
+input, textarea {
   border: 1px solid #ccdcd6; background: white; width: 100%; border-radius: 8px;
   font-size: 13px; padding: 9px 11px; font-weight: normal; line-height: 1.65;
 }
 textarea { display: block; resize: vertical }
-input, select { height: 38px }
-input, select { padding-block: 3px }
-select { cursor: pointer; text-overflow: ellipsis }
-select.plain { border: none; padding: 3px 10px 3px 0; height: 30px; color: var(--ink); font-weight: 550 }
+input { height: 38px }
+input { padding-block: 3px }
+.chat-controls .select-trigger.plain { width: auto; border: none; padding: 3px 10px 3px 0; height: 30px; color: var(--ink); font-weight: 550 }
 input[type=checkbox] { margin: 3px 3px 0 0; height: 16px; width: 16px; flex: none; accent-color: var(--green); cursor: pointer }
 input::placeholder, textarea::placeholder { color: #7a8e88 }
 hr { border: none; border-top: 1px solid var(--line); width: 100%; margin: 3px 0 }
@@ -350,7 +352,7 @@ dialog.terminal-dialog { width: min(552px,94vw) }
 .terminal .mode-info { margin-top: 9px }
 .terminal footer { align-items: center }
 .terminal footer small { margin-right: auto; flex: 1 }
-.compose select:has(option:checked:not([value=responses])) { max-width: 183px }
+.compose .select-trigger:not([data-value=responses]) { max-width: 183px }
 .compose .open-terminal { white-space: nowrap }
 .cli-key { border-bottom: 1px solid var(--line); padding-bottom: 12px; margin-bottom: 12px }
 @media (max-height: 680px) {

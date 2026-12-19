@@ -3,6 +3,7 @@ import { useState } from 'react'
 import {
   agentEngine, shortId, type ActiveGrant, type ID, type ProjectApproval, type ReviewHistory, type Task,
 } from './ipc'
+import { Select } from './select'
 import { useApp, type Modal } from './state'
 
 // Make invisible direction overrides in filenames and source visible before approval.
@@ -78,13 +79,14 @@ export function ProjectGrant({ modal }: { modal: Extract<Modal, { name: 'project
       </p>
       <label>
         写入与离线执行
-        <select
-          value={delegated ? 'delegated' : 'manual'} disabled={busy}
-          onChange={(e) => { confirm(false); delegate(e.target.value === 'delegated') }}
-        >
-          <option value="manual">每次由我批准</option>
-          <option value="delegated" disabled={!service.allowDelegation}>限时预授权上级审阅</option>
-        </select>
+        <Select
+          label="写入与离线执行" value={delegated ? 'delegated' : 'manual'} disabled={busy}
+          onChange={(value) => { confirm(false); delegate(value === 'delegated') }}
+          options={[
+            { value: 'manual', label: '每次由我批准' },
+            { value: 'delegated', label: '限时预授权上级审阅', disabled: !service.allowDelegation },
+          ]}
+        />
       </label>
       {delegated && (
         <div className="box grant-scope" onChange={() => confirm(false)}>
