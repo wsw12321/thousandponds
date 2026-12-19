@@ -27,6 +27,12 @@ CHROMIUM_PATH=/usr/bin/chromium npm run test:ui
 - `npm start` 自动准备内置引擎，构建并启动桌面应用，使用实际本机数据及系统服务。此入口与测试进程彼此独立。需要验证外部服务时，先确认费用、数据范围和授权。
 - `npm run tauri build` 构建应用。macOS 的系统钥匙串、登录启动、窗口恢复、签名、安装和长时间运行需按[验收计划](../docs/v1/实现与验收计划.md)在目标主机另验。
 
+## 验证百川阁接入
+
+按[使用说明](../docs/v1/桌面运行说明.md#一键接入百川阁)操作。千潭阁只向[协议指定版本](https://github.com/wsw12321/ai-hub/blob/5fc8789d2ae8bf1fa6b318144390b0c168e78219/docs/connect.md)对应的[网关](https://github.com/wsw12321/ai-hub/blob/5fc8789d2ae8bf1fa6b318144390b0c168e78219/docs/browser-cors.md)发起授权，采用 `thousandponds` 和 `千潭阁`。官方标记取决于服务器白名单，不验证安装包或客户端来源。
+
+`npm run test:ui -- connect.spec.ts` 用隔离浏览器与 Rust 回环服务测试接入。可将 `AI_HUB_ASSETS` 指向上述版本的 `internal/server/assets` 目录，加载原版授权页再次运行同一命令。两种方式均拦截公网请求，用本地模拟账户核验 PKCE、取消、未注册、错误配置和保存流程。只有测试进程启用 `connect-fixture`，桌面端不接收测试端口。
+
 ## 验证 Linux AppImage 中文输入
 
 在 Ubuntu 22.04 x86_64 打包前安装 `fcitx5-frontend-gtk3` 和 `ibus-gtk3`。请给项目使用独立的 Cargo 目标目录。Linux 打包前置命令在该目录的 `.tauri` 下准备锁定的工具，检查两种 GTK 3 前端、缓存和客户端库，再让原打包插件生成 AppImage。宿主模块可能依赖比包内 GLib 更新的符号，因此默认使用包内模块。显式设置的 `GTK_IM_MODULE_FILE` 仍然优先。桌面负责选择输入法并运行拼音引擎。
