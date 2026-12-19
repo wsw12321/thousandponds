@@ -9,6 +9,7 @@ import { CodexProcesses } from './processes'
 import { Interactive } from './interactive'
 import { GrantDetails, ProjectGrant, ReviewProject } from './project'
 import { UpdateSettings } from './updates'
+import { CredentialSettings } from './credentials'
 
 function Submit({ label, disabled, danger }: { label: string; disabled?: boolean; danger?: boolean }) {
   const { busy, show } = useApp()
@@ -342,7 +343,7 @@ function Settings() {
         <dt>本机后台</dt>
         <dd>{offline ? '连接已断开' : snapshot.workerRunning ? '运行中' : '已停止'}</dd>
         <dt>系统凭证库</dt>
-        <dd>{snapshot.keychainSupported ? '平台支持，使用时验证访问权限' : '不支持'}</dd>
+        <dd><CredentialSettings /></dd>
         <dt>登录时启动</dt>
         <dd>{snapshot.autostart === null ? '状态不可用' : snapshot.autostart ? '已开启' : '已关闭'}</dd>
       </dl>

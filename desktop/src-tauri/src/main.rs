@@ -14,6 +14,8 @@ use tauri_plugin_autostart::ManagerExt;
 use thousandponds_runtime::app::Autostart;
 use thousandponds_runtime::app::Desktop;
 
+#[cfg(target_os = "linux")]
+mod linux_credentials;
 mod terminal;
 mod update;
 #[cfg(any(windows, target_os = "linux", test))]
@@ -60,6 +62,10 @@ async fn dispatch<R: tauri::Runtime>(
 ) -> Result<Value, ()> {
     let host = desktop.inner().clone();
     Ok(tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        if let Some(reply) = linux_credentials::dispatch(&app, &request) {
+            return reply;
+        }
         if update::handles(&request) {
             return update::dispatch(&app, &host, request);
         }
@@ -76,6 +82,14 @@ async fn dispatch<R: tauri::Runtime>(
                 Ok(()) => json!({"ok": true, "id": null}),
                 Err(error) => json!({"ok": false, "error": error}),
             };
+        }
+        #[cfg(target_os = "linux")]
+        if request["op"] == "snapshot" {
+            let mut reply = host.dispatch(request);
+            if let Some(snapshot) = reply.get_mut("snapshot") {
+                snapshot["linuxCredentials"] = json!(true);
+            }
+            return reply;
         }
         host.dispatch(request)
     })
@@ -422,6 +436,26 @@ mod tests {
         let refused = invoke(&main, local, "dispatch", unauthorized).unwrap();
         assert_eq!(refused["ok"], false);
         assert!(refused["error"].is_string());
+        for op in [
+            "linux_credential_status",
+            "install_linux_credentials",
+            "activate_linux_credentials",
+        ] {
+            let request = json!({"op":op});
+            assert!(invoke(&other, local, "dispatch", request.clone()).is_err());
+            assert!(invoke(&main, "https://example.org/", "dispatch", request.clone()).is_err());
+            #[cfg(not(target_os = "linux"))]
+            assert_eq!(
+                invoke(&main, local, "dispatch", request).unwrap()["ok"],
+                false
+            );
+            for field in ["path", "shell", "command", "packages", "args", "authorized"] {
+                let bad = json!({"op":op, (field):"/tmp/fake;echo injected"});
+                let reply = invoke(&main, local, "dispatch", bad).unwrap();
+                assert_eq!(reply["ok"], false);
+                assert!(!reply.to_string().contains("injected"));
+            }
+        }
         let channel = json!({"op":"set_update_channel","channel":"preview"});
         assert!(invoke(&other, local, "dispatch", channel.clone()).is_err());
         assert!(invoke(&main, "https://example.org/", "dispatch", channel.clone()).is_err());
@@ -449,6 +483,10 @@ mod tests {
         assert_eq!(snapshot["assistants"].as_array().unwrap().len(), 1);
         assert_eq!(snapshot["assistants"][0]["id"], saved["id"]);
         assert_eq!(snapshot["workerRunning"], true);
+        assert_eq!(
+            snapshot.get("linuxCredentials").is_some(),
+            cfg!(target_os = "linux")
+        );
         host.shutdown();
     }
 }
