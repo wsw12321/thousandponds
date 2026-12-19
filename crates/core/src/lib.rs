@@ -115,11 +115,14 @@ impl Store {
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         match version {
             0 => tx.execute_batch(include_str!("schema.sql"))?,
-            1 | 2 => (),
+            1..=3 => (),
             _ => return Err(Error::Invalid("本地数据版本不兼容，请更新应用")),
         }
         if version < 2 {
             tx.execute_batch(include_str!("sessions_v2.sql"))?;
+        }
+        if version < 3 {
+            tx.execute_batch(include_str!("projects_v3.sql"))?;
         }
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS desktop_updates (
@@ -147,7 +150,7 @@ impl Store {
                 FOREIGN KEY(task_id,call_id) REFERENCES tool_calls(task_id,call_id)
              ) STRICT;",
         )?;
-        if migrate {
+        if version < 3 {
             require(
                 !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
                 "本地会话关联不一致，升级已回滚",

@@ -61,6 +61,7 @@ row_model!(Task {
     service_id,
     backend,
     phase,
+    project,
     prompt,
     status,
     result,

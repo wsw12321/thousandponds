@@ -119,3 +119,30 @@ fn broken_foreign_key_rolls_back_migration() {
         2
     );
 }
+
+#[test]
+fn v2_tasks_and_sessions_migrate_without_project_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v2.db");
+    let db = legacy(&path);
+    db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    db.execute_batch(include_str!("../src/sessions_v2.sql"))
+        .unwrap();
+    db.execute("UPDATE tasks SET phase='leaf' WHERE id='c'", [])
+        .unwrap();
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    let view = store.snapshot().unwrap();
+    assert_eq!(view.tasks.len(), 3);
+    assert!(view.tasks.iter().all(|task| !task.project));
+    assert_eq!(view.tasks[1].phase, Phase::Leaf);
+    assert_eq!(view.tasks[2].result.as_deref(), Some("答复"));
+    assert_eq!(store.recover().unwrap(), 0);
+    store.retry("c").unwrap();
+    let active = store.claim(4, 2).unwrap().unwrap();
+    assert!(store.project_grant(&active).unwrap().is_none());
+}

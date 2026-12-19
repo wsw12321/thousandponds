@@ -21,16 +21,28 @@ fn new_session(db: &Connection, assistant_id: &str, sid: &str) -> Result<String>
     Ok(session)
 }
 
+pub(crate) enum Origin<'a> {
+    Owner {
+        session: &'a str,
+        grant: Option<&'a str>,
+    },
+    Assignment(&'a Task),
+    Cli(Backend),
+}
+
 pub(crate) fn enqueue(
     db: &Connection,
     owner: &Assistant,
-    backend: Backend,
-    session: Option<&str>,
-    parent: Option<&Task>,
+    origin: Origin<'_>,
     prompt: &str,
     phase: Phase,
 ) -> Result<Task> {
     require(bounded(prompt, 16384), "任务内容需为 1 至 16384 个字符")?;
+    let (backend, session, parent, grant) = match origin {
+        Origin::Owner { session, grant } => (Backend::Responses, Some(session), None, grant),
+        Origin::Assignment(parent) => (Backend::Responses, None, Some(parent), None),
+        Origin::Cli(backend) => (backend, None, None, None),
+    };
     let tid = id();
     let tree_id = if let Some(parent) = parent {
         let tree: String =
@@ -65,8 +77,8 @@ pub(crate) fn enqueue(
     };
     db.execute(
         "INSERT INTO tasks(id,root_id,assistant_id,initiator_id,parent_id,tree_id,session_id,
-        service_id,backend,prompt,status,created_at,updated_at,phase)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'queued',?11,?11,?12)",
+        service_id,backend,prompt,status,created_at,updated_at,phase,project)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'queued',?11,?11,?12,?13)",
         params![
             tid,
             owner.root_id,
@@ -79,9 +91,16 @@ pub(crate) fn enqueue(
             backend,
             prompt,
             now(),
-            phase
+            phase,
+            parent.map_or(grant.is_some(), |task| task.project)
         ],
     )?;
+    if let Some(grant) = grant {
+        db.execute(
+            "INSERT INTO project_grants(tree_id,assistant_id,service_id,grant_id) VALUES(?1,?2,?3,?4)",
+            params![tid, owner.id, sid, grant],
+        )?;
+    }
     event(db, &tid, "queued", "任务已排队")?;
     task(db, &tid)
 }
@@ -126,6 +145,46 @@ fn wake(db: &Connection, child: &Task) -> Result<()> {
     Ok(())
 }
 
+// Validate the current execution token and the complete queued identity, then
+// resolve only the grant attached to this exact owner submission. The marker
+// and grant must agree even when a row is missing. An invalid binding cannot
+// be mistaken for the default, unprivileged chat mode.
+fn project_grant(db: &Connection, lease: &Lease) -> Result<Option<String>> {
+    let actor = leased(db, lease)?;
+    if actor != lease.task {
+        return Err(Error::Stale);
+    }
+    db.query_row(
+        "SELECT g.grant_id FROM tasks t
+         JOIN tasks top ON top.id=t.tree_id AND top.parent_id IS NULL
+         LEFT JOIN project_grants g ON g.tree_id=top.id
+         WHERE t.id=?1 AND t.tree_id=?2 AND top.project=t.project
+           AND ((t.project=0 AND g.tree_id IS NULL)
+             OR (t.project=1 AND g.assistant_id=top.assistant_id
+               AND g.service_id=top.service_id AND t.service_id=top.service_id
+               AND t.root_id=top.root_id
+               AND EXISTS(SELECT 1 FROM active_services
+                          WHERE id=g.service_id AND root_id=t.root_id AND configured=1)
+               AND NOT EXISTS (
+                 SELECT 1 FROM unfinished u LEFT JOIN assistants a ON a.id=u.assistant_id
+                 WHERE u.tree_id=top.id AND (u.project<>1 OR u.root_id<>top.root_id
+                   OR u.service_id IS NOT g.service_id OR a.service_id IS NOT g.service_id
+                   OR a.deleted_at IS NOT NULL))))",
+        [&actor.id, &lease.tree_id],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or(Error::Invalid("项目授权与任务或服务不一致，请重新选择项目"))
+}
+
+#[derive(Default)]
+struct Submission<'a> {
+    expected: Option<&'a str>,
+    allow_queue: bool,
+    recursive: Option<bool>,
+    grant: Option<&'a str>,
+}
+
 impl Store {
     pub fn submit(
         &self,
@@ -133,7 +192,7 @@ impl Store {
         session_id: Option<&str>,
         prompt: &str,
     ) -> Result<Task> {
-        self.submit_inner(assistant_id, session_id, prompt, None, false, None)
+        self.submit_inner(assistant_id, session_id, prompt, Submission::default())
     }
 
     /// Check the version displayed at confirmation inside the same transaction
@@ -149,9 +208,10 @@ impl Store {
             assistant_id,
             session_id,
             prompt,
-            Some(service_id),
-            false,
-            None,
+            Submission {
+                expected: Some(service_id),
+                ..Submission::default()
+            },
         )
     }
 
@@ -181,9 +241,43 @@ impl Store {
             assistant_id,
             session_id,
             prompt,
-            Some(service_id),
-            true,
-            recursive,
+            Submission {
+                expected: Some(service_id),
+                allow_queue: true,
+                recursive,
+                grant: None,
+            },
+        )
+    }
+
+    /// The trusted host has registered a one-tree authorization in memory.
+    /// Never accept a project path or scope from a tool or a previous turn.
+    pub fn submit_project(
+        &self,
+        assistant_id: &str,
+        session_id: Option<&str>,
+        prompt: &str,
+        service_id: &str,
+        recursive: Option<bool>,
+        grant: &str,
+    ) -> Result<Task> {
+        require(
+            (1..=128).contains(&grant.len())
+                && grant
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
+            "项目授权标识无效",
+        )?;
+        self.submit_inner(
+            assistant_id,
+            session_id,
+            prompt,
+            Submission {
+                expected: Some(service_id),
+                allow_queue: true,
+                recursive,
+                grant: Some(grant),
+            },
         )
     }
 
@@ -192,10 +286,14 @@ impl Store {
         assistant_id: &str,
         session_id: Option<&str>,
         prompt: &str,
-        expected: Option<&str>,
-        allow_queue: bool,
-        recursive: Option<bool>,
+        options: Submission<'_>,
     ) -> Result<Task> {
+        let Submission {
+            expected,
+            allow_queue,
+            recursive,
+            grant,
+        } = options;
         self.write(|db| {
             let owner = assistant(db, assistant_id)?;
             let sid = owner
@@ -238,7 +336,7 @@ impl Store {
             } else {
                 Phase::Standard
             };
-            enqueue(db, &owner, Backend::Responses, Some(&session), None, prompt, phase)
+            enqueue(db, &owner, Origin::Owner { session: &session, grant }, prompt, phase)
         })
     }
 
@@ -249,9 +347,7 @@ impl Store {
             enqueue(
                 db,
                 &assistant(db, assistant_id)?,
-                backend,
-                None,
-                None,
+                Origin::Cli(backend),
                 prompt,
                 Phase::Standard,
             )
@@ -264,9 +360,9 @@ impl Store {
         self.write(|db| {
             // FIFO within a session, even across interruption and resumption.
             // Only one-shot CLI tasks run without a session.
-            let next: Option<(String, String)> = db
+            let next: Option<(String, String, String)> = db
                 .query_row(
-                    "SELECT t.id,t.root_id FROM tasks t JOIN assistants a ON a.id=t.root_id
+                    "SELECT t.id,t.root_id,t.tree_id FROM tasks t JOIN assistants a ON a.id=t.root_id
                  WHERE t.status='queued' AND (SELECT count(*) FROM tasks WHERE status='running')<?1
                  AND (SELECT count(*) FROM tasks r WHERE r.status='running' AND r.root_id=t.root_id)<?2
                  AND NOT EXISTS (SELECT 1 FROM tasks prev
@@ -274,15 +370,15 @@ impl Store {
                     AND prev.status IN ('queued','running','waiting','interrupted'))
                  ORDER BY a.last_turn,t.rowid LIMIT 1",
                     [global, per_root],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let Some((tid, root)) = next else { return Ok(None) };
+            let Some((tid, root, tree_id)) = next else { return Ok(None) };
             let token = id();
             db.execute("UPDATE tasks SET status='running',token=?1,updated_at=?2 WHERE id=?3", params![token, now(), tid])?;
             event(db, &tid, "running", "任务开始执行")?;
             db.execute("UPDATE assistants SET last_turn=(SELECT max(seq) FROM events) WHERE id=?1", [root])?;
-            Ok(Some(Lease { task: task(db, &tid)?, token }))
+            Ok(Some(Lease { task: task(db, &tid)?, token, tree_id }))
         })
     }
 
@@ -292,6 +388,31 @@ impl Store {
             [&lease.task.id, &lease.token],
             |r| r.get(0),
         )?)
+    }
+
+    /// Resolving an ID never grants filesystem access. The host must also
+    /// find and revalidate its matching in-memory capability before use.
+    pub fn project_grant(&self, lease: &Lease) -> Result<Option<String>> {
+        let mut db = self.connect()?;
+        let tx = db.transaction()?;
+        project_grant(&tx, lease)
+    }
+
+    /// A trusted host supplies a sanitized summary, never file or process
+    /// contents. Coordinators may check a grant but cannot report execution.
+    pub fn record_project(&self, lease: &Lease, detail: &str) -> Result<()> {
+        require(
+            bounded(detail, 1024) && !detail.chars().any(char::is_control),
+            "项目操作摘要无效",
+        )?;
+        self.write(|db| {
+            require(
+                project_grant(db, lease)?.is_some()
+                    && matches!(lease.task.phase, Phase::Standard | Phase::Leaf),
+                "未授权此任务执行项目操作",
+            )?;
+            event(db, &lease.task.id, "project", detail)
+        })
     }
 
     pub fn record(&self, lease: &Lease, kind: &str, detail: &str) -> Result<()> {
@@ -397,6 +518,24 @@ impl Store {
     /// Call once, after taking the process lock and before starting any workers.
     pub fn recover(&self) -> Result<usize> {
         self.write(|db| {
+            // Every project capability lives only in the prior process. Fail
+            // the whole unfinished tree together, including suspended parents
+            // and interrupted leaves, without resuming or blocking follow-ups.
+            let expired = list(
+                db,
+                "SELECT id FROM unfinished WHERE project=1 ORDER BY created_at,id",
+                [],
+                |r| r.get::<_, String>(0),
+            )?;
+            for tid in &expired {
+                transition(
+                    db,
+                    tid,
+                    Status::Failed,
+                    Some("重启后项目授权已失效，请检查已有变更并重新选择项目发送任务"),
+                    "项目授权已失效，未继续执行",
+                )?;
+            }
             let ids = list(
                 db,
                 "SELECT id FROM tasks WHERE status='running'
@@ -413,7 +552,7 @@ impl Store {
                     "重启后不自动重发",
                 )?;
             }
-            Ok(ids.len())
+            Ok(expired.len() + ids.len())
         })
     }
 
