@@ -51,7 +51,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential curl wget file libwebkit2gtk-4.1-dev \
-            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev squashfs-tools libfuse2 patchelf
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev squashfs-tools libfuse2 patchelf \
+            fcitx5-frontend-gtk3 ibus-gtk3
       - name: Use the native Rust target
         shell: pwsh
         run: |

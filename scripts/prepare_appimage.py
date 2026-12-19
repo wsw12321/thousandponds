@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 PLUGIN = "linuxdeploy-plugin-appimage-x86_64/linuxdeploy-plugin-appimage.AppImage"
@@ -15,20 +16,25 @@ HOOK = "apprun-hooks/linuxdeploy-plugin-gtk.sh"
 # Tauri CLI 2.13.1 generates this assignment after copying usr/ from appimage.files.
 # Installing a second file there cannot run before, or override, this assignment.
 ASSIGNMENT = 'export GTK_IM_MODULE_FILE="$APPDIR//usr/lib/gtk-3.0/3.0.0/immodules.cache"'
-SELECTION = '''if [[ ! -v GTK_IM_MODULE_FILE ]]; then
-    export GTK_IM_MODULE_FILE="$APPDIR//usr/lib/gtk-3.0/3.0.0/immodules.cache"
-    for _ponds_lib in /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib; do
-        _ponds_cache="$_ponds_lib/gtk-3.0/3.0.0/immodules.cache"
-        if [[ -f "$_ponds_cache" && -r "$_ponds_cache" && -s "$_ponds_cache" ]]; then
-            export GTK_IM_MODULE_FILE="$_ponds_cache"
-            break
-        fi
-    done
-    unset _ponds_lib _ponds_cache
-fi'''
+SELECTION = f'if [[ ! -v GTK_IM_MODULE_FILE ]]; then\n    {ASSIGNMENT}\nfi'
+MODULES = (("fcitx5", "libFcitx5GClient.so.2"), ("ibus", "libibus-1.0.so.5"))
+
+
+def check_modules(appdir):
+    # Host modules can require newer GLib symbols than the bundled libraries.
+    # The desktop still chooses the input method and runs the actual engine.
+    lib = appdir / "usr/lib"
+    gtk = lib / "gtk-3.0/3.0.0"
+    cache = (gtk / "immodules.cache").read_text(encoding="utf-8")
+    for name, client in MODULES:
+        filename = f"im-{name}.so"
+        if (f'"{filename}"' not in cache or f'"{name}" ' not in cache
+                or not (gtk / "immodules" / filename).is_file() or not (lib / client).is_file()):
+            raise ValueError(f"Missing {filename} or {client}. Install fcitx5-frontend-gtk3 and ibus-gtk3.")
 
 
 def configure_gtk(appdir):
+    check_modules(appdir)
     hook = appdir / HOOK
     original = hook.read_text(encoding="utf-8")
     if original.splitlines().count(ASSIGNMENT) != 1 or original.count("GTK_IM_MODULE_FILE") != 1:
@@ -57,19 +63,26 @@ def install():
             raise ValueError(f"Incorrect pinned AppImage tool: {name}")
         dest = tools / name
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if name == PLUGIN:
-            command = shlex.join([sys.executable, "-IB", str(Path(__file__).resolve()), str(source)])
-            dest.write_text(f'#!/bin/sh\nexec {command} "$@"\n', encoding="utf-8")
-        else:
-            shutil.copyfile(asset, dest)
-        dest.chmod(0o700)
+        # Replace only the target-local copy. Never write through an existing
+        # link or leave the launcher half-written if the build is interrupted.
+        with tempfile.TemporaryDirectory(dir=dest.parent) as stage:
+            tmp = Path(stage) / dest.name
+            if name == PLUGIN:
+                command = shlex.join([sys.executable, "-IB", str(Path(__file__).resolve()), str(source)])
+                tmp.write_text(f'#!/bin/sh\nexec {command} "$@"\n', encoding="utf-8")
+            else:
+                shutil.copyfile(asset, tmp)
+            tmp.chmod(0o700)
+            tmp.replace(dest)
 
 
 def output(source, args):
     # Forward linuxdeploy's discovery queries unchanged. Intervene only when
     # the AppDir is complete, before the pinned plugin creates the SquashFS.
-    if "--appdir" in args:
-        configure_gtk(Path(args[args.index("--appdir") + 1]))
+    if len(args) == 2 and args[0] == "--appdir":
+        configure_gtk(Path(args[1]))
+    elif args not in (["--plugin-api-version"], ["--plugin-type"]):
+        raise ValueError("Unexpected linuxdeploy output plugin arguments")
     os.environ["LDAI_RUNTIME_FILE"] = str(source / "runtime-x86_64")
     os.execv(source / PLUGIN, [str(source / PLUGIN), *args])
 
