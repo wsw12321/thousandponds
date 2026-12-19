@@ -103,6 +103,8 @@ fn gateway_reply(
         let mut size = None;
         let mut auth = false;
         let mut anthropic_version = false;
+        let mut request_id = None;
+        let mut accepts_stream = false;
         for line in reader.by_ref().lines() {
             let line = line.unwrap();
             if line.is_empty() {
@@ -126,6 +128,13 @@ fn gateway_reply(
             if name.eq_ignore_ascii_case("content-length") {
                 size = Some(value.trim().parse::<usize>().unwrap());
             }
+            if name.eq_ignore_ascii_case("x-client-request-id") {
+                assert!(request_id.is_none());
+                request_id = Some(Uuid::parse_str(value.trim()).unwrap());
+            }
+            if name.eq_ignore_ascii_case("accept") {
+                accepts_stream = value.trim() == "text/event-stream";
+            }
         }
         assert!(auth);
         assert_eq!(anthropic_version, kind == Protocol::Claude);
@@ -133,7 +142,14 @@ fn gateway_reply(
         reader.read_exact(&mut data).unwrap();
         assert!(!std::str::from_utf8(&data).unwrap().contains(KEY));
         let _ = stream.write_all(reply.as_bytes());
-        serde_json::from_slice(&data).unwrap()
+        let request: Value = serde_json::from_slice(&data).unwrap();
+        if kind == Protocol::Openai && request["stream"] == true {
+            assert!(accepts_stream);
+            assert_eq!(request_id.unwrap().get_version_num(), 4);
+        } else {
+            assert!(request_id.is_none());
+        }
+        request
     });
     (addr, server)
 }
@@ -1090,6 +1106,7 @@ fn coordinator_requires_consistent_response_identity_and_one_complete_message() 
         json!({"type":"codex.response.metadata","response":{"status":"failed"}}),
         json!({"type":"keepalive","item":{"type":"function_call","arguments":KEY}}),
         json!({"type":"response.function_call_arguments.done","arguments":KEY}),
+        json!({"type":"response.reasoning_unknown.failed","message":KEY}),
         json!({"type":"response.custom_tool_call_input.done","input":KEY}),
         json!({"type":format!("codex.unknown.{KEY}")}),
         json!({"type":"response.refusal.done","refusal":KEY}),
@@ -1097,7 +1114,9 @@ fn coordinator_requires_consistent_response_identity_and_one_complete_message() 
         json!({"type":"error","code":"server_is_overloaded","message":KEY}),
     ] {
         let result = responses_stream(&[metadata.clone(), done(answer.clone()), bad, end.clone()]);
-        assert!(matches!(result, Err(TurnError::Failed(e)) if !e.contains(KEY)));
+        assert!(
+            matches!(result, Err(TurnError::Failed(e)) if !e.contains(KEY) && e.contains("客户端请求 ID"))
+        );
     }
     assert!(responses_stream(&[metadata, end.clone()]).is_err());
     let left = message(r#"{"kind":"leaf","#);

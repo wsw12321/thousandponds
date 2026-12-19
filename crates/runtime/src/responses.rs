@@ -57,6 +57,15 @@ pub enum TurnError {
     Interrupted(String),
 }
 
+impl TurnError {
+    pub(crate) fn map_message(self, format: impl FnOnce(String) -> String) -> Self {
+        match self {
+            Self::Failed(message) => Self::Failed(format(message)),
+            Self::Interrupted(message) => Self::Interrupted(format(message)),
+        }
+    }
+}
+
 fn protocol() -> TurnError {
     TurnError::Failed("供应商未返回完整、符合所选协议的结果".into())
 }
@@ -740,7 +749,7 @@ fn send(
             payload
         }
     };
-    let response = post(service, key, endpoint, timeout, &payload)?;
+    let response = post(service, key, endpoint, timeout, &payload, None)?;
     // Some compatible gateways ignore stream=true and answer with plain JSON.
     // Consume the existing response exactly once, never resend a paid request.
     if let Some(on_text) = on_text
@@ -762,6 +771,7 @@ fn post(
     endpoint: Url,
     timeout: Duration,
     payload: &Value,
+    client_request_id: Option<Uuid>,
 ) -> Result<Response, TurnError> {
     key.check_destination(&service.url, &service.model)
         .map_err(TurnError::Failed)?;
@@ -779,7 +789,14 @@ fn post(
         .connect_timeout(Duration::from_secs(10))
         .build()
         .map_err(|_| TurnError::Failed("无法初始化安全连接".into()))?;
-    let response = authorize(client.post(endpoint), service.protocol, key)?
+    let mut request = authorize(client.post(endpoint), service.protocol, key)?;
+    if let Some(id) = client_request_id {
+        request = request.header("X-Client-Request-Id", id.to_string());
+    }
+    if service.protocol == Protocol::Openai && payload["stream"] == true {
+        request = request.header(header::ACCEPT, "text/event-stream");
+    }
+    let response = request
         .timeout(timeout)
         .header(header::CONTENT_TYPE, "application/json")
         .body(body)
@@ -799,7 +816,10 @@ fn post(
         _ => Some("服务请求失败，请检查端点、模型与协议兼容性"),
     };
     if let Some(message) = message {
-        return Err(TurnError::Failed(message.into()));
+        return Err(TurnError::Failed(format!(
+            "HTTP {} · {message}",
+            response.status().as_u16()
+        )));
     }
     Ok(response)
 }

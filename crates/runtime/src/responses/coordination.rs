@@ -5,9 +5,10 @@ use super::{
     decode, interrupted, is_stream, parse_response, post, protocol, read_json, stream,
 };
 use crate::discovery;
-use reqwest::Url;
+use reqwest::{Url, blocking::Response};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use uuid::Uuid;
 
 pub(crate) fn coordinate(
     service: &Service,
@@ -87,7 +88,18 @@ fn request(
             payload["max_tokens"] = json!(4096);
         }
     }
-    let response = post(service, key, url, DEADLINE, &payload)?;
+    // Use a fresh local correlation id, never a gateway-supplied header,
+    // response id, model text or other arbitrary data in persistent errors.
+    let id = (service.protocol == Protocol::Openai).then(Uuid::new_v4);
+    post(service, key, url, DEADLINE, &payload, id)
+        .and_then(|response| read_reply(response, service, key))
+        .map_err(|err| match id {
+            Some(id) => err.map_message(|message| format!("{message}（客户端请求 ID {id}）")),
+            None => err,
+        })
+}
+
+fn read_reply(response: Response, service: &Service, key: &ApiKey) -> Result<String, TurnError> {
     let text = if service.protocol == Protocol::Openai {
         if is_stream(&response) {
             read_stream(response)?
@@ -101,12 +113,14 @@ fn request(
             parse_response(&read_json(response)?, service, key, &[])?
         };
         let Turn::Final(text) = turn else {
-            return Err(protocol());
+            return Err(unexpected_tool());
         };
         text
     };
     if !bounded(&text, MAX_RESULT, key) || sensitive(&text, key) {
-        return Err(protocol());
+        return Err(TurnError::Failed(
+            "协调回复包含敏感内容、无效字符或超出长度限制".into(),
+        ));
     }
     Ok(text)
 }

@@ -349,7 +349,7 @@ fn failed_planning_stream(events: &[Value], diagnostic: &str) {
     let (mut socket, request) = gateway.receive("/custom/v1");
     assert_eq!(coordination_input(&request)["prompt"], PROMPT);
     let mut response = String::from(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Request-Id: private-upstream-id\r\nConnection: close\r\n\r\n",
     );
     for event in events {
         let kind = event["type"].as_str().unwrap();
@@ -387,6 +387,8 @@ fn failed_planning_stream(events: &[Value], diagnostic: &str) {
             );
             let message = root["result"].as_str().unwrap();
             assert!(!message.contains(PROMPT));
+            assert!(message.contains("评估拆分 · OpenAI Responses"));
+            assert!(!visible.contains("private-upstream-id"));
             assert!(
                 message.contains(diagnostic),
                 "expected {diagnostic}, got {message}"
@@ -406,6 +408,38 @@ fn failed_planning_stream(events: &[Value], diagnostic: &str) {
 fn planning_message(decision: Value) -> Value {
     json!({"type":"message","role":"assistant","status":"completed",
         "content":[{"type":"output_text","text":decision.to_string()}]})
+}
+
+#[test]
+fn desktop_planner_does_not_retry_or_execute_after_metadata_and_an_error_or_tool() {
+    let metadata = json!({"type":"response.metadata","response_id":"resp_1","sequence_number":2,
+        "metadata":{"openai_chatgpt_moderation_metadata":{"prompt":{"omnimod":{"protection_type":"omnimod"}}}}});
+    failed_planning_stream(
+        &[
+            json!({"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}),
+            json!({"type":"response.in_progress","response":{"id":"resp_1","status":"in_progress"}}),
+            metadata.clone(),
+            json!({"type":"error","code":"server_is_overloaded","message":PRIVATE}),
+        ],
+        "生成失败",
+    );
+    failed_planning_stream(
+        &[
+            metadata.clone(),
+            json!({"type":"response.output_item.done","item":{"type":"function_call",
+                "name":"delegate_batch","arguments":plan(PROMPT).to_string()}}),
+            json!({"type":"response.completed","response":{"id":"resp_1"}}),
+        ],
+        "工具调用",
+    );
+    failed_planning_stream(
+        &[
+            metadata,
+            json!({"type":"response.output_item.done","item":planning_message(json!({"kind":"leaf","reason":PRIVATE,"extra":true}))}),
+            json!({"type":"response.completed","response":{"id":"resp_1"}}),
+        ],
+        "拆分或叶子 JSON",
+    );
 }
 
 #[test]
