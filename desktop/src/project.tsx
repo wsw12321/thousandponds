@@ -10,6 +10,8 @@ const visible = (text: string) => text.replace(
   /[\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/gu,
   (ch) => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'),
 )
+// SQLite review events identify their host-generated request by its UUID prefix.
+const reviewId = (id: ID) => '#' + id.slice(0, 8)
 const expiry = (ms: number) => new Date(ms).toLocaleTimeString('zh-CN', { hour12: false })
 
 // Display the exact allowlisted invocation. IPC accepts only the command's ID.
@@ -264,7 +266,7 @@ export function ReviewRecords({ taskId }: { taskId: ID }) {
       {items.map((item) => (
         <details key={item.id} className="box">
           <summary>{visible(item.action)} · {visible(item.outcome)}</summary>
-          {item.rootId && <small>源泉 · {visible(who(item.rootId))} · #{shortId(item.id)}</small>}
+          {item.rootId && <small>源泉 · {visible(who(item.rootId))} · {reviewId(item.id)}</small>}
           <ReviewChain item={item} />
         </details>
       ))}
@@ -323,7 +325,7 @@ export function ReviewProject({ approval }: { approval: ProjectApproval }) {
         <dt>任务</dt>
         <dd className="project-prompt">#{shortId(taskId)} · {visible(task.prompt)}</dd>
         {sessionId && <><dt>会话</dt><dd>#{shortId(sessionId)}</dd></>}
-        {expiresAt !== undefined && <><dt>答复期限</dt><dd>{expiry(expiresAt)}</dd></>}
+        {expiresAt !== undefined && <><dt>答复期限</dt><dd>{expiry(expiresAt)} · 申请 {reviewId(id)}</dd></>}
         {!question && <><dt>本次操作</dt><dd><strong>{visible(action)}</strong></dd></>}
       </dl>
       <pre className="box copy project-detail" tabIndex={0}>{visible(detail)}</pre>
