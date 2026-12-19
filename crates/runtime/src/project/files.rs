@@ -44,17 +44,6 @@ fn allowed(name: &str) -> bool {
         "nul",
         "conin$",
         "conout$",
-        "id_rsa",
-        "id_ed25519",
-        "id_ecdsa",
-        "id_dsa",
-        "auth",
-        "env",
-        "token",
-        "tokens",
-        "oauth",
-        "cookies",
-        "key",
         "node_modules",
         "target",
         "dist",
@@ -68,7 +57,29 @@ fn allowed(name: &str) -> bool {
                 matches!(n, "¹" | "²" | "³") || n.len() == 1 && n.as_bytes()[0].is_ascii_digit()
             })
         })
-        && ![
+        && !sensitive_component(&name)
+}
+
+// A sensitive ancestor is still private when the picker starts inside it.
+// Do not rely solely on checks relative to the model's chosen root.
+fn sensitive_component(name: &str) -> bool {
+    let name = name.trim_start_matches('.').to_ascii_lowercase();
+    let stem = name.split('.').next().unwrap().trim_end();
+    [
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "auth",
+        "env",
+        "token",
+        "tokens",
+        "oauth",
+        "cookies",
+        "key",
+    ]
+    .contains(&stem)
+        || [
             "credential",
             "password",
             "secret",
@@ -261,6 +272,22 @@ impl Before {
         }
         let dir = parents.last().ok_or(DENIED)?;
         let file = dir.child(name)?;
+        // Atomic rename can otherwise replace a read-only file using only
+        // permission to write its directory. Recheck on every capture.
+        if let Some(target) = &file {
+            let metadata = target.file.metadata().map_err(|_| DENIED)?;
+            if metadata.permissions().readonly() {
+                return Err(DENIED.into());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                // SAFETY: geteuid takes no arguments and has no preconditions.
+                if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o200 == 0 {
+                    return Err(DENIED.into());
+                }
+            }
+        }
         let chain = parents
             .iter()
             .chain(file.iter())
@@ -307,6 +334,10 @@ impl Root {
                 [
                     "com.water555.thousandponds",
                     ".git",
+                    ".github",
+                    ".vscode",
+                    ".idea",
+                    ".cargo",
                     ".codex",
                     ".ssh",
                     ".aws",
@@ -323,6 +354,7 @@ impl Root {
                 ]
                 .iter()
                 .any(|name| c.eq_ignore_ascii_case(name))
+                    || c.to_str().is_some_and(sensitive_component)
             })
         {
             return Err(SCOPE.into());
@@ -999,6 +1031,21 @@ mod tests {
         assert_eq!(root.read(file).unwrap(), "const answer = 42;");
         root.write("test.js", "test()", &new).unwrap();
         assert_eq!(root.read("test.js").unwrap(), "test()");
+    }
+
+    #[test]
+    fn a_read_only_file_cannot_be_replaced_using_directory_permissions() {
+        let (_temp, path, root) = project();
+        let file = "src/main.js";
+        let before = root.previous(file).unwrap();
+        let original = fs::metadata(path.join(file)).unwrap().permissions();
+        let mut protected = original.clone();
+        protected.set_readonly(true);
+        fs::set_permissions(path.join(file), protected).unwrap();
+        assert!(root.previous(file).is_err());
+        assert!(root.write(file, "unapproved", &before).is_err());
+        assert_eq!(root.read(file).unwrap(), before.text().unwrap());
+        fs::set_permissions(path.join(file), original).unwrap();
     }
 
     #[test]

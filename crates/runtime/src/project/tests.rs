@@ -187,7 +187,16 @@ fn reject_sensitive_roots_and_invalid_git_markers() {
     let dir = tempfile::tempdir().unwrap();
     let safe = directory(dir.path(), "safe");
     let projects = Projects::default();
-    for name in [".ssh/repo", ".aws", ".codex/private", ".git/objects"] {
+    for name in [
+        ".ssh/repo",
+        ".aws",
+        ".codex/private",
+        ".git/objects",
+        ".github/workflows",
+        "credentials",
+        "secrets/src",
+        "oauth/personal",
+    ] {
         let other = directory(dir.path(), name);
         assert!(projects.select_many(&[safe.clone(), other]).is_err());
     }
