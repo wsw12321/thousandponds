@@ -291,6 +291,19 @@ function currentReview(approval: ProjectApproval, task: Task, tasks: Task[]) {
   return head.id === approval.treeId
 }
 
+export function TaskQuestion({ task }: { task: Task }) {
+  const { snapshot, show } = useApp()
+  if (task.status !== 'running' || task.autonomous) return null
+  const approval = snapshot.projectApprovals?.find((a) =>
+    a.kind === 'question' && a.taskId === task.id && currentReview(a, task, snapshot.tasks))
+  if (!approval) return null
+  return (
+    <button className="text" aria-haspopup="dialog" onClick={() => show({ name: 'review', approval })}>
+      等待答复技术询问 · 查看问题
+    </button>
+  )
+}
+
 export function ReviewProject({ approval }: { approval: ProjectApproval }) {
   const { snapshot, who, busy, write, show } = useApp()
   const [answer, setAnswer] = useState('')

@@ -3,6 +3,8 @@ import { useLayoutEffect, useMemo, useRef } from 'react'
 import { dateTime, phases, unfinished, type Assistant, type ID, type Snapshot, type Task } from './ipc'
 import { Jump, Status } from './shared'
 import { useApp } from './state'
+import { TaskExecution } from './processes'
+import { TaskQuestion } from './project'
 
 function indexProgress(snapshot: Snapshot) {
   const tools = new Map<ID, Snapshot['events']>()
@@ -101,6 +103,8 @@ export function Conversation({ assistant, tasks }: { assistant: Assistant; tasks
                   </button>
                 )}
               </div>
+              <TaskExecution task={task} />
+              <TaskQuestion task={task} />
               {task.autonomous && <small className="autonomous-label">完全自主模式 · 仅技术判断</small>}
               {audit && (
                 <details className="review-progress">
@@ -112,7 +116,7 @@ export function Conversation({ assistant, tasks }: { assistant: Assistant; tasks
               )}
               {task.project && (
                 <div className="tool-progress">
-                  <strong>项目任务</strong>
+                  <strong>项目任务</strong>{!activity && ' · 本级暂无项目操作记录'}
                   {activity && (
                     <ol>
                       {activity.map((event) => <li key={event.seq}>{event.detail}</li>)}
@@ -136,7 +140,10 @@ export function Conversation({ assistant, tasks }: { assistant: Assistant; tasks
                   onClick={() => open(child)}
                 >
                   <GitBranch size={14} />
-                  <span className="cut grow">{who(child.assistantId)} · {child.prompt}</span>
+                  <span className="grow">
+                    <span className="cut">{who(child.assistantId)} · {child.prompt}</span>
+                    <TaskExecution task={child} compact />
+                  </span>
                   <Status task={child} />
                   <ChevronRight size={14} />
                 </button>

@@ -14,8 +14,8 @@ import {
   unfinished,
 } from './ipc'
 import { useApp, type View } from './state'
-import { CodexProcesses } from './processes'
-import { ReviewRecords } from './project'
+import { CodexProcesses, TaskExecution } from './processes'
+import { ReviewRecords, TaskQuestion } from './project'
 import { Empty, Jump, PageTitle, SearchBox, Status } from './shared'
 
 function OwnerSelect({ owner, change }: { owner: string; change: (value: string) => void }) {
@@ -162,8 +162,9 @@ function TaskBranch({ task, selected, change }: { task: Task; selected: ID; chan
     <li>
       <button aria-pressed={task.id === selected} onClick={() => change(task.id)}>
         <GitBranch size={14} />
-        <span className="cut">
-          {who(task.assistantId)} · {task.prompt}
+        <span className="grow">
+          <span className="cut">{who(task.assistantId)} · {task.prompt}</span>
+          <TaskExecution task={task} compact />
         </span>
         <Status task={task} />
       </button>
@@ -236,6 +237,8 @@ function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
           </Jump>
         )}
       </div>
+      <TaskExecution task={t} />
+      <TaskQuestion task={t} />
       <dl>
         <dt>执行助手</dt>
         <dd>{who(t.assistantId)}</dd>
@@ -244,7 +247,15 @@ function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
         {t.backend === 'responses' && (
           <><dt>技术询问</dt><dd>{t.autonomous ? '完全自主模式' : '必要时由源泉向我提问'}</dd></>
         )}
-        {t.project && <><dt>执行范围</dt><dd>项目任务 · 仅本次任务树</dd></>}
+        {t.backend === 'responses' && (
+          <>
+            <dt>执行范围</dt>
+            <dd>{t.project === undefined ? '暂无项目授权记录' : t.project
+              ? '项目任务 · 仅本次任务树 · ' + (events.some((e) => e.kind === 'project')
+                ? '本级操作见执行记录' : '本级暂无项目操作记录')
+              : '本次未授权项目。若需访问本机目录，请为新任务点「选择项目」，选择 Git 根目录并确认授权。旧任务不会重跑。'}</dd>
+          </>
+        )}
         {t.phase && t.phase !== 'standard' && (
           <>
             <dt>递归委派</dt>
@@ -266,7 +277,7 @@ function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
         {t.serviceId && (
           <>
             <dt>服务版本</dt>
-            <dd>{shortId(t.serviceId)}</dd>
+            <dd>{shortId(t.serviceId)} · {service ? <bdi>{service.model}</bdi> : '原绑定已不可用'}</dd>
           </>
         )}
         <dt>提交时间</dt>
@@ -368,6 +379,7 @@ export function TaskPage({ view }: { view: Extract<View, { name: 'tasks' }> }) {
                 <small>
                   {(t.serviceId && services.get(t.serviceId)) || tools[t.backend]} · {dateTime(t.createdAt)}
                 </small>
+                <TaskExecution task={t} compact />
               </button>
             ))}
           </div>

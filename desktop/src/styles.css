@@ -154,6 +154,8 @@ ul, ol { list-style: none }
   border-radius: 15px 15px 4px 15px; padding: 12px 17px; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere }
 .answer .copy { margin-top: 10px }
 .answer small { flex-shrink: 0 }
+.task-execution { display: block; margin-top: 5px; overflow-wrap: anywhere }
+.task-tree button .grow { text-align: left }
 .answer > .text { margin-top: 12px }
 .answer .red { white-space: nowrap }
 .live::after { content: ""; display: inline-block; background: var(--green); margin-left: 4px; width: 2px; height: 1em; vertical-align: middle }

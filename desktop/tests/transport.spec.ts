@@ -474,8 +474,12 @@ test('递归会话中仅叶子任务展示关联的 Codex 进程和实际运行�
   }
   await connect(page, async () => ({ ok: true, snapshot }))
   await page.getByRole('button', { name: root.name, exact: true }).click()
+  await expect(page.locator('.answer > .task-execution')).toContainText('后台协调，不启动 Codex')
+  await expect(page.locator('.subtask').filter({ hasText: '校对员' })).toContainText('本机 Codex 执行中 · PID 417')
   await page.locator('.subtask').filter({ hasText: '校对员' }).click()
   await expect(page.locator('.assignment')).toContainText('来自助手 · 测试对象')
+  await expect(page.locator('.answer > .task-execution')).toContainText('本机 Codex 执行中 · PID 417')
+  await expect(page.getByLabel('执行方式').locator('option:checked')).toContainText('内置 Codex')
   await page.getByRole('button', { name: '查看任务记录' }).click()
   const task = page.locator('.task-info')
   await expect(task).toContainText('叶子执行')
@@ -486,6 +490,87 @@ test('递归会话中仅叶子任务展示关联的 Codex 进程和实际运行�
   await task.locator('.task-tree').getByText(/编校书稿/).click()
   await expect(task).toContainText('协调汇总')
   await expect(run).toHaveCount(0)
+})
+
+test('分派聊天保留真实来源和未授权提示，选项目仅影响下一次提交', async ({ page }) => {
+  const snapshot = sample()
+  const root = snapshot.assistants[0]
+  snapshot.services[0].allowDelegation = true
+  snapshot.assistants.push({ ...root, id: 'child', name: '助理', parentId: root.id, creatorId: root.id })
+  snapshot.sessions.push({ id: 'chat', assistantId: 'child', serviceId: 'v1', createdAt: 0 })
+  snapshot.tasks.push({
+    id: 'reply', rootId: root.id, assistantId: 'child', initiatorId: root.id, parentId: 'dispatch',
+    sessionId: 'chat', serviceId: 'v1', backend: 'responses', phase: 'standard', project: false,
+    prompt: '查看目录文件名', status: 'succeeded', result: '没有文件系统访问工具', createdAt: 0, updatedAt: 1,
+  })
+  const run = {
+    id: 2, taskId: 'reply', source: 'local' as const, pid: 415, startedAt: 0, endedAt: 1,
+    exitCode: 0, status: 'succeeded' as const, reason: null,
+  }
+  snapshot.codexProcesses.push(run, { ...run, id: 1, source: 'bundled', status: 'interrupted' })
+  const changes: Command[] = []
+  await connect(page, async (req) => {
+    if (req.op === 'snapshot') return { ok: true, snapshot }
+    changes.push(req)
+    return { ok: true, project: { id: 'new', path: '/test/repo' } }
+  })
+  await page.getByRole('button', { name: '助理', exact: true }).click()
+  const answer = page.locator('.answer')
+  await expect(answer.locator('.badge')).toHaveText('回复已完成')
+  await expect(answer).toContainText('本机 Codex 已回复 · PID 415')
+  await expect(answer).toContainText('未授权项目，未读取本地文件')
+  await expect(page.locator('.foot')).toContainText('授权新任务')
+  await page.getByRole('button', { name: '选择项目', exact: true }).click()
+  await expect(page.locator('.project-path')).toContainText('/test/repo')
+  await expect(answer).toContainText('未授权项目，未读取本地文件')
+  await expect(page.getByLabel('任务文本')).toHaveValue('')
+  snapshot.codexProcesses = []
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect(answer).toContainText('暂无 Codex 进程记录')
+  await expect(answer).not.toContainText('内置 Codex')
+  await answer.getByText('查看任务记录').click()
+  const details = page.locator('.task-info')
+  await expect(details).toContainText('未授权项目，未读取本地文件')
+  await expect(details).toContainText('旧任务不会重跑')
+  expect(changes).toEqual([{ op: 'pick_project' }])
+})
+
+test('评估拆分失败与执行器未确认启动分开显示，技术询问可在该轮查看', async ({ page }) => {
+  const snapshot = sample()
+  snapshot.services[0].allowDelegation = true
+  snapshot.sessions.push({ id: 's', assistantId: 'assistant', serviceId: 'v1', createdAt: 0 })
+  const task = {
+    rootId: 'assistant', assistantId: 'assistant', initiatorId: null, parentId: null, sessionId: 's',
+    serviceId: 'v1', backend: 'responses' as const, status: 'failed' as const, project: true,
+    result: '请求失败', createdAt: 0, updatedAt: 0,
+  }
+  snapshot.tasks.push(
+    { ...task, id: 'plan', phase: 'planning', prompt: '拆分' },
+    { ...task, id: 'fail', phase: 'leaf', prompt: '尝试启动' },
+    { ...task, id: 'ask', phase: 'leaf', prompt: '询问', status: 'running', result: null },
+  )
+  snapshot.codexProcesses.push({
+    id: 1, taskId: 'fail', source: 'local', pid: null, startedAt: 0, endedAt: 1,
+    exitCode: null, status: 'failed', reason: null,
+  })
+  snapshot.projectApprovals = [{
+    id: 'q', taskId: 'ask', treeId: 'ask', rootId: 'assistant', sessionId: 's', kind: 'question',
+    path: '', action: '技术询问', detail: '需要哪个版本？', expiresAt: Date.now() + 60_000,
+  }]
+  await connect(page, async () => ({ ok: true, snapshot }))
+  await page.locator('.tree-link').click()
+  const rows = page.locator('.answer')
+  await expect(rows.nth(0)).toContainText('后台协调，不启动 Codex')
+  await expect(rows.nth(0)).toContainText('提交时已授权项目')
+  await expect(rows.nth(0)).toContainText('本级暂无项目操作记录')
+  await expect(rows.nth(1)).toContainText('本机 Codex 失败 · 未确认启动')
+  await expect(rows.nth(1)).not.toContainText('PID')
+  await expect(rows.nth(0).getByText(/查看问题/)).toHaveCount(0)
+  await rows.nth(2).getByText(/查看问题/).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('需要哪个版本？')
+  await expect(dialog.getByRole('button', { name: '发送答复' })).toBeDisabled()
+  await expect(dialog.getByRole('button', { name: '仅批准这一次' })).toHaveCount(0)
 })
 
 test('Codex 进程详情实时显示退出码和失败原因，不带入任务正文或当前草稿', async ({ page }) => {
