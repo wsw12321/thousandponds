@@ -35,6 +35,7 @@ pub(super) fn assert_request(request: &Value) {
 
 pub(super) enum End {
     Normal,
+    IdOnly,
     MissingOutput,
     EmptyOutput,
     DifferentOutput,
@@ -84,6 +85,7 @@ impl Stream {
         match end {
             End::Disconnected => return self.flush(),
             End::Normal => self.response["output"] = json!([item]),
+            End::IdOnly => self.response = json!({"id":self.response["id"]}),
             End::MissingOutput => {
                 self.response.as_object_mut().unwrap().remove("output");
             }

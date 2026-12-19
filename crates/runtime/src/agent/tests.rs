@@ -424,7 +424,12 @@ fn withdrawing_a_memory_stops_the_native_thread_before_another_request() {
 #[test]
 #[ignore = "requires the packaged Codex executable"]
 fn completed_output_can_be_missing_empty_or_rewritten_after_item_done() {
-    for end in [End::MissingOutput, End::EmptyOutput, End::DifferentOutput] {
+    for end in [
+        End::IdOnly,
+        End::MissingOutput,
+        End::EmptyOutput,
+        End::DifferentOutput,
+    ] {
         let (_dir, store, lease) = prepare(Protocol::Openai, false);
         let result = run(&store, &lease, |gateway| {
             let (socket, _) = gateway.next();
