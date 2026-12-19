@@ -298,6 +298,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // The offline bridge must never reach the real model directory.
         let reply = if request == json!({"op":"pick_project"}) {
             json!({"ok":true,"project":desktop.select_project(&project)?})
+        } else if request == json!({"op":"start_connect"}) {
+            #[cfg(feature = "connect-fixture")]
+            {
+                let port = std::env::var("THOUSANDPONDS_CONNECT_FIXTURE_PORT")?.parse::<u16>()?;
+                desktop
+                    .start_connect_fixture(port)
+                    .unwrap_or_else(|error| json!({"ok":false,"error":error}))
+            }
+            #[cfg(not(feature = "connect-fixture"))]
+            json!({"ok":false,"error":"未启用本地接入测试"})
         } else if request["op"] == "fetch_models" {
             match request["url"].as_str() {
                 Some(url) if url.starts_with("https://") && !url.contains("offline.invalid") => {

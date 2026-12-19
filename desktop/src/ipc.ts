@@ -82,9 +82,16 @@ export type Provider = {
 }
 export type Binding = { providerId: ID; model: string; allowDelegation: boolean }
 
+export type ConnectRequest =
+  | { op: 'start_connect' }
+  | { op: 'connect_status'; connectionId: ID }
+  | { op: 'cancel_connect'; connectionId: ID }
+
 export type Command =
   | UpdateRequest
   | CredentialRequest
+  | ConnectRequest
+  | { op: 'save_connect'; connectionId: ID; name: string; defaultModel: string }
   | { op: 'snapshot' }
   | { op: 'pick_project' }
   | { op: 'review_project'; id: ID; approved: boolean }
@@ -131,6 +138,8 @@ export type Command =
   | { op: 'set_autostart'; enabled: boolean }
 
 export type Reply =
+  | { ok: true; connectionId: ID; redirectOrigin: string }
+  | { ok: true; connectModels: string[] | null }
   | { ok: true; models: string[] }
   | { ok: true; project: Project | null }
   | { ok: true; update: UpdateStatus }
@@ -209,7 +218,7 @@ export type Assistant = Snapshot['assistants'][number]
 export type Service = Snapshot['services'][number]
 export type Memory = Snapshot['memories'][number]
 export type Task = Snapshot['tasks'][number]
-export type Write = Exclude<Command, { op: 'snapshot' | 'fetch_models' | 'pick_project' } | UpdateRequest | CredentialRequest>
+export type Write = Exclude<Command, { op: 'snapshot' | 'fetch_models' | 'pick_project' } | UpdateRequest | CredentialRequest | ConnectRequest>
 
 export const codexNames = { bundled: '内置 Codex', local: '本机 Codex' }
 export const agentEngine = (source: CodexSource) => codexNames[source] + ' 0.178.0'

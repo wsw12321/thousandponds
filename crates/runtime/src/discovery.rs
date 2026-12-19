@@ -15,7 +15,7 @@ use thousandponds_core::Protocol;
 use zeroize::Zeroizing;
 
 const MAX_MODELS: usize = 2048;
-const MAX_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 4 * 1024 * 1024;
 const INVALID: &str = "供应商返回的模型列表无效，请检查协议和地址，或手动添加自定义模型";
 const NETWORK: &str = "获取模型列表失败，请检查网络、证书和供应商地址";
 const LIMIT: &str = "模型列表过大，请手动添加需要的自定义模型";
@@ -108,6 +108,39 @@ pub(crate) fn fetch(protocol: Protocol, url: &str, key: &ApiKey) -> Result<Vec<S
     pages(protocol, Url::parse(&models).map_err(|_| INVALID)?, key)
 }
 
+pub(crate) fn openai_catalog(bytes: &[u8], key: &ApiKey) -> Result<Vec<String>, String> {
+    let mut models = BTreeSet::new();
+    if parse_page(bytes, key, &mut models)?.is_some() {
+        return Err(INVALID.into());
+    }
+    Ok(models.into_iter().collect())
+}
+
+fn parse_page(
+    bytes: &[u8],
+    key: &ApiKey,
+    models: &mut BTreeSet<String>,
+) -> Result<Option<String>, String> {
+    let page: Page = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+    if page.error.is_some() {
+        return Err(INVALID.into());
+    }
+    for model in page.data {
+        if !valid_id(&model.id, key) {
+            return Err(INVALID.into());
+        }
+        models.insert(model.id);
+        if models.len() > MAX_MODELS {
+            return Err(LIMIT.into());
+        }
+    }
+    if page.has_more {
+        Ok(Some(page.last_id.ok_or(INVALID)?))
+    } else {
+        Ok(None)
+    }
+}
+
 fn pages(protocol: Protocol, endpoint: Url, key: &ApiKey) -> Result<Vec<String>, String> {
     let client = Client::builder()
         .https_only(!cfg!(test))
@@ -148,23 +181,9 @@ fn pages(protocol: Protocol, endpoint: Url, key: &ApiKey) -> Result<Vec<String>,
             .read_to_end(&mut bytes)
             .map_err(|_| NETWORK)?;
         remaining = remaining.checked_sub(bytes.len()).ok_or(LIMIT)?;
-        let page: Page = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
-        if page.error.is_some() {
-            return Err(INVALID.into());
-        }
-        for model in page.data {
-            if !valid_id(&model.id, key) {
-                return Err(INVALID.into());
-            }
-            models.insert(model.id);
-            if models.len() > MAX_MODELS {
-                return Err(LIMIT.into());
-            }
-        }
-        if !page.has_more {
+        let Some(cursor) = parse_page(&bytes, key, &mut models)? else {
             return Ok(models.into_iter().collect());
-        }
-        let cursor = page.last_id.ok_or(INVALID)?;
+        };
         if protocol != Protocol::Claude
             || !valid_id(&cursor, key)
             || !cursors.insert(cursor.clone())

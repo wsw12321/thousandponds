@@ -79,8 +79,21 @@ impl Desktop {
             default_model: form.default_model,
             is_default: form.is_default,
         };
+        if form.url.contains(key.expose()) {
+            return Err("供应商名称、地址和模型 ID 不能包含凭证".into());
+        }
+        self.persist_provider(p, key, current, replace)
+    }
+
+    pub(super) fn persist_provider(
+        &self,
+        p: Provider,
+        key: ApiKey,
+        current: Option<RuntimeProvider>,
+        replace: bool,
+    ) -> Result<String, String> {
         p.validate().map_err(|e| e.to_string())?;
-        if [&form.url, &p.url, &p.name]
+        if [&p.url, &p.name]
             .into_iter()
             .chain(&p.models)
             .chain(&p.custom_models)

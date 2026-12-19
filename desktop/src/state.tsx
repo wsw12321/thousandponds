@@ -21,6 +21,7 @@ export type View =
   | { name: 'memories'; owner?: ID; pending?: boolean }
 
 export type Modal =
+  | { name: 'connect' }
   | { name: 'provider'; id?: ID }
   | { name: 'create'; parent: ID | null }
   | { name: 'profile' | 'service'; id: ID }
