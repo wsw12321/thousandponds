@@ -90,9 +90,18 @@ echo "Testing $engine with $image"
 APPIMAGE_EXTRACT_AND_RUN=1 "$image" >"$HOME/app.log" 2>&1 &
 outer=$!
 trap cleanup EXIT
-win=$(timeout 40 xdotool search --sync --onlyvisible --name '^千潭阁$' | head -1)
-app=$(xdotool getwindowpid "$win")
-xdotool windowfocus --sync "$win"
+# Transient IM windows can disappear during XQueryTree and make xdotool
+# abort with BadWindow. Retry discovery only, never replay input or assertions.
+deadline=$((SECONDS + 40))
+until win=$(xdotool search --onlyvisible --limit 1 --name '^千潭阁$') &&
+      app=$(xdotool getwindowpid "$win") &&
+      xdotool windowfocus --sync "$win"; do
+    if ((SECONDS >= deadline)) || ! kill -0 "$outer" 2>/dev/null; then
+        echo "Could not focus the desktop window" >&2
+        exit 1
+    fi
+    sleep .25
+done
 # Wait for WebKit to paint the dashboard. Open the first assistant, then focus the composer.
 sleep 3
 xdotool mousemove --window "$win" 420 435 sleep .4 mousedown 1 sleep .15 mouseup 1 sleep .6 click 1 sleep .8
