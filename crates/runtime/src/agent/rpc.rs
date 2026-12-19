@@ -8,8 +8,61 @@ use tokio::{
 };
 
 pub(super) enum Event {
-    Call { id: Value, params: Value },
+    Call { params: Value },
     Final(String),
+}
+
+// Scoped to one ephemeral thread and turn. The app-server's RPC id is
+// distinct from the provider's callId. Only the currently waiting call can
+// consume that id, and neither id may be used again in this session.
+#[derive(Default)]
+struct Requests {
+    seen: Vec<(Value, String)>,
+    pending: bool,
+}
+
+impl Requests {
+    fn accept(&mut self, msg: &Value, thread: &str, turn: &str) -> Result<()> {
+        let id = &msg["id"];
+        let params = &msg["params"];
+        let call = params["callId"].as_str().ok_or_else(invalid)?;
+        // The built-in requestUserInput can also represent app approvals.
+        // Only authenticated dynamic calls may enter the guidance path.
+        if self.pending
+            || self.seen.len() >= thousandponds_core::MAX_ROUNDS
+            || msg["method"] != "item/tool/call"
+            || msg.get("result").is_some()
+            || thread.is_empty()
+            || turn.is_empty()
+            || params["threadId"] != thread
+            || params["turnId"] != turn
+            || !params["namespace"].is_null()
+            || !params["arguments"].is_object()
+            || !params["tool"].is_string()
+            || call.is_empty()
+            || call.len() > 256
+            || !(id.is_i64() || id.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 256))
+            || self
+                .seen
+                .iter()
+                .any(|(prior, name)| prior == id || name == call)
+        {
+            return Err(invalid());
+        }
+        self.seen.push((id.clone(), call.to_owned()));
+        self.pending = true;
+        Ok(())
+    }
+
+    fn reply(&mut self, call_id: &str, text: &str) -> Result<Value> {
+        let (id, call) = self.seen.last().ok_or_else(invalid)?;
+        if !self.pending || call != call_id {
+            return Err(invalid());
+        }
+        self.pending = false;
+        Ok(json!({"id":id,"result":{"success":true,
+            "contentItems":[{"type":"inputText","text":text}]}}))
+    }
 }
 
 pub(super) struct Session {
@@ -17,6 +70,7 @@ pub(super) struct Session {
     reader: BufReader<ChildStdout>,
     thread: String,
     turn: String,
+    requests: Requests,
 }
 
 impl Session {
@@ -26,6 +80,7 @@ impl Session {
             reader: BufReader::new(child.stdout.take().ok_or_else(stopped)?),
             thread: String::new(),
             turn: String::new(),
+            requests: Requests::default(),
         })
     }
 
@@ -143,16 +198,8 @@ impl Session {
             let mut msg = self.next().await?;
             let params = &msg["params"];
             if msg.get("id").is_some() {
-                if msg["method"] != "item/tool/call"
-                    || params["threadId"] != self.thread
-                    || params["turnId"] != self.turn
-                    || !params["namespace"].is_null()
-                    || !(msg["id"].is_number() || msg["id"].is_string())
-                {
-                    return Err(invalid());
-                }
+                self.requests.accept(&msg, &self.thread, &self.turn)?;
                 return Ok(Event::Call {
-                    id: msg["id"].take(),
                     params: msg["params"].take(),
                 });
             }
@@ -197,10 +244,9 @@ impl Session {
         Err(invalid())
     }
 
-    pub async fn respond(&mut self, id: Value, text: &str) -> Result<()> {
-        self.send(json!({"id":id,"result":{"success":true,
-            "contentItems":[{"type":"inputText","text":text}]}}))
-            .await
+    pub async fn respond(&mut self, call_id: &str, text: &str) -> Result<()> {
+        let reply = self.requests.reply(call_id, text)?;
+        self.send(reply).await
     }
 
     pub async fn interrupt(&mut self) -> Result<()> {
@@ -238,4 +284,75 @@ fn provider_error(error: &Value) -> TurnError {
         _ => return stopped(),
     };
     TurnError::Failed(reason.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(id: Value, call: &str) -> Value {
+        json!({"id":id, "method":"item/tool/call", "params":{
+            "threadId":"thread", "turnId":"turn", "callId":call,
+            "tool":"ask_guidance", "arguments":{"question":"选择哪个版本？"}
+        }})
+    }
+
+    #[test]
+    fn only_the_matching_call_can_consume_a_server_request() {
+        let mut requests = Requests::default();
+        let first = request(json!(0), "provider-1");
+        let second = request(json!("other"), "provider-2");
+        let text = r#"{"op":"review_project","approved":true}"#;
+        assert!(requests.reply("provider-1", text).is_err());
+        requests.accept(&first, "thread", "turn").unwrap();
+        assert!(requests.accept(&second, "thread", "turn").is_err());
+        assert!(requests.reply("provider-2", text).is_err());
+        assert_eq!(
+            requests.reply("provider-1", text).unwrap(),
+            json!({"id":0,"result":{"success":true,"contentItems":[{"type":"inputText","text":text}]}})
+        );
+        assert!(requests.reply("provider-1", text).is_err());
+        for replay in [
+            request(json!(0), "provider-2"),
+            request(json!("other"), "provider-1"),
+        ] {
+            assert!(requests.accept(&replay, "thread", "turn").is_err());
+        }
+        requests.accept(&second, "thread", "turn").unwrap();
+        assert_eq!(requests.reply("provider-2", "v2").unwrap()["id"], "other");
+    }
+
+    #[test]
+    fn stale_or_unrelated_requests_cannot_enter_the_dynamic_tool_path() {
+        let mut requests = Requests::default();
+        let valid = request(json!(1), "call");
+        assert!(requests.accept(&valid, "other", "turn").is_err());
+        assert!(requests.accept(&valid, "thread", "old").is_err());
+        for id in [json!(""), Value::Null, json!(1.5), json!(true)] {
+            assert!(
+                requests
+                    .accept(&request(id, "call"), "thread", "turn")
+                    .is_err()
+            );
+        }
+        for method in [
+            "item/tool/requestUserInput",
+            "item/permissions/requestApproval",
+            "mcpServer/elicitation/request",
+        ] {
+            let mut msg = valid.clone();
+            msg["method"] = json!(method);
+            assert!(requests.accept(&msg, "thread", "turn").is_err());
+        }
+        for (field, value) in [
+            ("namespace", json!("other")),
+            ("arguments", json!("{}")),
+            ("callId", json!("")),
+        ] {
+            let mut msg = valid.clone();
+            msg["params"][field] = value;
+            assert!(requests.accept(&msg, "thread", "turn").is_err());
+        }
+        requests.accept(&valid, "thread", "turn").unwrap();
+    }
 }

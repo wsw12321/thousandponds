@@ -391,3 +391,83 @@ fn changed_or_missing_project_authority_fails_closed() {
     db.cancel(&top.id).unwrap();
     assert!(db.project_grant(&child).is_err());
 }
+
+#[test]
+fn reviews_follow_the_actual_tree_and_owner_options_stop_at_the_next_message() {
+    let (dir, db, root, sid) = setup(true);
+    let top = db
+        .submit_reviewed(
+            &root,
+            None,
+            "搭建项目",
+            &sid,
+            Some(true),
+            ReviewOptions {
+                autonomous: true,
+                grant: Some("one-tree"),
+            },
+        )
+        .unwrap();
+    db.record_preapproval(&top.id, "用户授予限时项目预授权")
+        .unwrap();
+    let plan = take(&db);
+    assert!(db.begin_review(&plan, "refused", "x", "project").is_err());
+    db.decide(&plan, split(&["开发服务", "提供样例"])).unwrap();
+    let mid = take(&db);
+    let side = take(&db);
+    db.decide(&mid, split(&["修改结构", "测试服务"])).unwrap();
+    db.cancel(&side.task.id).unwrap();
+    let first = take(&db);
+    db.decide(&first, leaf()).unwrap();
+    let job = take(&db);
+    assert_eq!(job.task.phase, Phase::Leaf);
+    assert!(job.task.autonomous && job.task.project);
+    assert!(db.review_route(&plan).is_err());
+    let route = db.review_route(&job).unwrap();
+    assert_eq!(route.len(), 2);
+    assert_eq!(route[0].assistant_id, mid.task.assistant_id);
+    assert_eq!(route[0].prompt.as_deref(), Some("开发服务"));
+    assert_eq!(route[1].assistant_id, root);
+    assert_eq!(route[1].prompt.as_deref(), Some("搭建项目"));
+    assert!(route.iter().all(|node| node.same_service));
+    assert!(db.record_preapproval(&job.task.id, "冒用上级").is_err());
+    db.begin_review(&job, "write", "tool-1", "project").unwrap();
+    db.review_event(&job, "write", "上级建议交由用户判断")
+        .unwrap();
+    let follow = db
+        .submit_queued(
+            &job.task.assistant_id,
+            job.task.session_id.as_deref(),
+            "继续",
+            &sid,
+        )
+        .unwrap();
+    assert!(!follow.autonomous && !follow.project);
+    db.record_preapproval(&top.id, "用户撤销本次预授权")
+        .unwrap();
+    drop(db);
+    let db = Store::open(dir.path().join("store.db")).unwrap();
+    assert_eq!(db.recover().unwrap(), 4);
+    assert!(db.finish_review(&job, "write", "过期批准").is_err());
+    assert!(db.record_preapproval(&top.id, "过期授权").is_err());
+    let view = db.snapshot().unwrap();
+    assert!(
+        view.tasks
+            .iter()
+            .filter(|t| t.id != follow.id)
+            .all(|t| t.autonomous)
+    );
+    assert!(
+        view.events
+            .iter()
+            .any(|e| e.task_id == job.task.id && e.kind == "review" && e.detail.contains("已失效"))
+    );
+    let new = take(&db);
+    assert_eq!(new.task.id, follow.id);
+    db.decide(&new, leaf()).unwrap();
+    let new = take(&db);
+    let path = db.review_route(&new).unwrap();
+    assert_eq!(path.len(), 2);
+    assert!(path.iter().all(|node| node.prompt.is_none()));
+    assert!(db.begin_review(&new, "write", "other", "question").is_err());
+}

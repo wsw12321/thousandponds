@@ -1,6 +1,9 @@
 //! A folder picker yields a one-use selection. The durable database binds an
 //! unrelated nonce to the resulting task tree. Neither is a filesystem path.
 mod files;
+mod policy;
+pub(crate) use policy::Preapproval;
+use policy::{Operation, Policy};
 mod sandbox;
 
 use crate::{responses::TurnError, worker::Job};
@@ -9,8 +12,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    sync::{Arc, Mutex, mpsc},
-    time::{Duration, Instant},
+    sync::{Arc, Mutex},
 };
 use thousandponds_core::{Lease, MAX_ROUNDS, Store, Task};
 use uuid::Uuid;
@@ -19,15 +21,10 @@ const EXPIRED: &str = "项目授权已失效或任务身份已变更，请重新
 const INVALID: &str = "项目工具请求无效或超出本次授权，已停止。";
 type Result<T> = std::result::Result<T, TurnError>;
 
-struct Pending {
-    view: Value,
-    lease: Lease,
-    reply: mpsc::Sender<bool>,
-}
-
 struct Grant {
     tree: String,
     root: Arc<Root>,
+    policy: Option<Policy>,
     // Keep project action IDs across interruptions and delegation/resume, but
     // never put file contents, request arguments or snapshots in SQLite.
     calls: HashMap<String, HashSet<String>>,
@@ -42,7 +39,7 @@ struct Registry {
 #[derive(Default)]
 pub(crate) struct Projects {
     registry: Mutex<Registry>,
-    pending: Mutex<HashMap<String, Pending>>,
+    pub(crate) inbox: crate::review::Inbox,
     // Includes cancellation so a pending commit cannot start after Cancel returns.
     edits: Mutex<()>,
 }
@@ -59,6 +56,8 @@ impl Projects {
     pub fn submit(
         &self,
         id: String,
+        policy: Option<Preapproval>,
+        store: &Store,
         submit: impl FnOnce(&str) -> thousandponds_core::Result<Task>,
     ) -> std::result::Result<String, String> {
         // Hold the registry lock across the database commit. A fast worker
@@ -70,6 +69,7 @@ impl Projects {
             .filter(|(key, _)| key == &id)
             .ok_or(EXPIRED)?;
         root.check()?;
+        let policy = policy.map(|p| p.bind(root)).transpose()?;
         let root = root.clone();
         let nonce = Uuid::new_v4().to_string();
         let task = submit(&nonce).map_err(|e| e.to_string())?;
@@ -79,6 +79,9 @@ impl Projects {
             Grant {
                 tree: task.id.clone(),
                 root,
+                // The submission is committed. Fail closed to individual review
+                // if we cannot audit this optional additional authorization.
+                policy: policy.filter(|p| store.record_preapproval(&task.id, &p.summary()).is_ok()),
                 calls: HashMap::new(),
             },
         );
@@ -95,9 +98,7 @@ impl Projects {
         let _lock = self.edits.lock().map_err(|_| EXPIRED)?;
         store.cancel(task).map_err(|e| e.to_string())?;
         self.release(task);
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.retain(|_, request| matches!(store.active(&request.lease), Ok(true)));
-        }
+        self.inbox.prune(store);
         Ok(())
     }
 
@@ -149,88 +150,6 @@ impl Projects {
         }
         Ok(())
     }
-
-    pub fn approvals(&self) -> Value {
-        self.pending
-            .lock()
-            .map(|pending| {
-                let mut items = pending.values().map(|p| &p.view).collect::<Vec<_>>();
-                items.sort_by_key(|item| item["id"].as_str());
-                json!(items)
-            })
-            .unwrap_or_else(|_| json!([]))
-    }
-
-    pub fn review(
-        &self,
-        store: &Store,
-        id: &str,
-        approved: bool,
-    ) -> std::result::Result<(), String> {
-        let request = self
-            .pending
-            .lock()
-            .map_err(|_| EXPIRED)?
-            .remove(id)
-            .ok_or(EXPIRED)?;
-        self.root(store, &request.lease).map_err(|_| EXPIRED)?;
-        request.reply.send(approved).map_err(|_| EXPIRED.into())
-    }
-
-    fn confirm(
-        &self,
-        job: &Job<'_>,
-        root: &Root,
-        action: &str,
-        detail: &str,
-        edit: Option<(Option<&str>, &str)>,
-    ) -> Result<()> {
-        job.check()?;
-        let id = Uuid::new_v4().to_string();
-        let (reply, rx) = mpsc::channel();
-        let mut view = json!({
-            "id":id,"taskId":job.lease.task.id,"path":root.path(),"action":action,"detail":detail
-        });
-        if let Some((before, after)) = edit {
-            view["before"] = json!(before);
-            view["after"] = json!(after);
-        }
-        self.pending
-            .lock()
-            .map_err(|_| TurnError::Failed(EXPIRED.into()))?
-            .insert(
-                id.clone(),
-                Pending {
-                    view,
-                    lease: job.lease.clone(),
-                    reply,
-                },
-            );
-        let start = Instant::now();
-        let result = loop {
-            if let Err(e) = job.check() {
-                break Err(e);
-            }
-            match rx.recv_timeout(Duration::from_millis(150)) {
-                Ok(true) => break job.check(),
-                Ok(false) => {
-                    break Err(TurnError::Failed(
-                        "用户拒绝了此次项目操作，任务已停止。".into(),
-                    ));
-                }
-                Err(mpsc::RecvTimeoutError::Timeout)
-                    if start.elapsed() < Duration::from_secs(600) =>
-                {
-                    continue;
-                }
-                _ => break Err(TurnError::Failed("项目操作审批已失效，未执行。".into())),
-            }
-        };
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.remove(&id);
-        }
-        result
-    }
 }
 
 impl Job<'_> {
@@ -270,7 +189,20 @@ impl Job<'_> {
         let fields = args.as_object().ok_or_else(invalid)?;
         let field = |key: &str| fields.get(key).and_then(Value::as_str).ok_or_else(invalid);
         if name == "project_run" && fields.len() == 1 {
-            return sandbox::run(self, &root, field("command")?);
+            return sandbox::run(self, &root, id, field("command")?);
+        }
+        if name == "project_request" && fields.len() == 2 {
+            let kind = field("kind")?;
+            let reason = field("reason")?;
+            if !matches!(kind, "network" | "install" | "publish")
+                || reason.trim().is_empty()
+                || reason.chars().count() > 1000
+                || reason.chars().any(char::is_control)
+            {
+                return Err(invalid());
+            }
+            self.protect(reason)?;
+            return self.block_external(id, kind, reason);
         }
         let path = field("path")?;
         if path.len() > 512 || path.chars().any(char::is_control) {
@@ -294,33 +226,38 @@ impl Job<'_> {
             }
             ("project_write", 2) => {
                 let content = field("content")?;
-                if content.len() > 65536 {
-                    return Err(invalid());
-                }
+                files::text_ok(content).map_err(TurnError::Failed)?;
                 self.protect(content)?;
                 let before = {
                     let _lock = guard()?;
-                    root.previous(path).map_err(TurnError::Failed)?
+                    self.check()?;
+                    let before = root.previous(path).map_err(TurnError::Failed)?;
+                    if let Some(old) = before.text() {
+                        self.protect(old)?;
+                        // Retries can carry a new provider call ID. Avoid a
+                        // second approval and replacement for identical bytes.
+                        if old == content {
+                            let summary = format!("{path} · 内容相同，未重复写入");
+                            self.record_project(&summary)?;
+                            return Ok(summary);
+                        }
+                    }
+                    before
                 };
-                if let Some(old) = before.text() {
-                    self.protect(old)?;
-                }
                 let action = format!("写入 {path}");
                 let summary = format!(
                     "{action} · {} → {} 字节",
                     before.text().map_or(0, str::len),
                     content.len()
                 );
-                projects.confirm(
-                    self,
-                    &root,
-                    &action,
-                    &summary,
-                    Some((before.text(), content)),
-                )?;
+                let permit = self.confirm_operation(id, Operation::Write(path), json!({
+                    "taskId":self.lease.task.id, "path":root.path(),
+                    "action":action, "detail":summary, "before":before.text(), "after":content,
+                    "risk":"直接新建或替换项目源文件。取消任务或撤销预授权不会回滚已写入的文件。"
+                }))?;
                 let _lock = guard()?;
-                self.check()?;
-                root.write(path, content, &before)
+                permit.check(self)?;
+                root.write_checked(path, content, &before, || permit.valid(self))
                     .map_err(TurnError::Failed)?;
                 self.record_project(&summary)?;
                 Ok(summary)

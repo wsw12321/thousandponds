@@ -6,7 +6,7 @@ use std::{fs::File, path::Path, sync::Arc};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use thousandponds_core::{Backend, CodexSource, MemoryState, Protocol, Store};
+use thousandponds_core::{Backend, CodexSource, MemoryState, Protocol, ReviewOptions, Store};
 use zeroize::Zeroize;
 
 mod providers;
@@ -27,6 +27,16 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
+}
+
+// A positional JSON array must never stand in for named permission fields.
+fn explicit_preapproval<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<crate::project::Preapproval>, D::Error> {
+    let obj = serde_json::Map::<String, Value>::deserialize(d)?;
+    serde_json::from_value(Value::Object(obj))
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Deserialize)]
@@ -101,7 +111,18 @@ enum Request {
         project_id: Option<String>,
         #[serde(default, deserialize_with = "present")]
         project_authorized: Option<bool>,
+        #[serde(default)]
+        autonomous: bool,
+        #[serde(default, deserialize_with = "explicit_preapproval")]
+        preapproval: Option<crate::project::Preapproval>,
         prompt: String,
+    },
+    AnswerQuestion {
+        id: String,
+        answer: String,
+    },
+    RevokePreapproval {
+        tree_id: String,
     },
     ReviewProject {
         id: String,
@@ -313,6 +334,11 @@ impl Desktop {
         self.worker.projects().select(path)
     }
 
+    #[cfg(test)]
+    pub(crate) fn stop_fixture_server(&self, id: &str) {
+        self.worker.projects().inbox.stop_fixture(id);
+    }
+
     pub fn shutdown(&self) {
         self.worker.stop();
     }
@@ -383,7 +409,10 @@ impl Desktop {
             Snapshot {} => {
                 let mut view = serde_json::to_value(db.snapshot().map_err(|e| e.to_string())?)
                     .map_err(|_| "无法读取本地数据。")?;
-                view["projectApprovals"] = self.worker.projects().approvals();
+                let projects = self.worker.projects();
+                view["projectApprovals"] = projects.inbox.pending(db);
+                view["reviewHistory"] = projects.inbox.history();
+                view["preapprovals"] = projects.preapprovals();
                 view["live"] = self.worker.live();
                 view["codexProcesses"] = self.worker.codex_processes();
                 view["codexSource"] = json!(db.codex_source().map_err(|e| e.to_string())?);
@@ -480,38 +509,53 @@ impl Desktop {
                 recursive,
                 project_id,
                 project_authorized,
+                autonomous,
+                preapproval,
                 prompt,
             } => {
                 if !authorized {
                     return Err("缺少发送授权，任务未提交。".into());
                 }
+                let submit = |grant: Option<&str>| {
+                    db.submit_reviewed(
+                        &assistant_id,
+                        session_id.as_deref(),
+                        &prompt,
+                        &service_id,
+                        recursive,
+                        ReviewOptions { autonomous, grant },
+                    )
+                };
                 Some(match (project_id, project_authorized) {
-                    (None, None) => {
-                        db.submit_with_mode(
-                            &assistant_id,
-                            session_id.as_deref(),
-                            &prompt,
-                            &service_id,
-                            recursive,
-                        )
-                        .map_err(|e| e.to_string())?
-                        .id
+                    (None, None) if preapproval.is_none() => {
+                        submit(None).map_err(|e| e.to_string())?.id
                     }
-                    (Some(id), Some(true)) => self.worker.projects().submit(id, |nonce| {
-                        db.submit_project(
-                            &assistant_id,
-                            session_id.as_deref(),
-                            &prompt,
-                            &service_id,
-                            recursive,
-                            nonce,
-                        )
-                    })?,
+                    (Some(id), Some(true)) => {
+                        self.worker
+                            .projects()
+                            .submit(id, preapproval, db, |nonce| submit(Some(nonce)))?
+                    }
                     _ => return Err("请重新选择项目并明确授权本次任务。".into()),
                 })
             }
             ReviewProject { id, approved } => {
-                self.worker.projects().review(db, &id, approved)?;
+                self.worker.projects().inbox.reply(
+                    db,
+                    &id,
+                    crate::review::Reply::Project(approved),
+                )?;
+                None
+            }
+            AnswerQuestion { id, answer } => {
+                self.worker.projects().inbox.reply(
+                    db,
+                    &id,
+                    crate::review::Reply::Answer(answer),
+                )?;
+                None
+            }
+            RevokePreapproval { tree_id } => {
+                self.worker.projects().revoke(db, &tree_id)?;
                 None
             }
             SubmitCli {
@@ -589,6 +633,14 @@ mod tests {
             json!({"op":"submit_cli","assistantId":"x","backend":"claude","model":"m",
                    "prompt":"t","apiKey":"fixture","authorized":true,"args":["--extra"]}),
             json!({"op":"read_credential"}),
+            json!({"op":"answer_question","id":"test","answer":"ok","approved":true}),
+            json!({"op":"review_project","id":"test","approved":true,"rootId":"fake"}),
+            json!({"op":"submit","assistantId":"a","serviceId":"s","sessionId":null,
+                "prompt":"p","authorized":true,"preapproval":null}),
+            json!({"op":"submit","assistantId":"a","serviceId":"s","sessionId":null,
+                "prompt":"p","authorized":true,"preapproval":[["."],[],10]}),
+            json!({"op":"submit","assistantId":"a","serviceId":"s","sessionId":null,
+                "prompt":"p","authorized":true,"autonomous":null}),
         ] {
             assert!(serde_json::from_value::<Request>(invalid).is_err());
         }

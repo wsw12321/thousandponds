@@ -1,5 +1,5 @@
 //! Translate message-based APIs at the HTTP boundary. All protocols use the
-//! same call IDs and action checks. Project exchanges are held only in memory.
+//! same call IDs and action checks. Project and guidance exchanges are held only in memory.
 use super::{ApiKey, Args, Item, TurnError, bounded, decode, protocol};
 use serde::Deserialize;
 use serde_json::{Value, json};

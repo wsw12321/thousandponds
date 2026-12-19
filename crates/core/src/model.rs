@@ -107,6 +107,7 @@ pub struct Task {
     pub backend: Backend,
     pub phase: Phase,
     pub project: bool,
+    pub autonomous: bool,
     pub prompt: String,
     pub status: Status,
     pub result: Option<String>,
@@ -214,4 +215,18 @@ pub enum Action {
 pub enum Step {
     Continue,
     Waiting,
+}
+
+/// Owner-selected at submission. The grant, if any, is an opaque host nonce.
+#[derive(Default)]
+pub struct ReviewOptions<'a> {
+    pub autonomous: bool,
+    pub grant: Option<&'a str>,
+}
+
+/// Host-only. A node not assigned work in this tree has no task context.
+pub struct ReviewNode {
+    pub assistant_id: String,
+    pub prompt: Option<String>,
+    pub same_service: bool,
 }

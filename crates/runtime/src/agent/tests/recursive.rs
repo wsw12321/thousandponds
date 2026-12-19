@@ -130,7 +130,7 @@ fn verify_recursive_desktop(source: &str) {
         for tool in request["tools"].as_array().unwrap() {
             assert!(matches!(
                 tool["name"].as_str(),
-                Some("search_memory" | "suggest_memory")
+                Some("search_memory" | "suggest_memory" | "ask_guidance")
             ));
         }
         let prompt = request["input"]

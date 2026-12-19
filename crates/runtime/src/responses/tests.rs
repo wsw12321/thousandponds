@@ -442,7 +442,7 @@ fn message_protocols_round_trip_memory_calls_and_text_over_http() {
         assert_eq!(output[0]["type"], "function_call");
         let request = server.join().unwrap();
         assert_eq!(request["model"], "fixture");
-        assert_eq!(request["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(request["tools"].as_array().unwrap().len(), 3);
         let tool = &request["tools"][0];
         if anthropic {
             assert_eq!(request["system"], INSTRUCTIONS);
@@ -563,8 +563,8 @@ fn message_protocols_reject_unauthorized_duplicate_and_incomplete_actions() {
 #[test]
 fn batch_schema_and_authorization_are_identical_on_both_sides() {
     let tools = dynamic_tools(true, false);
-    assert_eq!(tools.len(), 8);
-    assert_eq!(dynamic_tools(false, false).len(), 2);
+    assert_eq!(tools.len(), 9);
+    assert_eq!(dynamic_tools(false, false).len(), 3);
     for (tool, spec) in available(true).zip(tools) {
         assert_eq!(tool.name, spec["name"]);
         assert_eq!(spec["type"], "function");
@@ -608,7 +608,7 @@ fn project_tools_require_scope_and_reject_extra_authority() {
         ..service()
     };
     let tools = dynamic_tools(false, true);
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 8);
     assert!(tools.iter().all(|tool| tool["name"] != "delegate"));
     assert!(
         !dynamic_tools(true, false)
@@ -623,11 +623,15 @@ fn project_tools_require_scope_and_reject_extra_authority() {
             json!({"path":"app.js","content":"export default 1;"}),
         ),
         ("project_run", json!({"command":"node_test"})),
+        (
+            "project_request",
+            json!({"kind":"install","reason":"缺少测试依赖"}),
+        ),
     ] {
         let invoke = |scope, history: &[Value]| {
             native_call(name, "p", &arguments, &leaf, &key(), history, scope)
         };
-        assert!(matches!(invoke(true, &input()), Ok(Turn::Project { .. })));
+        assert!(matches!(invoke(true, &input()), Ok(Turn::Transient { .. })));
         assert!(invoke(false, &input()).is_err());
         assert!(invoke(true, &[json!({"call_id":"p"})]).is_err());
         assert!(
@@ -656,6 +660,13 @@ fn project_tools_require_scope_and_reject_extra_authority() {
             json!({"command":"node_test","approved":true}),
         ),
         ("project_run", json!({"command":"node_test --help"})),
+        ("project_request", json!({"kind":"shell","reason":"测试"})),
+        (
+            "project_request",
+            json!({"kind":"network","reason":"测试","approved":true}),
+        ),
+        ("project_request", json!({"kind":"publish","reason":KEY})),
+        ("project_request", json!({"kind":"install","reason":" "})),
         ("review_project", json!({"id":"a","approved":true})),
     ] {
         assert!(native_call(name, "p", &args, &leaf, &key(), &input(), true).is_err());
@@ -693,7 +704,7 @@ fn translated_streams_reject_project_calls_without_a_grant() {
         let service = Service {protocol, ..service()};
         let parse = |project| stream::read_agent(wire.as_bytes(), &service, &key(), &input(), project, &mut |_| panic!());
         assert!(parse(false).is_err());
-        assert!(matches!(parse(true), Ok(Turn::Project {name,arguments,..})
+        assert!(matches!(parse(true), Ok(Turn::Transient {name,arguments,..})
             if name == "project_run" && arguments == json!({"command":"node_test"})));
     }
 }
@@ -1168,5 +1179,72 @@ fn compact_terminal_event_cannot_clear_a_draft_refusal_or_incomplete_message() {
     assert_eq!(
         responses_stream(&[start, progress, done, end]).unwrap(),
         item["content"][0]["text"]
+    );
+}
+
+#[test]
+fn guidance_accepts_one_bounded_question_and_no_authority_or_routing_fields() {
+    let leaf = Service {
+        allow_delegation: false,
+        ..service()
+    };
+    let args = json!({"question":"兼容哪个版本？"});
+    let invoke = |args: &Value, history: &[Value], project| {
+        native_call(
+            "ask_guidance",
+            "ask-1",
+            args,
+            &leaf,
+            &key(),
+            history,
+            project,
+        )
+    };
+    for project in [false, true] {
+        assert!(
+            matches!(invoke(&args, &input(), project), Ok(Turn::Transient { name, call_id, arguments })
+            if name == "ask_guidance" && call_id == "ask-1" && arguments == args)
+        );
+        assert!(invoke(&args, &[json!({"call_id":"ask-1"})], project).is_err());
+        let full = vec![json!({"type":"function_call_output"}); thousandponds_core::MAX_ROUNDS];
+        assert!(invoke(&args, &full, project).is_err());
+        for invalid in [
+            json!({"question": " "}),
+            json!({"question": "x\0y"}),
+            json!({"question": KEY}),
+            json!({"question": "文".repeat(QUESTION_LIMIT+1)}),
+            json!({"question": "?", "approved":true}),
+            json!({"question": "?", "assistant_id":"root"}),
+            json!({"question": "?", "autonomous":true}),
+            json!({"question": "?", "answer":"!"}),
+            json!({"question": ["x"]}),
+            json!({"reason": "?", "kind":"install"}),
+        ] {
+            assert!(invoke(&invalid, &input(), project).is_err());
+        }
+    }
+    let key = key();
+    for raw in [
+        r#"{"question":"one","question":"two"}"#,
+        r#"{"question":"fake-\u0073ecret-only"}"#,
+        r#"["x"]"#,
+    ] {
+        assert!(
+            validated_call(
+                "ask_guidance",
+                "a",
+                raw,
+                &chat_service(),
+                &key,
+                &input(),
+                false
+            )
+            .is_err()
+        );
+    }
+    assert!(parse_action("ask_guidance", &args.to_string(), true, &key).is_err());
+    let raw = json!({"name":"ask_guidance","arguments":args}).to_string();
+    assert!(
+        matches!(Item::Message(raw.clone()).validate(&leaf, &key, &input(), true), Ok(Turn::Final(plain)) if plain == raw)
     );
 }

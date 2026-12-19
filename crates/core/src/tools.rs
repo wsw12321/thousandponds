@@ -162,14 +162,7 @@ impl Store {
                 .as_deref()
                 .ok_or(Error::Invalid("本机工具任务不能管理助手"))?;
             let bound = service(db, sid)?;
-            let (count, duplicate): (i64, bool) = db.query_row(
-                "SELECT count(*), count(*) FILTER(WHERE call_id=?2)>0
-                 FROM tool_calls WHERE task_id=?1",
-                [&actor.id, call_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            require(!duplicate, "本次工具调用已处理")?;
-            require(count < MAX_ROUNDS as i64, "超过工具调用次数上限")?;
+            reviews::check_call(db, &actor.id, call_id)?;
             let tool = label(&action);
             // Return a domain denial to the model while undoing all effects of
             // the call, including earlier assignments in a partially invalid batch.

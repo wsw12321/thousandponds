@@ -2,7 +2,18 @@ export type ID = string
 export type Cli = 'codex' | 'claude' | 'opencode'
 export type CodexSource = 'bundled' | 'local'
 export type Project = { id: ID; path: string }
+export type Preapproval = { writePaths: string[]; commands: string[]; minutes: number }
+export type ActiveGrant = Omit<Preapproval, 'minutes'> & { treeId: ID; path: string; expiresAt: number }
 export type ProjectApproval = {
+  // Older project-only snapshots have no routing metadata.
+  kind?: 'project' | 'question'
+  rootId?: ID
+  treeId?: ID
+  sessionId?: ID | null
+  expiresAt?: number
+  risk?: string
+  policy?: string
+  reviews?: { assistantId: ID; advice: string; source: 'assistant' | 'policy' }[]
   id: ID
   taskId: ID
   path: string
@@ -11,6 +22,9 @@ export type ProjectApproval = {
   before?: string | null
   after?: string
 }
+export type ReviewHistory = Pick<ProjectApproval,
+  'id' | 'kind' | 'taskId' | 'treeId' | 'rootId' | 'action' | 'policy' | 'risk' | 'reviews'
+> & { outcome: string }
 export type CodexProcess = {
   id: number
   taskId: ID
@@ -63,6 +77,8 @@ export type Command =
   | { op: 'snapshot' }
   | { op: 'pick_project' }
   | { op: 'review_project'; id: ID; approved: boolean }
+  | { op: 'answer_question'; id: ID; answer: string }
+  | { op: 'revoke_preapproval'; treeId: ID }
   | { op: 'open_interactive'; backend: Cli; mode: ConnectionMode; authorized: true }
   | ({ op: 'create_assistant'; parentId: ID | null; name: string; deletable: boolean } & Partial<Binding>)
   | { op: 'set_deletable'; id: ID; deletable: boolean }
@@ -83,6 +99,8 @@ export type Command =
       recursive?: boolean
       projectId?: ID
       projectAuthorized?: true
+      autonomous?: boolean
+      preapproval?: Preapproval
     }
   | {
       op: 'submit_cli'
@@ -113,6 +131,8 @@ export type Snapshot = {
   codexSource: CodexSource
   codexProcesses: CodexProcess[]
   projectApprovals?: ProjectApproval[]
+  preapprovals?: ActiveGrant[]
+  reviewHistory?: ReviewHistory[]
   live?: Record<ID, string>
   providers: Provider[]
   assistants: {
@@ -149,6 +169,7 @@ export type Snapshot = {
     backend: 'responses' | Cli
     phase?: 'standard' | 'planning' | 'leaf' | 'summarizing' // Older snapshots have no recursive phase.
     project?: boolean
+    autonomous?: boolean
     prompt: string
     status: 'queued' | 'running' | 'waiting' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
     result: string | null

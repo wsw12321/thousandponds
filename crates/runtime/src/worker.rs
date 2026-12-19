@@ -358,6 +358,8 @@ impl State {
             stopping: &self.stopping,
             live: &self.live,
             projects: &self.projects,
+            runtime: Some(self.runtime.as_ref()),
+            server: Default::default(),
             binary: std::sync::OnceLock::new(),
         };
         let result = self.runtime.agent(&job).and_then(|reply| {
@@ -386,6 +388,8 @@ pub struct Job<'a> {
     pub(crate) stopping: &'a AtomicBool,
     pub(crate) live: &'a Live,
     pub(crate) projects: &'a Projects,
+    pub(crate) server: crate::agent::ServerProcess,
+    pub(crate) runtime: Option<&'a dyn Runtime>,
     pub(crate) binary: std::sync::OnceLock<PathBuf>,
 }
 
@@ -413,6 +417,11 @@ impl Job<'_> {
             Phase::Standard => (),
             Phase::Leaf if !self.bound.service.allow_delegation => (),
             _ => return Err(TurnError::Failed("当前递归阶段禁止启动执行器".into())),
+        }
+        if !self.server.running() {
+            return Err(TurnError::Interrupted(
+                "Codex 进程已退出，本轮待办已失效，请核对任务记录。".into(),
+            ));
         }
         if self.stopping.load(Ordering::Acquire)
             || !self.store.active(self.lease).map_err(storage)?

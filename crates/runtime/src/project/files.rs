@@ -145,7 +145,7 @@ fn sensitive_json(value: &serde_json::Value) -> bool {
 
 // Defense in depth for common embedded tokens. Source names and content
 // checks cannot establish that arbitrary user code contains no secrets.
-fn text_ok(text: &str) -> Result<()> {
+pub(super) fn text_ok(text: &str) -> Result<()> {
     if text.len() as u64 > LIMIT || text.contains('\0') {
         return Err(TEXT.into());
     }
@@ -399,6 +399,15 @@ impl Root {
         })
     }
 
+    // Freeze the kind of each owner-selected path. A new file name never
+    // becomes authorization for a directory with the same name.
+    pub(super) fn directory_scope(&self, path: &str) -> Result<bool> {
+        if self.directory(path, |_| Ok(())).is_ok() {
+            return Ok(true);
+        }
+        self.previous(path).map(|_| false)
+    }
+
     pub(super) fn previous(&self, path: &str) -> Result<Before> {
         let (parent, name) = split(path)?;
         self.directory(parent, |parents| Before::capture(parents, name))
@@ -419,7 +428,18 @@ impl Root {
         })
     }
 
-    pub(super) fn write(&self, path: &str, content: &str, expected: &Before) -> Result<()> {
+    #[cfg(test)]
+    fn write(&self, path: &str, content: &str, expected: &Before) -> Result<()> {
+        self.write_checked(path, content, expected, || true)
+    }
+
+    pub(super) fn write_checked(
+        &self,
+        path: &str,
+        content: &str,
+        expected: &Before,
+        permitted: impl FnOnce() -> bool,
+    ) -> Result<()> {
         let (parent, name) = split(path)?;
         text_ok(content)?;
         self.directory(parent, |parents| {
@@ -430,17 +450,19 @@ impl Root {
             // Rewalk from the root after staging, immediately before publishing.
             // This also covers replacement of a parent of a proposed new file.
             os::replace(dir, name, content, expected.text().is_some(), || {
-                if self.previous(path).is_ok_and(|now| expected.same(&now)) {
-                    Ok(())
-                } else {
-                    Err(io::ErrorKind::InvalidData.into())
+                if !self.previous(path).is_ok_and(|now| expected.same(&now)) {
+                    return Err(io::ErrorKind::InvalidData.into());
                 }
+                if !permitted() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                Ok(())
             })
             .map_err(|e| {
-                if e.kind() == io::ErrorKind::InvalidData {
-                    CHANGED
-                } else {
-                    DENIED
+                match e.kind() {
+                    io::ErrorKind::InvalidData => CHANGED,
+                    io::ErrorKind::TimedOut => super::policy::REVOKED,
+                    _ => DENIED,
                 }
                 .to_owned()
             })
@@ -479,6 +501,15 @@ impl Root {
             .map_err(|_| DENIED)?;
         Ok((budget.files, fingerprint))
     }
+}
+
+// Even a whole-project preapproval is limited to well-formed source names.
+// Filesystem checks still run before review and at the actual commit.
+pub(super) fn supported_write_path(path: &str) -> bool {
+    path.len() <= 512
+        && path.split('/').count() <= 33
+        && path.split('/').all(allowed)
+        && path.rsplit('/').next().is_some_and(source)
 }
 
 fn split(path: &str) -> Result<(&str, &str)> {

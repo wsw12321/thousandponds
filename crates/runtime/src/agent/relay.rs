@@ -105,7 +105,7 @@ fn stream(turn: &Turn, model: &str) -> String {
     let item = match turn {
         Turn::Final(text) => json!({"type":"message","id":format!("msg_{id}"),"role":"assistant",
             "status":"completed","content":[{"type":"output_text","text":text,"annotations":[]}]}),
-        Turn::Project {
+        Turn::Transient {
             name,
             call_id,
             arguments,

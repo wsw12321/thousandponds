@@ -24,7 +24,7 @@ fn new_session(db: &Connection, assistant_id: &str, sid: &str) -> Result<String>
 pub(crate) enum Origin<'a> {
     Owner {
         session: &'a str,
-        grant: Option<&'a str>,
+        options: ReviewOptions<'a>,
     },
     Assignment(&'a Task),
     Cli(Backend),
@@ -38,10 +38,22 @@ pub(crate) fn enqueue(
     phase: Phase,
 ) -> Result<Task> {
     require(bounded(prompt, 16384), "任务内容需为 1 至 16384 个字符")?;
-    let (backend, session, parent, grant) = match origin {
-        Origin::Owner { session, grant } => (Backend::Responses, Some(session), None, grant),
-        Origin::Assignment(parent) => (Backend::Responses, None, Some(parent), None),
-        Origin::Cli(backend) => (backend, None, None, None),
+    let (backend, session, parent, grant, autonomous) = match origin {
+        Origin::Owner { session, options } => (
+            Backend::Responses,
+            Some(session),
+            None,
+            options.grant,
+            options.autonomous,
+        ),
+        Origin::Assignment(parent) => (
+            Backend::Responses,
+            None,
+            Some(parent),
+            None,
+            parent.autonomous,
+        ),
+        Origin::Cli(backend) => (backend, None, None, None, false),
     };
     let tid = id();
     let tree_id = if let Some(parent) = parent {
@@ -77,8 +89,8 @@ pub(crate) fn enqueue(
     };
     db.execute(
         "INSERT INTO tasks(id,root_id,assistant_id,initiator_id,parent_id,tree_id,session_id,
-        service_id,backend,prompt,status,created_at,updated_at,phase,project)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'queued',?11,?11,?12,?13)",
+        service_id,backend,prompt,status,created_at,updated_at,phase,project,autonomous)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'queued',?11,?11,?12,?13,?14)",
         params![
             tid,
             owner.root_id,
@@ -92,7 +104,8 @@ pub(crate) fn enqueue(
             prompt,
             now(),
             phase,
-            parent.map_or(grant.is_some(), |task| task.project)
+            parent.map_or(grant.is_some(), |task| task.project),
+            autonomous
         ],
     )?;
     if let Some(grant) = grant {
@@ -102,6 +115,9 @@ pub(crate) fn enqueue(
         )?;
     }
     event(db, &tid, "queued", "任务已排队")?;
+    if autonomous {
+        event(db, &tid, "review", "技术询问由助手自主研判，项目权限不变")?;
+    }
     task(db, &tid)
 }
 
@@ -114,6 +130,7 @@ pub(crate) fn transition(
     result: Option<&str>,
     detail: &str,
 ) -> Result<()> {
+    reviews::expire(db, tid)?;
     db.execute(
         "UPDATE tasks SET status=?1,result=?2,token=NULL,updated_at=?3 WHERE id=?4",
         params![status, result, now(), tid],
@@ -149,7 +166,7 @@ fn wake(db: &Connection, child: &Task) -> Result<()> {
 // resolve only the grant attached to this exact owner submission. The marker
 // and grant must agree even when a row is missing. An invalid binding cannot
 // be mistaken for the default, unprivileged chat mode.
-fn project_grant(db: &Connection, lease: &Lease) -> Result<Option<String>> {
+pub(crate) fn project_grant(db: &Connection, lease: &Lease) -> Result<Option<String>> {
     let actor = leased(db, lease)?;
     if actor != lease.task {
         return Err(Error::Stale);
@@ -158,7 +175,7 @@ fn project_grant(db: &Connection, lease: &Lease) -> Result<Option<String>> {
         "SELECT g.grant_id FROM tasks t
          JOIN tasks top ON top.id=t.tree_id AND top.parent_id IS NULL
          LEFT JOIN project_grants g ON g.tree_id=top.id
-         WHERE t.id=?1 AND t.tree_id=?2 AND top.project=t.project
+         WHERE t.id=?1 AND t.tree_id=?2 AND top.project=t.project AND top.autonomous=t.autonomous
            AND ((t.project=0 AND g.tree_id IS NULL)
              OR (t.project=1 AND g.assistant_id=top.assistant_id
                AND g.service_id=top.service_id AND t.service_id=top.service_id
@@ -182,7 +199,7 @@ struct Submission<'a> {
     expected: Option<&'a str>,
     allow_queue: bool,
     recursive: Option<bool>,
-    grant: Option<&'a str>,
+    options: ReviewOptions<'a>,
 }
 
 impl Store {
@@ -237,16 +254,13 @@ impl Store {
         service_id: &str,
         recursive: Option<bool>,
     ) -> Result<Task> {
-        self.submit_inner(
+        self.submit_reviewed(
             assistant_id,
             session_id,
             prompt,
-            Submission {
-                expected: Some(service_id),
-                allow_queue: true,
-                recursive,
-                grant: None,
-            },
+            service_id,
+            recursive,
+            ReviewOptions::default(),
         )
     }
 
@@ -261,13 +275,39 @@ impl Store {
         recursive: Option<bool>,
         grant: &str,
     ) -> Result<Task> {
-        require(
-            (1..=128).contains(&grant.len())
-                && grant
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
-            "项目授权标识无效",
-        )?;
+        self.submit_reviewed(
+            assistant_id,
+            session_id,
+            prompt,
+            service_id,
+            recursive,
+            ReviewOptions {
+                grant: Some(grant),
+                ..ReviewOptions::default()
+            },
+        )
+    }
+
+    /// The owner choice and queue entry commit together. A later message
+    /// cannot inherit autonomy or a project grant from session history.
+    pub fn submit_reviewed(
+        &self,
+        assistant_id: &str,
+        session_id: Option<&str>,
+        prompt: &str,
+        service_id: &str,
+        recursive: Option<bool>,
+        options: ReviewOptions<'_>,
+    ) -> Result<Task> {
+        if let Some(grant) = options.grant {
+            require(
+                (1..=128).contains(&grant.len())
+                    && grant
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
+                "项目授权标识无效",
+            )?;
+        }
         self.submit_inner(
             assistant_id,
             session_id,
@@ -276,7 +316,7 @@ impl Store {
                 expected: Some(service_id),
                 allow_queue: true,
                 recursive,
-                grant: Some(grant),
+                options,
             },
         )
     }
@@ -292,7 +332,7 @@ impl Store {
             expected,
             allow_queue,
             recursive,
-            grant,
+            options,
         } = options;
         self.write(|db| {
             let owner = assistant(db, assistant_id)?;
@@ -336,7 +376,7 @@ impl Store {
             } else {
                 Phase::Standard
             };
-            enqueue(db, &owner, Origin::Owner { session: &session, grant }, prompt, phase)
+            enqueue(db, &owner, Origin::Owner { session: &session, options }, prompt, phase)
         })
     }
 
