@@ -4,6 +4,7 @@ import {
   agentEngine, dateTime, describe, protocols, shortId, unfinished, type Assistant, type CodexSource, type Service,
 } from './ipc'
 import { useApp, type Modal } from './state'
+import { Connect } from './connect'
 import { ProviderForm, ProviderChoice, useBinding } from './providers'
 import { CodexProcesses } from './processes'
 import { Interactive } from './interactive'
@@ -364,6 +365,8 @@ function Settings() {
 function Body({ modal }: { modal: Modal }) {
   const { write, byId, snapshot } = useApp()
   switch (modal.name) {
+    case 'connect':
+      return <Connect />
     case 'provider': {
       const provider = snapshot.providers.find((p) => p.id === modal.id)
       if (modal.id && !provider) return <p>此供应商已删除。</p>
@@ -429,14 +432,14 @@ export function Dialogs({ modal }: { modal: Modal }) {
     <dialog
       className={
         modal.name === 'interactive' ? 'terminal-dialog'
-          : modal.name === 'provider' ? 'provider-dialog'
+          : modal.name === 'provider' || modal.name === 'connect' ? 'provider-dialog'
             : modal.name === 'create' || modal.name === 'service' ? 'binding-dialog' : undefined
       }
       aria-labelledby={
         modal.name === 'interactive' ? 'terminal-title'
           : modal.name === 'processes' ? 'processes-title'
             : modal.name === 'settings' ? 'settings-title'
-              : modal.name === 'provider' ? 'provider-title'
+              : modal.name === 'provider' || modal.name === 'connect' ? 'provider-title'
                 : ['project', 'review', 'preapproval'].includes(modal.name) ? 'project-title' : undefined
       }
       ref={dialog}
