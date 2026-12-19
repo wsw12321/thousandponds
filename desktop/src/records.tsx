@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Check, GitBranch, Plus, RotateCcw, Trash2 } from 'lucide-react'
 import {
   type Task,
@@ -15,6 +15,7 @@ import {
   protocols,
   unfinished,
 } from './ipc'
+import { Select } from './select'
 import { useApp, type View } from './state'
 import { CodexProcesses, matchesProcess, ProcessBadge, ProcessFacts, retention, TaskExecution, taskScope } from './processes'
 import { ReviewRecords, TaskQuestion } from './project'
@@ -23,14 +24,21 @@ import { Empty, Jump, PageTitle, SearchBox, Status } from './shared'
 function OwnerSelect({ owner, change }: { owner: string; change: (value: string) => void }) {
   const { snapshot } = useApp()
   return (
-    <select aria-label="按助手筛选" value={owner} onChange={(e) => change(e.target.value)}>
-      <option value="">全部助手</option>
-      {snapshot.assistants.map((a) => (
-        <option key={a.id} value={a.id}>
-          {describe(a)}
-        </option>
-      ))}
-    </select>
+    <Select
+      label="按助手筛选" searchLabel="筛选助手" value={owner} onChange={change}
+      options={[
+        { value: '', label: '全部助手' },
+        ...snapshot.assistants.map((a) => ({ value: a.id, label: describe(a) })),
+      ]}
+    />
+  )
+}
+
+function ResetFilters({ active, reset }: { active: boolean; reset: () => void }) {
+  return (
+    <button className="text reset-filters" disabled={!active} onClick={reset}>
+      <RotateCcw size={14} />重置筛选
+    </button>
   )
 }
 
@@ -61,9 +69,10 @@ export function MemoryPage({ view }: { view: Extract<View, { name: 'memories' }>
       </PageTitle>
       <div className="filters">
         <OwnerSelect owner={owner} change={select} />
+        <ResetFilters active={!!(owner || state || query)} reset={() => { select(''); filter(''); search('') }} />
         <SearchBox placeholder="搜索记忆内容" value={query} change={search} />
       </div>
-      <div className="tabs">
+      <div className="tabs" role="group" aria-label="记忆状态">
         {Object.entries({ '': '全部', ...memoryStates }).map(([key, label]) => (
           <button key={key} aria-pressed={state === key} onClick={() => filter(key)}>
             {label}
@@ -71,15 +80,19 @@ export function MemoryPage({ view }: { view: Extract<View, { name: 'memories' }>
           </button>
         ))}
       </div>
-      <div className="panel memory-list">
+      <div className="memory-list" role="region" aria-label="记忆条目" tabIndex={0}>
         {visible.length === 0 ? (
           <Empty
             text={
-              !active.length && !rows.length
-                ? '先创建一位助手，再记录它需要记住的事。'
-                : '没有符合条件的记忆。'
+              snapshot.memories.length ? '没有符合条件的记忆。' : active.length
+                ? '还没有记忆。可以新增一条偏好，或在此确认助手的建议。'
+                : '先创建一位助手，再记录它需要记住的事。'
             }
-          />
+          >
+            {!active.length && !snapshot.memories.length && (
+              <Jump onClick={() => show({ name: 'create', parent: null })}>新建源泉</Jump>
+            )}
+          </Empty>
         ) : (
           visible.map((m) => {
             const archived = !active.some((a) => a.id === m.assistantId)
@@ -87,7 +100,7 @@ export function MemoryPage({ view }: { view: Extract<View, { name: 'memories' }>
               <article key={m.id}>
                 <div className="row">
                   <span className={'badge ' + m.state}>{memoryStates[m.state]}</span>
-                  <strong className="cut">{who(m.assistantId)}</strong>
+                  <strong className="cut" title={who(m.assistantId)}>{who(m.assistantId)}</strong>
                   <small className="push">{dateTime(m.createdAt)}</small>
                 </div>
                 <p className="copy">{m.body}</p>
@@ -206,19 +219,21 @@ function TaskEvents({ events, summary = false }: { events: Snapshot['events']; s
 }
 
 export function ProcessPage({ view }: { view: Extract<View, { name: 'process' }> }) {
-  const { snapshot, who, go } = useApp()
+  const { snapshot, who, go, show } = useApp()
   const p = snapshot.codexProcesses.find((row) => matchesProcess(row, view))
   const task = snapshot.tasks.find((t) => t.id === view.taskId)
   return (
     <div className="page process-page">
-      <PageTitle title={'Codex 进程 #' + view.id} subtitle={retention} />
+      <PageTitle title={'Codex 进程 #' + view.id} subtitle={retention}>
+        <Jump onClick={() => show({ name: 'processes' })}>全部进程</Jump>
+      </PageTitle>
       {!p ? (
         <Empty text="进程记录已过期">
           {task && <Jump onClick={() => go({ name: 'tasks', id: task.id })}>查看任务</Jump>}
         </Empty>
       ) : (
         <div className="panel task-info">
-          <div className="row">
+          <div className="row run-header">
             <ProcessBadge p={p} />
             <strong>{codexNames[p.source]}</strong>
             {task && <span>{who(task.assistantId)}</span>}
@@ -251,8 +266,8 @@ function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
   while (root.parentId && byId.has(root.parentId)) root = byId.get(root.parentId)!
   const related = snapshot.tasks.some((task) => task.parentId === root.id)
   return (
-    <div className="panel task-info">
-      <div className="row">
+    <div className="task-info" tabIndex={0} role="region" aria-label="任务详情">
+      <div className="row task-actions">
         <Status task={t} />
         <strong>{service ? protocols[service.protocol] : tools[t.backend]}</strong>
         <div className="push" />
@@ -302,6 +317,14 @@ function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
       </div>
       <TaskExecution task={t} />
       <TaskQuestion task={t} />
+      <h3>任务文本</h3>
+      <p className="copy">{t.prompt}</p>
+      <h3>执行结果</h3>
+      <p className="copy">{t.result || (unfinished(t) && snapshot.live?.[t.id]) || states[t.status]}</p>
+      {t.status === 'interrupted' && t.backend !== 'responses' && (
+        <p className="warning">单次授权已失效。请取消旧任务后重新授权。</p>
+      )}
+      <h3>执行信息</h3>
       <dl>
         <dt>执行助手</dt>
         <dd>{who(t.assistantId)}</dd>
@@ -355,13 +378,6 @@ function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
           </ul>
         </>
       )}
-      <h3>任务文本</h3>
-      <p className="copy">{t.prompt}</p>
-      <h3>执行结果</h3>
-      <p className="copy">{t.result || (unfinished(t) && snapshot.live?.[t.id]) || states[t.status]}</p>
-      {t.status === 'interrupted' && t.backend !== 'responses' && (
-        <p className="warning">单次授权已失效。请取消旧任务后重新授权。</p>
-      )}
       <ReviewRecords taskId={t.id} />
       <h3>执行记录</h3>
       <TaskEvents events={events} />
@@ -370,7 +386,7 @@ function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
 }
 
 export function TaskPage({ view }: { view: Extract<View, { name: 'tasks' }> }) {
-  const { snapshot, who } = useApp()
+  const { snapshot, who, active, show, go } = useApp()
   const [query, search] = useState('')
   const [owner, select] = useState(view.owner ?? '')
   const [status, filter] = useState('')
@@ -393,6 +409,11 @@ export function TaskPage({ view }: { view: Extract<View, { name: 'tasks' }> }) {
     )
     .reverse()
   const current = tasks.find((t) => t.id === selected) ?? tasks[0]
+  const currentRow = useRef<HTMLButtonElement>(null)
+  useLayoutEffect(() => {
+    // Reveal an entry opened through its process, conversation or related task without taking focus.
+    currentRow.current?.scrollIntoView({ block: 'nearest' })
+  }, [current?.id, view])
   function reveal(id: ID) {
     choose(id)
     if (!tasks.some((t) => t.id === id)) {
@@ -403,29 +424,34 @@ export function TaskPage({ view }: { view: Extract<View, { name: 'tasks' }> }) {
   }
   return (
     <div className="page tasks">
-      <PageTitle title="任务记录" subtitle="选择任务，查看上下级协作、调用结果和处理进度。" />
+      <PageTitle title="任务记录" subtitle="选择任务，查看上下级协作、调用结果和处理进度。">
+        <small role="status">显示 {tasks.length} / {snapshot.tasks.length} 项</small>
+      </PageTitle>
       <div className="filters">
         <OwnerSelect owner={owner} change={select} />
-        <select aria-label="按状态筛选" value={status} onChange={(e) => filter(e.target.value)}>
-          <option value="">全部状态</option>
-          {Object.entries(states).map(([id, label]) => (
-            <option key={id} value={id}>
-              {label}
-            </option>
-          ))}
-        </select>
+        <Select
+          label="按状态筛选" value={status} onChange={filter}
+          options={[
+            { value: '', label: '全部状态' },
+            ...Object.entries(states).map(([value, label]) => ({ value, label })),
+          ]}
+        />
+        <ResetFilters active={!!(owner || status || query)} reset={() => { select(''); filter(''); search('') }} />
         <SearchBox value={query} change={search} placeholder="搜索任务文本" />
       </div>
       {current ? (
         <div className="split">
-          <div className="task-list panel">
+          <div className="task-list" role="group" aria-label="任务列表">
             {tasks.map((t) => (
-              <button key={t.id} aria-pressed={current.id === t.id} onClick={() => choose(t.id)}>
+              <button
+                key={t.id} ref={current.id === t.id ? currentRow : null}
+                aria-pressed={current.id === t.id} onClick={() => choose(t.id)}
+              >
                 <div className="row">
                   <Status task={t} />
                   <small className="cut">{who(t.assistantId)}</small>
                 </div>
-                <strong className="cut">{t.prompt}</strong>
+                <strong className="cut" title={t.prompt}>{t.prompt}</strong>
                 <small>
                   {(t.serviceId && services.get(t.serviceId)) || tools[t.backend]} · {dateTime(t.createdAt)}
                 </small>
@@ -436,9 +462,12 @@ export function TaskPage({ view }: { view: Extract<View, { name: 'tasks' }> }) {
           <TaskDetails key={current.id} t={current} change={reveal} />
         </div>
       ) : (
-        <Empty
-          text={snapshot.tasks.length ? '没有符合条件的任务。' : '还没有任务。打开一位助手，提交第一项任务。'}
-        />
+        <Empty text={snapshot.tasks.length ? '没有符合条件的任务。' : '还没有任务。打开一位助手，提交第一项任务。'}>
+          {!snapshot.tasks.length && (active.length
+            ? <Jump onClick={() => go({ name: 'home' })}>选择助手</Jump>
+            : <Jump onClick={() => show({ name: 'create', parent: null })}>新建源泉</Jump>
+          )}
+        </Empty>
       )}
     </div>
   )

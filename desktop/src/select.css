@@ -1,0 +1,49 @@
+.select-trigger {
+  width: 100%; min-width: 0; height: 38px; justify-content: space-between; text-align: left; padding: 0 11px;
+  background: white; border: 1px solid var(--control); border-radius: var(--radius);
+  font-size: 13px; line-height: 1.5; font-weight: normal; color: var(--ink);
+}
+.select-trigger svg { color: var(--muted) }
+.select-trigger:enabled:hover { border-color: var(--green) }
+.select-trigger[data-popup-open], .select-trigger:focus-visible { border-color: var(--focus) }
+.select-trigger[data-popup-open] svg { transform: rotate(180deg); color: var(--green) }
+.select-trigger:disabled { background: var(--mist) }
+
+/* A portal inside a flex dialog must not take up a row or add a gap. */
+.select-portal { display: contents }
+.select-position {
+  z-index: 10; width: max-content;
+  min-width: min(var(--available-width), max(220px, var(--anchor-width)));
+  max-width: min(var(--available-width), max(32rem, var(--anchor-width)));
+}
+.select-popup {
+  display: flex; flex-direction: column; max-height: var(--available-height);
+  color: var(--ink); background: white; border: 1px solid var(--line); border-radius: 12px;
+  box-shadow: 0 5px 12px #123d3310, 0 12px 32px #123d331a;
+  font-size: 13px; font-weight: normal; line-height: 1.6; padding: 5px;
+}
+.select-search {
+  flex: none; display: flex; align-items: center; gap: 8px; padding: 0 5px 0 10px; margin-bottom: 4px;
+  color: var(--muted); background: var(--mist); border-radius: var(--radius);
+}
+.select-search input {
+  border: none; padding: 0; flex: 1; color: var(--ink); background: transparent; outline: none;
+}
+.select-search:focus-within { box-shadow: inset 0 0 0 1px var(--focus) }
+.select-list { min-height: 0; max-height: 300px; overflow: auto; overscroll-behavior: contain }
+.select-group { padding: 8px 10px 4px; color: var(--muted); font-size: 12px }
+.select-empty { padding: 14px 10px; text-align: center; color: var(--muted) }
+.select-option {
+  display: grid; grid-template-columns: minmax(0,1fr) 16px; align-items: center; gap: 8px;
+  min-height: 36px; padding: 7px 10px; overflow-wrap: anywhere; border-radius: var(--radius);
+  cursor: pointer; user-select: none; outline: none;
+}
+.select-option[data-selected] { color: var(--green); font-weight: 600 }
+.select-option[data-selected] svg { display: block }
+.select-option[data-highlighted] { background: var(--mist); box-shadow: inset 2px 0 var(--focus) }
+.select-option[data-disabled] { opacity: .55; cursor: not-allowed }
+@media (forced-colors: active) {
+  .select-search:focus-within, .select-option[data-highlighted] {
+    outline: 2px solid Highlight; outline-offset: -2px;
+  }
+}
