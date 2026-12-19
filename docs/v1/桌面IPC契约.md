@@ -36,6 +36,9 @@ type Request =
   | { op: 'revoke_preapproval', treeId: ID }
   | { op: 'open_interactive', backend: Cli, mode: 'login'|'api', authorized: true } // 仅原生主窗口
   | ({ op: 'create_assistant', parentId: ID|null, name: string, deletable: boolean } & Partial<Binding>)
+  | { op: 'start_connect' }
+  | { op: 'connect_status' | 'cancel_connect', connectionId: ID }
+  | { op: 'save_connect', connectionId: ID, name: string, defaultModel: string }
   | { op: 'fetch_models', id: ID|null, protocol: Protocol, url: string, apiKey: string }
   | ({ op: 'save_provider', id: ID|null, apiKey: string } & Omit<Provider,'id'>)
   | { op: 'set_default_provider'|'delete_provider', id: ID }
@@ -55,6 +58,8 @@ type Request =
 
 type Reply =
   | { ok: true, project: {id: ID, path: string} | null }
+  | { ok: true, connectionId: ID, redirectOrigin: string } // start_connect
+  | { ok: true, connectModels: string[] | null } // connect_status，null 表示等待中
   | { ok: true, models: string[] } // 仅 fetch_models
   | { ok: true, update: UpdateStatus }
   | { ok: true, snapshot: Snapshot } // 仅 snapshot
@@ -88,6 +93,8 @@ type Snapshot = {
 - 初始化、写后及窗口恢复时刷新 `snapshot`。窗口可见且有排队、运行或等待任务时，约每 300 毫秒轮询一次，其他可见时段约每 2.5 秒一次。读请求串行，写操作等待在途读结束。时间戳为 Unix 毫秒，数组顺序及字段含义见[核心接口契约](核心接口契约.md)。
 - `snapshot.live` 映射任务 ID 到当前累计的可见输出。前端按任务 ID 替换预览内容，优先显示 `task.result`。工作线程结束本次执行时清理预览，包含挂起等待子任务的情形。任务快速结束或 Chat Completions、Claude Messages 返回普通 JSON 时可能没有中间文本。Responses 直连要求供应商支持 [Codex 原生流式事件](内置Codex助手.md)。工具进度从 `events` 中的 `kind='tool'` 读取，子任务按 `parentId` 关联。预览不作为工具授权或持久化结果。
 - 「全局设置」中的发送快捷键和新助手默认管理授权保存在 WebView 本地存储 `thousandponds.preferences.v1`。初始值为 `ctrlToSend=false` 和 `defaultDelegation=true`。这两项偏好无独立 IPC。供应商、登录和更新仍经各自的请求处理。
+- [百川阁 Connect](桌面运行说明.md#一键接入百川阁) 只由本人点击启动。`start_connect` 由原生主窗口处理，无参数。Rust 只在系统浏览器打开固定的百川阁授权页。WebView 仅取得本次操作 ID 和用于核对的回环来源，不得指定网关、应用 ID、回调或请求参数。模型列表通过 `connect_status` 获取。领取码、验证值、API Key 和凭证引用均不通过 IPC。
+- 一次只允许一个接入请求。随机端口和路径仅监听 IPv4 回环，片段由本地回调页清除并同源提交给 Rust。10 分钟期限包括等待保存。`cancel_connect` 仅取消匹配的请求，关闭主窗口或退出会丢弃未保存的授权。`save_connect` 一次性消费待保存结果，校验所选模型并在系统凭证库写入成功后新增供应商，返回其 ID。原配置不会被替换。失败不自动重试。
 - `fetch_models` 仅在用户点击时发起 GET 请求，成功返回去重后的模型 ID。新建时 `id: null`，编辑时传已有供应商 ID。仅当协议和标准化后的端点都不变时，才可传空密钥复用该供应商的凭证。保存前由后端检查默认模型在列表中、所有在用模型仍可选。快照不含密钥和凭证引用。
 - `save_provider` 返回供应商 ID。创建助手省略供应商或模型时使用相应默认值。创建或首次绑定模型时，界面按全局偏好预选管理授权并显式传入 `allowDelegation`，用户可取消。兼容旧调用方，`create_assistant` 缺少此字段时宿主仍按 `false` 处理。未配置供应商可先创建未绑定助手。更改全局默认值不影响已有绑定。`bind_provider` 在同水系内按供应商、模型和授权复用活动版本。更换地址、协议或密钥时轮换受影响的服务版本。
 - `create_assistant` 返回助手 ID，兼容旧版的 `configure` 返回服务 ID，`submit` 和 `submit_cli` 返回任务 ID，`add_memory` 返回记忆 ID。普通聊天点击「发送」或使用发送快捷键即提交 `authorized: true`，不再逐条弹窗。宿主拒绝缺少标记或标记为假的提交。

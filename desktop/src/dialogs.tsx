@@ -4,11 +4,13 @@ import {
   agentEngine, dateTime, describe, protocols, shortId, unfinished, type Assistant, type CodexSource, type Service,
 } from './ipc'
 import { useApp, type Modal } from './state'
+import { Connect } from './connect'
 import { ProviderForm, ProviderChoice, useBinding } from './providers'
 import { CodexProcesses } from './processes'
 import { Interactive } from './interactive'
 import { GrantDetails, ProjectGrant, ReviewProject } from './project'
 import { UpdateSettings } from './updates'
+import { CredentialSettings } from './credentials'
 
 function Submit({ label, disabled, danger }: { label: string; disabled?: boolean; danger?: boolean }) {
   const { busy, show } = useApp()
@@ -342,7 +344,7 @@ function Settings() {
         <dt>本机后台</dt>
         <dd>{offline ? '连接已断开' : snapshot.workerRunning ? '运行中' : '已停止'}</dd>
         <dt>系统凭证库</dt>
-        <dd>{snapshot.keychainSupported ? '平台支持，使用时验证访问权限' : '不支持'}</dd>
+        <dd><CredentialSettings /></dd>
         <dt>登录时启动</dt>
         <dd>{snapshot.autostart === null ? '状态不可用' : snapshot.autostart ? '已开启' : '已关闭'}</dd>
       </dl>
@@ -364,6 +366,8 @@ function Settings() {
 function Body({ modal }: { modal: Modal }) {
   const { write, byId, snapshot } = useApp()
   switch (modal.name) {
+    case 'connect':
+      return <Connect />
     case 'provider': {
       const provider = snapshot.providers.find((p) => p.id === modal.id)
       if (modal.id && !provider) return <p>此供应商已删除。</p>
@@ -429,14 +433,14 @@ export function Dialogs({ modal }: { modal: Modal }) {
     <dialog
       className={
         modal.name === 'interactive' ? 'terminal-dialog'
-          : modal.name === 'provider' ? 'provider-dialog'
+          : modal.name === 'provider' || modal.name === 'connect' ? 'provider-dialog'
             : modal.name === 'create' || modal.name === 'service' ? 'binding-dialog' : undefined
       }
       aria-labelledby={
         modal.name === 'interactive' ? 'terminal-title'
           : modal.name === 'processes' ? 'processes-title'
             : modal.name === 'settings' ? 'settings-title'
-              : modal.name === 'provider' ? 'provider-title'
+              : modal.name === 'provider' || modal.name === 'connect' ? 'provider-title'
                 : ['project', 'review', 'preapproval'].includes(modal.name) ? 'project-title' : undefined
       }
       ref={dialog}

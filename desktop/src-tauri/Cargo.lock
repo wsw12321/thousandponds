@@ -4093,6 +4093,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
  "dirs 7.0.0",
+ "gio",
  "libc",
  "minisign-verify",
  "reqwest",
@@ -4131,6 +4132,7 @@ name = "thousandponds-runtime"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "base64 0.23.1",
  "core-foundation",
  "core-foundation-sys",
  "getrandom 0.4.4",
@@ -4145,6 +4147,7 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "thousandponds-core",
+ "time",
  "tokio",
  "toml",
  "uuid",

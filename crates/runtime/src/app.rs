@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use thousandponds_core::{Backend, CodexSource, MemoryState, Protocol, ReviewOptions, Store};
 use zeroize::Zeroize;
 
+mod connect;
 mod providers;
 use providers::ProviderForm;
 
@@ -66,6 +67,17 @@ enum Request {
         protocol: Protocol,
         url: String,
         api_key: String,
+    },
+    ConnectStatus {
+        connection_id: String,
+    },
+    CancelConnect {
+        connection_id: String,
+    },
+    SaveConnect {
+        connection_id: String,
+        name: String,
+        default_model: String,
     },
     SaveProvider(ProviderForm),
     SetDefaultProvider {
@@ -205,6 +217,7 @@ impl CliSubmission for CliGrants {
 }
 
 pub struct Desktop {
+    connect: connect::Connect,
     worker: Worker,
     store: Store,
     vault: Arc<dyn Vault>,
@@ -318,6 +331,7 @@ impl Desktop {
         cleanup_credentials(&store, vault.as_ref());
         let (worker, cli) = spawn(store.clone(), vault.clone())?;
         Ok(Self {
+            connect: connect::Connect::default(),
             worker,
             store,
             vault,
@@ -340,6 +354,7 @@ impl Desktop {
     }
 
     pub fn shutdown(&self) {
+        self.cancel_connect();
         self.worker.stop();
     }
 
@@ -435,6 +450,16 @@ impl Desktop {
                 let models = self.fetch_models(id.as_deref(), protocol, &url, api_key)?;
                 return Ok(json!({"ok":true, "models": models}));
             }
+            ConnectStatus { connection_id } => return self.connect.status(&connection_id),
+            CancelConnect { connection_id } => {
+                self.connect.cancel(Some(&connection_id));
+                None
+            }
+            SaveConnect {
+                connection_id,
+                name,
+                default_model,
+            } => Some(self.save_connect(&connection_id, name, default_model)?),
             SaveProvider(form) => Some(self.save_provider(form)?),
             SetDefaultProvider { id } => {
                 db.set_default_provider(&id).map_err(|e| e.to_string())?;

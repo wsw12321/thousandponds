@@ -6,7 +6,7 @@ import type { Command, Reply } from '../src/ipc'
 
 // Keep the browser bridge test-only. The Rust example uses the desktop dispatcher
 // with a temporary file database and offline model, CLI, login and vault fixtures.
-function start() {
+export function start(gateway?: { port: number; open: (authorization: string) => void }) {
   const meta = execFileSync(
     'cargo',
     [
@@ -25,7 +25,10 @@ function start() {
     'examples',
     process.platform === 'win32' ? 'desktop_fixture.exe' : 'desktop_fixture',
   )
-  const proc = spawn(bin, [], { stdio: ['pipe', 'pipe', 'inherit'] })
+  const proc = spawn(bin, [], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+    env: { ...process.env, THOUSANDPONDS_CONNECT_FIXTURE_PORT: gateway?.port.toString() },
+  })
   const exited = new Promise((resolve) => proc.once('exit', resolve))
   const lines = createInterface({ input: proc.stdout })[Symbol.asyncIterator]()
   let chain = Promise.resolve()
@@ -34,7 +37,10 @@ function start() {
       proc.stdin.write(JSON.stringify(request) + '\n')
       const line = await lines.next()
       if (line.done) throw new Error('桌面测试进程提前退出')
-      return JSON.parse(line.value) as Reply
+      // Only the test's simulated OS browser receives the authorization URL.
+      const { fixtureAuthorization, ...reply } = JSON.parse(line.value) as Reply & { fixtureAuthorization?: string }
+      if (fixtureAuthorization) gateway?.open(fixtureAuthorization)
+      return reply
     })
     chain = result.then(
       () => {},

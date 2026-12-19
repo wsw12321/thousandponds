@@ -278,8 +278,9 @@ impl Controller {
             Action::UpdateStatus {} => unreachable!(),
             Action::OpenReleases {} => {
                 drop(current);
-                tauri_plugin_opener::open_url(RELEASES, None::<&str>)
-                    .map_err(|_| "无法打开 GitHub 发布页，请检查默认浏览器。")?;
+                if !super::browser::open(RELEASES) {
+                    return Err("无法打开 GitHub 发布页，请检查默认浏览器。".into());
+                }
                 return Ok(self.snapshot());
             }
             Action::SetUpdateChannel { channel } => {

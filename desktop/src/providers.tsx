@@ -1,11 +1,11 @@
 import { invoke } from '@tauri-apps/api/core'
-import { LockKeyhole, Pencil, Plus, RefreshCw, Server, Star, Trash2 } from 'lucide-react'
+import { Link2, LockKeyhole, Pencil, Plus, RefreshCw, Server, Star, Trash2 } from 'lucide-react'
 import { useRef, useState, type FormEvent } from 'react'
 import { codexNames, protocols, type Binding, type Command, type Protocol, type Provider, type Reply, type Service } from './ipc'
 import { Empty, PageTitle } from './shared'
 import { useApp } from './state'
 
-const noKeychain = '无法使用系统凭证库。Linux 用户请安装 libsecret-tools 并启用桌面 Secret Service。'
+const noKeychain = '无法使用系统凭证库。Linux 用户请前往「全局设置」→「运行设置」检查凭证库。'
 
 function ProviderCard({ provider }: { provider: Provider }) {
   const { active, serviceOf, busy, show, write, snapshot } = useApp()
@@ -71,10 +71,13 @@ function ProviderCard({ provider }: { provider: Provider }) {
 }
 
 export function ProviderPage() {
-  const { snapshot: { providers, keychainSupported }, show } = useApp()
+  const { snapshot: { providers, keychainSupported }, show, busy } = useApp()
   return (
     <div className="page providers">
       <PageTitle title="供应商设置" subtitle="新助手预选默认供应商的默认模型。修改默认项不会改变已有助手的选择。">
+        <button className="outline" disabled={busy || !keychainSupported} onClick={() => show({ name: 'connect' })}>
+          <Link2 size={16} />一键接入百川阁
+        </button>
         <button className="primary" onClick={() => show({ name: 'provider' })}>
           <Plus size={16} />添加供应商
         </button>

@@ -37,6 +37,16 @@ export type CodexProcess = {
   reason: string | null
 }
 export type ConnectionMode = 'login' | 'api'
+export type CredentialRequest = {
+  op: 'linux_credential_status' | 'install_linux_credentials' | 'activate_linux_credentials'
+}
+export type CredentialStatus = {
+  tool: 'ready' | 'missing' | 'unsafe'
+  service: 'ready' | 'missing' | 'inactive' | 'locked' | 'denied' | 'unavailable' | 'unconfigured' | 'no_session'
+  installer: 'apt' | 'unsupported' | 'unavailable' | 'restricted'
+  packages: ('libsecret-tools' | 'gnome-keyring')[]
+  message: string | null
+}
 export type UpdateChannel = 'stable' | 'preview'
 export type UpdateRequest =
   | { op: 'update_status' }
@@ -72,8 +82,16 @@ export type Provider = {
 }
 export type Binding = { providerId: ID; model: string; allowDelegation: boolean }
 
+export type ConnectRequest =
+  | { op: 'start_connect' }
+  | { op: 'connect_status'; connectionId: ID }
+  | { op: 'cancel_connect'; connectionId: ID }
+
 export type Command =
   | UpdateRequest
+  | CredentialRequest
+  | ConnectRequest
+  | { op: 'save_connect'; connectionId: ID; name: string; defaultModel: string }
   | { op: 'snapshot' }
   | { op: 'pick_project' }
   | { op: 'review_project'; id: ID; approved: boolean }
@@ -120,9 +138,12 @@ export type Command =
   | { op: 'set_autostart'; enabled: boolean }
 
 export type Reply =
+  | { ok: true; connectionId: ID; redirectOrigin: string }
+  | { ok: true; connectModels: string[] | null }
   | { ok: true; models: string[] }
   | { ok: true; project: Project | null }
   | { ok: true; update: UpdateStatus }
+  | { ok: true; credentials: CredentialStatus }
   | { ok: true; snapshot: Snapshot } // 仅 snapshot
   | { ok: true; id: ID | null } // 写操作返回新建 ID，其他 null
   | { ok: false; error: string } // 可读中文。IPC 连接中断也可能 reject，不自动补发写操作
@@ -190,13 +211,14 @@ export type Snapshot = {
   autostart: boolean | null // null 表示不可查询
   cliTextSupported: boolean
   keychainSupported: boolean // 平台支持，锁定或授权失败在实际配置/执行时报错
+  linuxCredentials?: boolean
 }
 
 export type Assistant = Snapshot['assistants'][number]
 export type Service = Snapshot['services'][number]
 export type Memory = Snapshot['memories'][number]
 export type Task = Snapshot['tasks'][number]
-export type Write = Exclude<Command, { op: 'snapshot' | 'fetch_models' | 'pick_project' } | UpdateRequest>
+export type Write = Exclude<Command, { op: 'snapshot' | 'fetch_models' | 'pick_project' } | UpdateRequest | CredentialRequest | ConnectRequest>
 
 export const codexNames = { bundled: '内置 Codex', local: '本机 Codex' }
 export const agentEngine = (source: CodexSource) => codexNames[source] + ' 0.178.0'

@@ -14,6 +14,9 @@ use tauri_plugin_autostart::ManagerExt;
 use thousandponds_runtime::app::Autostart;
 use thousandponds_runtime::app::Desktop;
 
+mod browser;
+#[cfg(target_os = "linux")]
+mod linux_credentials;
 mod terminal;
 mod update;
 #[cfg(any(windows, target_os = "linux", test))]
@@ -60,8 +63,25 @@ async fn dispatch<R: tauri::Runtime>(
 ) -> Result<Value, ()> {
     let host = desktop.inner().clone();
     Ok(tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        if let Some(reply) = linux_credentials::dispatch(&app, &request) {
+            return reply;
+        }
         if update::handles(&request) {
             return update::dispatch(&app, &host, request);
+        }
+        if request == json!({"op":"start_connect"}) {
+            #[cfg(target_os = "linux")]
+            if !linux_credentials::can_start_connect() {
+                return json!({"ok":false,"error":"无法确认系统凭证库可用。请先前往「全局设置」→「运行设置」检查凭证库，再接入百川阁。"});
+            }
+            return host
+                .start_connect(|url| {
+                    app.get_webview_window("main")
+                        .is_some_and(|w| w.is_visible().unwrap_or(false))
+                        && browser::open(url)
+                })
+                .unwrap_or_else(|error| json!({"ok":false,"error":error}));
         }
         if request == json!({"op":"pick_project"}) {
             let selection = terminal::pick_project(&app)
@@ -76,6 +96,14 @@ async fn dispatch<R: tauri::Runtime>(
                 Ok(()) => json!({"ok": true, "id": null}),
                 Err(error) => json!({"ok": false, "error": error}),
             };
+        }
+        #[cfg(target_os = "linux")]
+        if request["op"] == "snapshot" {
+            let mut reply = host.dispatch(request);
+            if let Some(snapshot) = reply.get_mut("snapshot") {
+                snapshot["linuxCredentials"] = json!(true);
+            }
+            return reply;
         }
         host.dispatch(request)
     })
@@ -227,6 +255,7 @@ fn main() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
+                window.state::<Arc<Desktop>>().cancel_connect();
             }
         })
         .build(tauri::generate_context!())
@@ -399,6 +428,9 @@ mod tests {
         assert!(invoke(&main, local, "plugin:autostart|is_enabled", Value::Null).is_err());
         let denied = invoke(&main, local, "plugin:dialog|open", Value::Null).unwrap_err();
         assert!(denied.to_string().contains("not allowed"), "{denied}");
+        let connect = json!({"op":"start_connect"});
+        assert!(invoke(&other, local, "dispatch", connect.clone()).is_err());
+        assert!(invoke(&main, "https://codex.water555.com/", "dispatch", connect).is_err());
         let pick = json!({"op":"pick_project"});
         assert!(invoke(&other, local, "dispatch", pick.clone()).is_err());
         assert!(invoke(&main, "https://example.org/", "dispatch", pick).is_err());
@@ -422,6 +454,26 @@ mod tests {
         let refused = invoke(&main, local, "dispatch", unauthorized).unwrap();
         assert_eq!(refused["ok"], false);
         assert!(refused["error"].is_string());
+        for op in [
+            "linux_credential_status",
+            "install_linux_credentials",
+            "activate_linux_credentials",
+        ] {
+            let request = json!({"op":op});
+            assert!(invoke(&other, local, "dispatch", request.clone()).is_err());
+            assert!(invoke(&main, "https://example.org/", "dispatch", request.clone()).is_err());
+            #[cfg(not(target_os = "linux"))]
+            assert_eq!(
+                invoke(&main, local, "dispatch", request).unwrap()["ok"],
+                false
+            );
+            for field in ["path", "shell", "command", "packages", "args", "authorized"] {
+                let bad = json!({"op":op, (field):"/tmp/fake;echo injected"});
+                let reply = invoke(&main, local, "dispatch", bad).unwrap();
+                assert_eq!(reply["ok"], false);
+                assert!(!reply.to_string().contains("injected"));
+            }
+        }
         let channel = json!({"op":"set_update_channel","channel":"preview"});
         assert!(invoke(&other, local, "dispatch", channel.clone()).is_err());
         assert!(invoke(&main, "https://example.org/", "dispatch", channel.clone()).is_err());
@@ -434,6 +486,9 @@ mod tests {
         assert_eq!(changed["update"]["channel"], "preview");
         assert_eq!(host.update_channel().unwrap(), "preview");
         for bad in [
+            json!({"op":"start_connect","url":"https://example.org"}),
+            json!({"op":"start_connect","id":"thirdparty_app"}),
+            json!({"op":"save_connect","connectionId":"x","name":"a","defaultModel":"b","url":"https://example.org"}),
             json!({"op":"open_releases","url":"file:///anything"}),
             json!({"op":"check_update","endpoint":"https://example.org"}),
             json!({"op":"install_update","channel":"preview","version":"0.1.1-preview.1","authorized":true}),
@@ -449,6 +504,10 @@ mod tests {
         assert_eq!(snapshot["assistants"].as_array().unwrap().len(), 1);
         assert_eq!(snapshot["assistants"][0]["id"], saved["id"]);
         assert_eq!(snapshot["workerRunning"], true);
+        assert_eq!(
+            snapshot.get("linuxCredentials").is_some(),
+            cfg!(target_os = "linux")
+        );
         host.shutdown();
     }
 }
