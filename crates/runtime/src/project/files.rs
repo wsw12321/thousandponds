@@ -1,5 +1,5 @@
 //! The model supplies relative names, never a working directory. Reopen and
-//! compare the complete selected directory chain and Git marker on each use.
+//! compare the complete directory chain and optional Git marker on each use.
 use aws_lc_rs::digest::{Context, SHA256};
 use std::{
     fs::{self, File},
@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const SCOPE: &str = "请选择本人拥有的本机 Git 项目根目录，不支持链接、系统目录或已失效的项目。";
+const SCOPE: &str = "请选择本人拥有的本机项目目录，不支持链接、系统目录、敏感目录或已失效的项目。";
 const DENIED: &str = "项目路径或文件不受支持，请检查目录、权限、链接及敏感文件。";
 const TEXT: &str = "仅支持不含凭据的 UTF-8 源文件，每个文件最多 64 KiB。";
 const CHANGED: &str = "审批期间文件已变更，未写入。";
@@ -288,7 +288,7 @@ impl Before {
 pub(super) struct Root {
     // Keeping the handles alive also prevents file-id reuse after removal.
     ancestors: Vec<Node>,
-    git: Held,
+    git: Option<Held>,
     _locked_git: Option<Node>,
 }
 
@@ -304,10 +304,25 @@ impl Root {
             || !path.to_str().is_some_and(printable)
             || std::env::home_dir().is_some_and(|home| home.starts_with(&path))
             || path.iter().any(|c| {
-                c.eq_ignore_ascii_case("com.water555.thousandponds")
-                    || c.eq_ignore_ascii_case(".git")
-                    || c.eq_ignore_ascii_case(".codex")
-                    || c.eq_ignore_ascii_case(".ssh")
+                [
+                    "com.water555.thousandponds",
+                    ".git",
+                    ".codex",
+                    ".ssh",
+                    ".aws",
+                    ".azure",
+                    ".kube",
+                    ".gnupg",
+                    ".config",
+                    ".docker",
+                    ".npm",
+                    ".pki",
+                    ".password-store",
+                    ".secrets",
+                    ".env",
+                ]
+                .iter()
+                .any(|name| c.eq_ignore_ascii_case(name))
             })
         {
             return Err(SCOPE.into());
@@ -321,19 +336,39 @@ impl Root {
             ancestors.push(node);
         }
         let root = ancestors.last().ok_or(SCOPE)?;
-        let git = os::open(Some(root), &path.join(".git"), true, locked).map_err(|_| SCOPE)?;
-        if !git.directory || git.id.0 != root.id.0 {
-            return Err(SCOPE.into());
-        }
+        // Only a confirmed absence is a non-Git root. Never reinterpret an
+        // inaccessible marker, symlink or junction as an ordinary directory.
+        let git = match os::open(Some(root), &path.join(".git"), true, locked) {
+            Ok(git) if git.directory && git.id.0 == root.id.0 => Some(git),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            _ => return Err(SCOPE.into()),
+        };
         Ok(Self {
             ancestors,
-            git: git.hold()?,
-            _locked_git: locked.then_some(git),
+            git: git.as_ref().map(Node::hold).transpose()?,
+            _locked_git: git.filter(|_| locked),
         })
     }
 
     pub(super) fn path(&self) -> &Path {
         &self.ancestors.last().unwrap().path
+    }
+
+    // Compare directory identities, including the leaf, so aliases and
+    // case-insensitive spellings cannot defeat duplicate/ancestor checks.
+    pub(super) fn overlaps(&self, other: &Self) -> bool {
+        let contains = |a: &Self, b: &Self| {
+            let id = a.ancestors.last().unwrap().id;
+            b.ancestors.iter().any(|node| node.id == id)
+        };
+        contains(self, other) || contains(other, self)
+    }
+
+    pub(super) fn label(&self) -> Option<&str> {
+        self.path()
+            .file_name()?
+            .to_str()
+            .filter(|name| allowed(name))
     }
 
     pub(super) fn check(&self) -> Result<()> {
@@ -342,7 +377,7 @@ impl Root {
 
     fn pin(&self) -> Result<Self> {
         let fresh = Self::acquire(self.path(), true)?;
-        if self.git.id != fresh.git.id
+        if self.git.as_ref().map(|n| n.id) != fresh.git.as_ref().map(|n| n.id)
             || !self
                 .ancestors
                 .iter()
@@ -611,7 +646,7 @@ mod os {
             ]
             .iter()
             .any(|p| path.starts_with(p))
-            || path.canonicalize().map_err(|_| SCOPE)? != path
+            || path.canonicalize().map_err(|_| SCOPE)?.as_os_str() != path.as_os_str()
         {
             return Err(SCOPE.into());
         }
@@ -1012,7 +1047,7 @@ mod tests {
     #[test]
     fn anchored_paths_only_and_no_secrets_or_aliases() {
         let (temp, path, root) = project();
-        assert!(Root::open(temp.path()).is_err());
+        assert!(Root::open(&temp.path().join("missing")).is_err());
         let new = root.previous("test.js").unwrap();
         for name in [
             "../outside.js",

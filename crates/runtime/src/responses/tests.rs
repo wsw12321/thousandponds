@@ -639,6 +639,8 @@ fn project_tools_require_scope_and_reject_extra_authority() {
             json!({"path":"app.js","content":"export default 1;"}),
         ),
         ("project_run", json!({"command":"node_test"})),
+        ("project_run", json!({"command":"@2/node_test"})),
+        ("project_read", json!({"path":"@2/app.js"})),
         (
             "project_request",
             json!({"kind":"install","reason":"缺少测试依赖"}),
@@ -676,6 +678,10 @@ fn project_tools_require_scope_and_reject_extra_authority() {
             json!({"command":"node_test","approved":true}),
         ),
         ("project_run", json!({"command":"node_test --help"})),
+        ("project_run", json!({"command":"@2/node_test --help"})),
+        ("project_run", json!({"command":"@0/node_test"})),
+        ("project_run", json!({"command":"@2/../node_test"})),
+        ("project_run", json!({"command":"@1/@2/node_test"})),
         ("project_request", json!({"kind":"shell","reason":"测试"})),
         (
             "project_request",
