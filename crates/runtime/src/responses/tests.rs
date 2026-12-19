@@ -1034,6 +1034,80 @@ fn responses_stream(events: &[Value]) -> Result<String, TurnError> {
 }
 
 #[test]
+fn coordinator_accepts_interleaved_codex_notifications_but_only_uses_the_final_message() {
+    // Codex rust-v0.178.0, codex-api/src/sse/responses.rs, and the
+    // passthrough sequence reported in yetone/magpie#4482.
+    let plan = r#"{"kind":"leaf","reason":"独立检查"}"#;
+    let mut item = message(plan);
+    item["phase"] = json!("final_answer");
+    item["id"] = json!("msg_1");
+    let start =
+        json!({"type":"response.created","response":{"id":"resp-1","status":"in_progress"}});
+    let done = json!({"type":"response.output_item.done","output_index":1,"item":item});
+    let metadata = json!({"type":"response.metadata","response_id":"resp-1",
+        "metadata":{"openai_chatgpt_moderation_metadata":{"presentation":"inline"},"note":KEY}});
+    for response in [
+        json!({"id":"resp-1"}),
+        json!({"id":"resp-1","status":"completed","output":[item]}),
+    ] {
+        let end = json!({"type":"response.completed","response":response});
+        let events = [
+            json!({"type":"codex.rate_limits","rate_limits":{"allowed":true}}),
+            json!({"type":"codex.response.metadata","headers":{"x-models-etag":KEY}}),
+            start.clone(),
+            json!({"type":"response.in_progress","response":{"id":"resp-1","status":"in_progress"}}),
+            metadata.clone(),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning"}}),
+            json!({"type":"keepalive"}),
+            done.clone(),
+            metadata.clone(),
+            json!({"type":"responsesapi.websocket_timing","timing_metrics":{}}),
+            end,
+        ];
+        assert_eq!(responses_stream(&events), Ok(plan.into()));
+    }
+}
+
+#[test]
+fn coordinator_requires_consistent_response_identity_and_one_complete_message() {
+    let done = |item: Value| json!({"type":"response.output_item.done","item":item});
+    let end = json!({"type":"response.completed","response":{"id":"resp-1","status":"completed"}});
+    let metadata =
+        json!({"type":"response.metadata","response_id":"resp-1","metadata":{"note":KEY}});
+    let mut answer = message("");
+    answer["content"] = json!([
+        {"type":"output_text","text":"已"},
+        {"type":"output_text","text":"完成"}
+    ]);
+    assert_eq!(
+        responses_stream(&[metadata.clone(), done(answer.clone()), end.clone()]),
+        Ok("已完成".into())
+    );
+    for bad in [
+        json!({"type":"response.metadata","response_id":"resp-2"}),
+        json!({"type":"response.metadata","response_id":"resp-1","response":{"id":"resp-2"}}),
+        json!({"type":"response.metadata","error":{"message":KEY}}),
+        json!({"type":"codex.response.metadata","response":{"status":"failed"}}),
+        json!({"type":"keepalive","item":{"type":"function_call","arguments":KEY}}),
+        json!({"type":"response.function_call_arguments.done","arguments":KEY}),
+        json!({"type":"response.custom_tool_call_input.done","input":KEY}),
+        json!({"type":format!("codex.unknown.{KEY}")}),
+        json!({"type":"response.refusal.done","refusal":KEY}),
+        json!({"type":"response.incomplete"}),
+        json!({"type":"error","code":"server_is_overloaded","message":KEY}),
+    ] {
+        let result = responses_stream(&[metadata.clone(), done(answer.clone()), bad, end.clone()]);
+        assert!(matches!(result, Err(TurnError::Failed(e)) if !e.contains(KEY)));
+    }
+    assert!(responses_stream(&[metadata, end.clone()]).is_err());
+    let left = message(r#"{"kind":"leaf","#);
+    let right = message(r#""reason":"独立"}"#);
+    assert!(responses_stream(&[done(left.clone()), done(right.clone()), end]).is_err());
+    let json = json!({"status":"completed","output":[left,right]});
+    assert!(responses_coordinator("application/json", &json.to_string()).is_err());
+}
+
+#[test]
 fn coordinator_accepts_codex_terminal_event_with_only_an_id_after_a_final_item() {
     let plan = r#"{"kind":"leaf","reason":"独立检查"}"#;
     let item = json!({"type":"message","role":"assistant",
