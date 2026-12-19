@@ -973,3 +973,95 @@ fn coordinator_still_requires_unambiguous_finality_even_after_an_item() {
     assert!(responses_coordinator("application/json", &json.to_string()).is_err());
     assert!(responses_stream(&[done]).is_err());
 }
+
+#[test]
+fn coordinator_diagnoses_responses_without_echoing_service_data() {
+    let refused = json!({"type":"refusal","refusal":KEY});
+    for (response, reason) in [
+        (
+            json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}),
+            "截断",
+        ),
+        (
+            json!({"status":"incomplete","incomplete_details":{"reason":"content_filter"}}),
+            "拒绝",
+        ),
+        (
+            json!({"status":"failed","error":{"message":KEY}}),
+            "生成失败",
+        ),
+        (
+            json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[refused]}]}),
+            "拒绝",
+        ),
+        (
+            json!({"status":"completed","output":[message("  ")]}),
+            "正文",
+        ),
+    ] {
+        for result in [
+            responses_coordinator("application/json", &response.to_string()),
+            responses_stream(&[json!({"type":"response.completed","response":response})]),
+        ] {
+            assert!(
+                matches!(result, Err(TurnError::Failed(e)) if e.contains(reason) && !e.contains(KEY))
+            );
+        }
+    }
+    let done = json!({"type":"response.output_item.done","item":message("已完成")});
+    let end = json!({"type":"response.completed","response":{"id":"resp1"}});
+    let refusal = json!({"type":"response.content_part.done","part":refused});
+    assert!(matches!(responses_stream(&[done.clone(), refusal, end]),
+        Err(TurnError::Failed(e)) if e.contains("拒绝") && !e.contains(KEY)));
+    let wire = format!("data: {done}\n\ndata: [DONE]\n\n");
+    assert!(matches!(responses_coordinator("text/event-stream", &wire),
+        Err(TurnError::Failed(e)) if e.contains("response.completed")));
+    assert!(matches!(responses_coordinator("application/json", &wire),
+        Err(TurnError::Failed(e)) if e.contains("JSON")));
+    assert!(matches!(
+        responses_stream(&[done]),
+        Err(TurnError::Interrupted(_))
+    ));
+}
+
+#[test]
+fn compact_terminal_event_cannot_clear_a_draft_refusal_or_incomplete_message() {
+    let mut item = message(r#"{"kind":"leaf","reason":"单项检查"}"#);
+    item["id"] = json!("m");
+    let mut start = json!({"type":"response.output_item.added","output_index":0,
+        "item":{"id":"m","type":"message","role":"assistant","status":"in_progress","content":[]}});
+    let done = json!({"type":"response.output_item.done","output_index":0,"item":item});
+    let end = json!({"type":"response.completed","response":{"id":"resp1"}});
+    for change in [
+        json!({"phase":"commentary"}),
+        json!({"phase":"preview"}),
+        json!({"status":"incomplete"}),
+        json!({"content":[{"type":"refusal","refusal":KEY}]}),
+        json!({"id":"different"}),
+    ] {
+        let mut added = start.clone();
+        added["item"]
+            .as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        assert!(responses_stream(&[added, done.clone(), end.clone()]).is_err());
+    }
+    for response in [
+        json!({"status":"failed"}),
+        json!({"status":"cancelled"}),
+        json!({"incomplete_details":{"reason":"max_output_tokens"}}),
+    ] {
+        let invalid = json!({"type":"response.in_progress","response":response});
+        assert!(responses_stream(&[invalid, done.clone(), end.clone()]).is_err());
+    }
+    start["item"]["id"] = json!("next");
+    assert!(responses_stream(&[done.clone(), start.clone(), end.clone()]).is_err());
+    start["item"]["phase"] = json!("commentary");
+    let mut progress = done.clone();
+    progress["item"]["id"] = json!("next");
+    progress["item"]["phase"] = json!("commentary");
+    assert_eq!(
+        responses_stream(&[start, progress, done, end]).unwrap(),
+        item["content"][0]["text"]
+    );
+}

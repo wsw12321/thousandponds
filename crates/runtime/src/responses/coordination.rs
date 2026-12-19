@@ -7,6 +7,7 @@ use super::{
 use crate::discovery;
 use reqwest::Url;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 pub(crate) fn coordinate(
     service: &Service,
@@ -91,7 +92,7 @@ fn request(
         if is_stream(&response) {
             read_stream(response)?
         } else {
-            completed(&decode(&read_json(response)?)?, None)?
+            completed(&response_json(&read_json(response)?)?, None)?
         }
     } else {
         let turn = if is_stream(&response) {
@@ -110,27 +111,88 @@ fn request(
     Ok(text)
 }
 
+// Only display static diagnostics. Service messages, refusal text and even
+// unknown event names may contain private input or credentials.
+fn response_json(bytes: &[u8]) -> Result<Value, TurnError> {
+    decode(bytes).map_err(|err| match err {
+        TurnError::Failed(_) => {
+            TurnError::Failed("Responses 返回的 JSON 无效，请检查服务协议和流式响应格式".into())
+        }
+        interrupted => interrupted,
+    })
+}
+
+fn refused() -> TurnError {
+    TurnError::Failed("Responses 服务拒绝回答或过滤了内容，请检查请求和服务限制".into())
+}
+
+fn incomplete(response: &Value) -> TurnError {
+    match response["incomplete_details"]["reason"].as_str() {
+        Some("content_filter") => refused(),
+        Some("max_output_tokens") => {
+            TurnError::Failed("Responses 输出达到上限，回答被截断，请检查输出长度和思考预算".into())
+        }
+        _ => TurnError::Failed("Responses 未确认回答已完成，已停止本轮协调".into()),
+    }
+}
+
+fn failed() -> TurnError {
+    TurnError::Failed("Responses 服务报告生成失败，请检查模型和服务状态".into())
+}
+
+fn conflict() -> TurnError {
+    TurnError::Failed("Responses 前后返回的结果不一致，已停止本轮协调".into())
+}
+
+fn check_failure(response: &Value) -> Result<(), TurnError> {
+    if !response["error"].is_null() || response["status"] == "failed" {
+        return Err(failed());
+    }
+    if matches!(
+        response["status"].as_str(),
+        Some("cancelled" | "incomplete")
+    ) || !response["incomplete_details"].is_null()
+    {
+        return Err(incomplete(response));
+    }
+    Ok(())
+}
+
+fn check_item(item: &Value) -> Result<(), TurnError> {
+    check_failure(item)?;
+    if item["content"]
+        .as_array()
+        .is_some_and(|parts| parts.iter().any(|p| p["type"] == "refusal"))
+    {
+        return Err(refused());
+    }
+    if !matches!(item["type"].as_str(), Some("reasoning" | "message"))
+        || (!item["phase"].is_null()
+            && item["phase"] != "commentary"
+            && item["phase"] != "final_answer")
+        || (!item["role"].is_null() && item["role"] != "assistant")
+    {
+        return Err(protocol());
+    }
+    Ok(())
+}
+
 fn append(item: &Value, text: &mut Option<String>) -> Result<(), TurnError> {
+    check_item(item)?;
     if item["type"] == "reasoning" {
         if !item["status"].is_null() && item["status"] != "completed" {
             return Err(protocol());
         }
         return Ok(());
     }
-    if item["type"] != "message"
-        || item["role"] != "assistant"
-        || item.get("status").is_some_and(|s| s != "completed")
-    {
+    if item["role"] != "assistant" || item.get("status").is_some_and(|s| s != "completed") {
         return Err(protocol());
     }
     // Distinguish a commentary-only message list from a missing output list.
     // A gateway dropping phase in the final envelope must not promote a draft.
     let text = text.get_or_insert_with(String::new);
-    match &item["phase"] {
-        Value::Null => (),
-        phase if phase == "final_answer" => (),
-        phase if phase == "commentary" => return Ok(()),
-        _ => return Err(protocol()),
+    if item["phase"] == "commentary" {
+        return Ok(());
     }
     for part in item["content"].as_array().ok_or_else(protocol)? {
         if part["type"] != "output_text" {
@@ -145,11 +207,19 @@ fn append(item: &Value, text: &mut Option<String>) -> Result<(), TurnError> {
 }
 
 fn completed(response: &Value, done: Option<String>) -> Result<String, TurnError> {
-    if response["status"] != "completed"
-        || !response["error"].is_null()
-        || !response["incomplete_details"].is_null()
+    check_failure(response)?;
+    // Codex 0.178.0 also consumes response.completed with just a response ID.
+    // Only a preceding complete assistant message can supply the text here.
+    // Non-streaming JSON and streams without that item still require status.
+    let compact = response.get("status").is_none()
+        && response["id"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
+        && done.as_ref().is_some_and(|s| !s.trim().is_empty());
+    if (!compact && response["status"] != "completed")
+        || (!response["end_turn"].is_null() && response["end_turn"] != true)
     {
-        return Err(protocol());
+        return Err(incomplete(response));
     }
     let mut text = None;
     if let Some(output) = response.get("output") {
@@ -162,29 +232,87 @@ fn completed(response: &Value, done: Option<String>) -> Result<String, TurnError
     if let (Some(first), Some(last)) = (&done, &text)
         && first != last
     {
-        return Err(protocol());
+        return Err(conflict());
     }
-    done.or(text).filter(|s| !s.is_empty()).ok_or_else(protocol)
+    done.or(text)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            TurnError::Failed(
+                "Responses 没有返回最终回答正文，请检查模型是否只返回了思考内容".into(),
+            )
+        })
+}
+
+fn message_key(event: &Value) -> (Option<u64>, Option<String>) {
+    (
+        event["output_index"].as_u64(),
+        event["item"]["id"].as_str().map(str::to_owned),
+    )
 }
 
 fn read_stream(response: impl std::io::Read) -> Result<String, TurnError> {
     let mut done = None;
+    let mut response_id = None;
+    let mut pending = HashMap::new();
     for frame in stream::events(response) {
-        let event: Value = decode(frame?.as_bytes())?;
-        if !event["error"].is_null() || !event["response"]["error"].is_null() {
-            return Err(protocol());
+        let frame = frame?;
+        if frame.trim() == "[DONE]" {
+            return Err(TurnError::Failed(
+                "Responses 事件流缺少 response.completed，无法确认最终结果".into(),
+            ));
         }
+        let event = response_json(frame.as_bytes())?;
+        check_failure(&event)?;
+        check_failure(&event["response"])?;
+        if let Some(id) = event["response"].get("id") {
+            let id = id
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(protocol)?;
+            if response_id.get_or_insert_with(|| id.to_owned()) != id {
+                return Err(conflict());
+            }
+        }
+        let item = &event["item"];
         match event["type"].as_str() {
             Some("response.output_item.added") => {
-                if !matches!(
-                    event["item"]["type"].as_str(),
-                    Some("reasoning" | "message")
-                ) {
-                    return Err(protocol());
+                check_item(item)?;
+                if item["type"] == "message"
+                    && pending
+                        .insert(message_key(&event), item["phase"] == "commentary")
+                        .is_some()
+                {
+                    return Err(conflict());
                 }
             }
-            Some("response.output_item.done") => append(&event["item"], &mut done)?,
-            Some("response.completed") => return completed(&event["response"], done),
+            Some("response.output_item.done") => {
+                if item["type"] == "message"
+                    && pending.remove(&message_key(&event)) == Some(true)
+                    && item["phase"] != "commentary"
+                {
+                    return Err(conflict());
+                }
+                append(item, &mut done)?;
+            }
+            Some("response.completed") => {
+                // Missing pairs are ambiguous without an explicit final status.
+                // Never allow an unpaired draft to become an assignment.
+                if !pending.is_empty()
+                    && (event["response"].get("status").is_none()
+                        || pending.values().any(|&draft| draft))
+                {
+                    return Err(conflict());
+                }
+                return completed(&event["response"], done);
+            }
+            Some("response.incomplete") => return Err(incomplete(&event["response"])),
+            Some("response.failed" | "error") => return Err(failed()),
+            Some("response.refusal.delta" | "response.refusal.done") => return Err(refused()),
+            Some("response.content_part.added" | "response.content_part.done")
+                if event["part"]["type"] == "refusal" =>
+            {
+                return Err(refused());
+            }
             Some(
                 "response.created"
                 | "response.in_progress"
