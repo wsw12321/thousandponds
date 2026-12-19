@@ -38,6 +38,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
   const [hasKey, setHasKey] = useState(false)
   const secret = useRef<HTMLInputElement>(null)
   const draft = useRef<HTMLTextAreaElement>(null)
+  const composing = useRef(false)
   const cli = backend !== 'responses'
   const provider = backend === 'claude' ? 'Anthropic' : 'OpenAI'
   const tasks = session ? snapshot.tasks.filter((t) => t.assistantId === a.id && t.sessionId === session) : []
@@ -110,7 +111,9 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
   }
 
   function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.altKey) return
+    if (e.key !== 'Enter' || e.altKey) return
+    // IME key events can straddle compositionstart/end. Leave them to the WebView.
+    if (composing.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
     const modified = e.ctrlKey || e.metaKey
     if (!e.shiftKey && modified === preferences.ctrlToSend) {
       e.preventDefault()
@@ -322,6 +325,9 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                 value={prompt}
                 readOnly={busy}
                 onChange={(e) => updateDraft(e.currentTarget.value)}
+                onCompositionStart={() => { composing.current = true }}
+                onCompositionEnd={() => { composing.current = false }}
+                onBlur={() => { composing.current = false }}
                 onKeyDown={onKeyDown}
                 ref={draft}
               />

@@ -51,7 +51,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential curl wget file libwebkit2gtk-4.1-dev \
-            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev squashfs-tools libfuse2 patchelf
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev squashfs-tools libfuse2 patchelf \
+            fcitx5-frontend-gtk3 ibus-gtk3
       - name: Use the native Rust target
         shell: pwsh
         run: |
@@ -67,6 +68,15 @@ jobs:
           XDG_CACHE_HOME: ${{ runner.temp }}/preview-cache
         run: |
           python -IB scripts/preview_build.py build --source $env:GITHUB_SHA --version $env:VERSION --platform $env:PLATFORM --output "$env:RUNNER_TEMP/staging"
+      - name: Type pinyin in the packaged desktop on an isolated X server
+        if: inputs.platform == 'linux' && !inputs.stage
+        run: |
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool dbus-x11 locales fonts-noto-cjk \
+            fcitx5 fcitx5-pinyin fcitx5-module-xorg fcitx5-module-pinyinhelper libime-data-language-model \
+            ibus ibus-libpinyin
+          sudo locale-gen zh_CN.UTF-8
+          install -m755 "$RUNNER_TEMP/staging/linux.bin" "$RUNNER_TEMP/ThousandPonds.AppImage"
+          bash scripts/test_appimage_ime.sh "$RUNNER_TEMP/ThousandPonds.AppImage"
       - name: Exercise bundled and local agents against loopback model fixtures
         shell: pwsh
         env:

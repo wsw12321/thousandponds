@@ -120,6 +120,36 @@ test('获取模型时锁定目标，切换地址或协议后清空旧密钥和�
   }])
 })
 
+test('组合输入期间不拦截 Enter，结束后第一个普通 Enter 立即发送', async ({ page }) => {
+  const prompts: string[] = []
+  await connect(page, async (request) => {
+    if (request.op === 'snapshot') return { ok: true, snapshot: sample() }
+    if (request.op === 'submit') prompts.push(request.prompt)
+    return { ok: true, id: 'submitted' }
+  })
+  await page.locator('.tree-link').click()
+  const draft = page.getByLabel('任务文本')
+  await draft.fill('输入')
+  // Exercise the shortcut handler independently of a system input method.
+  const handledByApp = await draft.evaluate((field) => {
+    const enter = (keyCode: number, ctrlKey = false) => !field.dispatchEvent(
+      new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'Enter', keyCode, ctrlKey }),
+    )
+    field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+    const during = [enter(13), enter(13, true)]
+    field.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }))
+    // WebKitGTK can report an ordinary Enter keyup after committing preedit.
+    field.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'Enter', keyCode: 13 }))
+    return [...during, enter(229)]
+  })
+  expect(handledByApp).toEqual([false, false, false])
+  await expect(draft).toHaveValue('输入')
+  expect(prompts).toEqual([])
+  await draft.press('Enter')
+  await expect(draft).toHaveValue('')
+  expect(prompts).toEqual(['输入'])
+})
+
 test('默认 Enter 直发，中文选词、长按、空白与重复提交不发送，失败保留草稿', async ({ page }) => {
   const requests: Command[] = []
   let finish!: () => void
@@ -144,6 +174,9 @@ test('默认 Enter 直发，中文选词、长按、空白与重复提交不发�
   await draft.press('Shift+Enter')
   await expect(draft).toHaveValue('任\n\n务')
   expect(requests).toEqual([])
+  // Focus can leave the editor before the IME dispatches compositionend.
+  await draft.dispatchEvent('compositionstart')
+  await draft.blur()
   await draft.press('Enter')
   await draft.press('Enter')
   await expect(page.getByRole('dialog')).toHaveCount(0)
