@@ -74,9 +74,10 @@ jobs:
         if: runner.os == 'Linux'
         env:
           PONDS_CODEX_TEST_BINARY: ${{ github.workspace }}/desktop/src-tauri/codex-agent/codex
+          PONDS_REQUIRE_PROJECT_COMMANDS: '1'
           PONDS_TEST_CODEX: ${{ github.workspace }}/desktop/src-tauri/codex-agent/codex
         run: |
-          cargo test --locked -p thousandponds-runtime --lib agent::tests:: -- --ignored --test-threads=1
+          cargo test --locked -p thousandponds-runtime --lib agent::tests:: -- --ignored --test-threads=1 --nocapture
           cargo test --locked -p thousandponds-runtime --lib cli::tests::codex_sources_and_one_time_authorization -- --ignored --exact
       - name: Test project selection and approvals through the Windows UI fixture
         if: runner.os == 'Windows'

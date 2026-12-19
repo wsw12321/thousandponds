@@ -13,10 +13,16 @@ use std::{
 };
 
 const UNAVAILABLE: &str = if cfg!(windows) {
-    "无法启动 Codex 沙箱或构建工具。请确认 Windows 11 支持 MXC，且已安装对应工具。"
+    "Codex 沙箱预检或启动失败。请确认 Windows 11 支持 MXC 且策略允许使用。"
 } else {
-    "无法启动 Codex 沙箱或构建工具，请检查系统沙箱支持与工具安装。"
+    "Codex 沙箱预检或启动失败，请检查系统沙箱支持。"
 };
+
+fn missing(program: &str) -> TurnError {
+    TurnError::Failed(format!(
+        "未找到适用于 Codex 沙箱的系统工具 {program}，未执行。"
+    ))
+}
 
 fn unavailable() -> TurnError {
     TurnError::Failed(UNAVAILABLE.into())
@@ -44,7 +50,7 @@ fn executable(program: &str) -> Result<PathBuf> {
         .into_iter()
         .map(|dir| Path::new(dir).join(program))
         .find(|path| path.is_file())
-        .ok_or_else(unavailable)
+        .ok_or_else(|| missing(program))
 }
 
 #[cfg(windows)]
@@ -68,11 +74,24 @@ fn executable(program: &str) -> Result<PathBuf> {
         .iter()
         .map(|name| root.join(name))
         .find(|path| crate::windows_storage::local_path(path) && path.is_file())
-        .ok_or_else(unavailable)
+        .ok_or_else(|| missing(program))
 }
 
-fn prepare(cmd: &mut Command, binary: &Path, profile: &Path, args: &[&str]) -> Result<()> {
-    let tool = executable(args[0])?;
+fn prepare(cmd: &mut Command, binary: &Path, profile: &Path, args: Option<&[&str]>) -> Result<()> {
+    let tool = if let Some(args) = args {
+        executable(args[0])?
+    } else {
+        // A fixed, harmless native check distinguishes unavailable sandbox
+        // hosts (notably Windows without MXC) from failing project tests.
+        #[cfg(unix)]
+        let check = PathBuf::from("/usr/bin/true");
+        #[cfg(windows)]
+        let check =
+            crate::windows_storage::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Windows)
+                .map_err(|_| unavailable())?
+                .join(r"System32\cmd.exe");
+        check
+    };
     let work = profile.join("work");
     let mut paths = vec![tool.parent().ok_or_else(unavailable)?.to_owned()];
     let mut environment = Vec::new();
@@ -154,16 +173,21 @@ enabled = false
         "--",
     ])
     .arg(&tool);
-    #[cfg(windows)]
-    if args[0] == "npm" {
-        cmd.arg(
-            tool.parent()
-                .ok_or_else(unavailable)?
-                .join(r"node_modules\npm\bin\npm-cli.js"),
-        );
+    if let Some(args) = args {
+        #[cfg(windows)]
+        if args[0] == "npm" {
+            cmd.arg(
+                tool.parent()
+                    .ok_or_else(unavailable)?
+                    .join(r"node_modules\npm\bin\npm-cli.js"),
+            );
+        }
+        cmd.args(&args[1..]);
+    } else {
+        #[cfg(windows)]
+        cmd.args(["/d", "/c", "exit", "0"]);
     }
-    cmd.args(&args[1..])
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     Ok(())
@@ -236,8 +260,9 @@ pub(super) fn run(job: &Job<'_>, root: &Root, id: &str) -> Result<String> {
     let label = args.join(" ");
     let binary = job.binary.get().ok_or_else(unavailable)?;
     let profile = interactive::profile().map_err(TurnError::Failed)?;
-    let mut cmd = interactive::agent_command(binary, profile.path()).map_err(TurnError::Failed)?;
-    let files = {
+    let mut probe =
+        interactive::agent_command(binary, profile.path()).map_err(TurnError::Failed)?;
+    let (files, fingerprint) = {
         let _lock = job.projects.edits.lock().map_err(|_| unavailable())?;
         job.check()?;
         root.snapshot(&profile.path().join("work"))
@@ -247,17 +272,37 @@ pub(super) fn run(job: &Job<'_>, root: &Root, id: &str) -> Result<String> {
         return Err(TurnError::Failed("项目没有可用于构建的源文件。".into()));
     }
     let detail = format!(
-        "在离线 Codex 沙箱中执行 {label}。源文件副本共 {files} 个文件，可能运行项目脚本。不会复制隐藏文件、已安装依赖或回写构建产物。"
+        "在离线 Codex 沙箱中执行 {label}。源文件副本共 {files} 个文件，可能运行项目脚本。副本仅含支持的源码和清单，省略隐藏文件、敏感文件和依赖目录。不会回写构建产物。退出码不代表覆盖了所有测试。"
     );
     job.projects.confirm(job, root, &label, &detail, None)?;
     job.record_project(&format!("请求运行 {label}"))?;
-    prepare(&mut cmd, binary, profile.path(), args)?;
+    let unchanged = || {
+        if root.fingerprint().map_err(TurnError::Failed)? != fingerprint {
+            return Err(TurnError::Failed(
+                "源文件已变更，沙箱副本已失效。请检查最新文件后重新运行。".into(),
+            ));
+        }
+        job.check()
+    };
+    prepare(&mut probe, binary, profile.path(), None)?;
     // Both local and bundled paths already passed their source-specific
     // checks. Re-verify the exact executable after the approval wait.
     let _pin = cli::verify_bundled(binary).map_err(|_| unavailable())?;
+    let mut check = {
+        let _lock = job.projects.edits.lock().map_err(|_| unavailable())?;
+        unchanged()?;
+        Build::spawn(&mut probe)?
+    };
+    if check.wait(job)? != 0 {
+        return Err(unavailable());
+    }
+    drop(check);
+    let mut cmd =
+        interactive::private_codex_command(binary, profile.path()).map_err(TurnError::Failed)?;
+    prepare(&mut cmd, binary, profile.path(), Some(args))?;
     let mut build = {
         let _lock = job.projects.edits.lock().map_err(|_| unavailable())?;
-        job.check()?;
+        unchanged()?;
         Build::spawn(&mut cmd)?
     };
     let started = Instant::now();
@@ -274,10 +319,14 @@ pub(super) fn run(job: &Job<'_>, root: &Root, id: &str) -> Result<String> {
     job.record_project(&result)?;
     if code != 0 {
         return Err(TurnError::Failed(format!(
-            "Codex 沙箱或命令失败，{result}。{UNAVAILABLE}"
+            "Codex 沙箱返回非零状态，{result}。请检查项目、依赖和工具安装。"
         )));
     }
-    Ok(result)
+    let _lock = job.projects.edits.lock().map_err(|_| unavailable())?;
+    unchanged()?;
+    Ok(format!(
+        "{result} · 仅确认过滤副本上的进程退出码，未统计用例或覆盖范围"
+    ))
 }
 
 #[cfg(test)]

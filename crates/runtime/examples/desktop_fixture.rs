@@ -185,14 +185,17 @@ impl Runtime for Fixture {
             Ok(match prompt {
                 "修改项目" => {
                     job.project_call(
+                        "fixture-write",
                         "project_write",
                         &json!({"path":"main.js","content":"module.exports = 42;\n"}),
                     )?;
                     Turn::Final("项目修改完成".into())
                 }
-                "越界读取" => {
-                    Turn::Final(job.project_call("project_read", &json!({"path":"../other.js"}))?)
-                }
+                "越界读取" => Turn::Final(job.project_call(
+                    "fixture-read",
+                    "project_read",
+                    &json!({"path":"../other.js"}),
+                )?),
                 "三级协作" | "二级协作" => {
                     call("list_children", json!({}), Action::ListChildren)
                 }

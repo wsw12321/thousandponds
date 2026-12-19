@@ -323,6 +323,10 @@ impl State {
             return self.runtime.cli(&self.store, lease).map(Some);
         }
 
+        if !lease.task.project && self.store.project_grant(lease).is_err() {
+            return Err(TurnError::Failed("无法核对任务授权，已停止。".into()));
+        }
+
         // A coordinator never constructs a CLI job or obtains its tools.
         if matches!(lease.task.phase, Phase::Planning | Phase::Summarizing) {
             return delegation::run(self, lease);
@@ -441,7 +445,11 @@ impl Job<'_> {
     }
 
     pub fn apply(&self, output: &[Value], id: &str, action: Action) -> Result<Step, TurnError> {
-        if self.context()?.round >= MAX_ROUNDS {
+        let round = self.context()?.round;
+        if self.lease.task.project {
+            self.projects.check_call(self.lease, id, round, false)?;
+        }
+        if round >= MAX_ROUNDS {
             return Err(TurnError::Failed("任务已达到工具调用次数上限".into()));
         }
         self.store

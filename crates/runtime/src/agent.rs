@@ -62,7 +62,7 @@ fn project_exchange(job: &Job<'_>, name: &str, call_id: &str, args: &Value) -> R
     if !job.lease.task.project {
         return Err(invalid());
     }
-    let text = job.project_call(name, args)?;
+    let text = job.project_call(call_id, name, args)?;
     job.check()?;
     if text.contains(job.key.expose()) || text.contains('\0') {
         return Err(invalid());

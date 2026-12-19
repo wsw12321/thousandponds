@@ -7,12 +7,12 @@ use crate::{responses::TurnError, worker::Job};
 use files::Root;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
-use thousandponds_core::{Lease, Store, Task};
+use thousandponds_core::{Lease, MAX_ROUNDS, Store, Task};
 use uuid::Uuid;
 
 const EXPIRED: &str = "项目授权已失效或任务身份已变更，请重新选择项目并授权。";
@@ -25,10 +25,18 @@ struct Pending {
     reply: mpsc::Sender<bool>,
 }
 
+struct Grant {
+    tree: String,
+    root: Arc<Root>,
+    // Keep project action IDs across interruptions and delegation/resume, but
+    // never put file contents, request arguments or snapshots in SQLite.
+    calls: HashMap<String, HashSet<String>>,
+}
+
 #[derive(Default)]
 struct Registry {
     selected: Option<(String, Arc<Root>)>,
-    grants: HashMap<String, (String, Arc<Root>)>,
+    grants: HashMap<String, Grant>,
 }
 
 #[derive(Default)]
@@ -66,13 +74,20 @@ impl Projects {
         let nonce = Uuid::new_v4().to_string();
         let task = submit(&nonce).map_err(|e| e.to_string())?;
         registry.selected = None;
-        registry.grants.insert(nonce, (task.id.clone(), root));
+        registry.grants.insert(
+            nonce,
+            Grant {
+                tree: task.id.clone(),
+                root,
+                calls: HashMap::new(),
+            },
+        );
         Ok(task.id)
     }
 
     pub fn release(&self, task: &str) {
         if let Ok(mut registry) = self.registry.lock() {
-            registry.grants.retain(|_, (owner, _)| owner != task);
+            registry.grants.retain(|_, grant| grant.tree != task);
         }
     }
 
@@ -99,12 +114,33 @@ impl Projects {
             .map_err(|_| invalid())?
             .grants
             .get(&nonce)
-            .filter(|(task, _)| task == lease.tree_id())
+            .filter(|grant| grant.tree == lease.tree_id())
             .ok_or_else(invalid)?
-            .1
+            .root
             .clone();
         root.check().map_err(TurnError::Failed)?;
         Ok(root)
+    }
+
+    pub fn check_call(&self, lease: &Lease, id: &str, round: usize, reserve: bool) -> Result<()> {
+        let invalid = || TurnError::Failed(EXPIRED.into());
+        let mut registry = self.registry.lock().map_err(|_| invalid())?;
+        let grant = registry
+            .grants
+            .values_mut()
+            .find(|grant| grant.tree == lease.tree_id())
+            .ok_or_else(invalid)?;
+        let calls = grant.calls.entry(lease.task.id.clone()).or_default();
+        if calls.len() + round >= MAX_ROUNDS {
+            return Err(TurnError::Failed("任务已达到工具调用次数上限".into()));
+        }
+        if calls.contains(id) {
+            return Err(TurnError::Failed("此项目操作已请求过，未重复执行。".into()));
+        }
+        if reserve {
+            calls.insert(id.to_owned());
+        }
+        Ok(())
     }
 
     pub fn check(&self, store: &Store, lease: &Lease) -> Result<()> {
@@ -215,10 +251,21 @@ impl Job<'_> {
 
     /// Invoked by an authenticated app-server call or by the offline fixture.
     /// No owner IPC request can reach this entry point directly.
-    pub fn project_call(&self, name: &str, args: &Value) -> Result<String> {
+    pub fn project_call(&self, id: &str, name: &str, args: &Value) -> Result<String> {
         self.check()?;
         let projects = self.projects;
         let root = projects.root(self.store, self.lease)?;
+        let context = self
+            .store
+            .context(self.lease)
+            .map_err(|_| TurnError::Failed(EXPIRED.into()))?;
+        if id.is_empty()
+            || id.len() > 256
+            || context.history.iter().any(|item| item["call_id"] == id)
+        {
+            return Err(TurnError::Failed(INVALID.into()));
+        }
+        projects.check_call(self.lease, id, context.round, true)?;
         let invalid = || TurnError::Failed(INVALID.into());
         let fields = args.as_object().ok_or_else(invalid)?;
         let field = |key: &str| fields.get(key).and_then(Value::as_str).ok_or_else(invalid);
@@ -255,13 +302,13 @@ impl Job<'_> {
                     let _lock = guard()?;
                     root.previous(path).map_err(TurnError::Failed)?
                 };
-                if let Some(old) = &before {
+                if let Some(old) = before.text() {
                     self.protect(old)?;
                 }
                 let action = format!("写入 {path}");
                 let summary = format!(
                     "{action} · {} → {} 字节",
-                    before.as_ref().map_or(0, String::len),
+                    before.text().map_or(0, str::len),
                     content.len()
                 );
                 projects.confirm(
@@ -269,11 +316,11 @@ impl Job<'_> {
                     &root,
                     &action,
                     &summary,
-                    Some((before.as_deref(), content)),
+                    Some((before.text(), content)),
                 )?;
                 let _lock = guard()?;
                 self.check()?;
-                root.write(path, content, before.as_deref())
+                root.write(path, content, &before)
                     .map_err(TurnError::Failed)?;
                 self.record_project(&summary)?;
                 Ok(summary)
