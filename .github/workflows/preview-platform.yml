@@ -77,6 +77,24 @@ jobs:
           sudo locale-gen zh_CN.UTF-8
           install -m755 "$RUNNER_TEMP/staging/linux.bin" "$RUNNER_TEMP/ThousandPonds.AppImage"
           bash scripts/test_appimage_ime.sh "$RUNNER_TEMP/ThousandPonds.AppImage"
+      - name: Exercise access modes with Codex read from the finished AppImage
+        if: inputs.platform == 'linux' && !inputs.stage
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/native-target
+        run: |
+          package="$RUNNER_TEMP/staging/linux.bin"
+          offset=$(python -IB -c 'from pathlib import Path
+          import sys
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          from prepare_release import squashfs_offset
+          print(squashfs_offset(Path(sys.argv[1])))' "$package")
+          export PONDS_CODEX_TEST_BINARY="$(mktemp -d)/codex"
+          unsquashfs -cat -no-wildcards -offset "$offset" "$package" \
+            usr/libexec/thousandponds/codex-agent/codex > "$PONDS_CODEX_TEST_BINARY"
+          cmp desktop/src-tauri/codex-agent/codex "$PONDS_CODEX_TEST_BINARY"
+          chmod 700 "$PONDS_CODEX_TEST_BINARY"
+          cargo test --release --locked -p thousandponds-runtime --lib \
+            agent::tests::project::access::bundled_access_modes_and_interaction -- --ignored --exact --nocapture
       - name: Exercise bundled and local agents against loopback model fixtures
         shell: pwsh
         env:
