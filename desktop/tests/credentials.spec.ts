@@ -84,6 +84,10 @@ test('从全局设置显式检查后才展示固定安装项，重复点击、�
   expect(s.calls).toEqual([check, install])
   await s.dialog.getByRole('button', { name: '供应商设置' }).click()
   await expect(page.locator('.providers .warning')).toHaveCount(0)
+  await page.getByRole('button', { name: '一键接入百川阁' }).click()
+  await expect(page.getByRole('button', { name: '打开系统浏览器' })).toBeEnabled()
+  await page.getByRole('button', { name: '取消' }).click()
+  expect(s.calls).toEqual([check, install])
   expect(await page.evaluate(() => localStorage.length + sessionStorage.length)).toBe(0)
 })
 
@@ -96,6 +100,7 @@ test('已有 Secret Service 时仅提示安装工具，取消和中断均不重�
     throw Error('private-fixture-marker')
   })
   await s.dialog.getByRole('button', { name: '供应商设置' }).click()
+  await expect(page.getByRole('button', { name: '一键接入百川阁' })).toBeDisabled()
   await expect(page.locator('.providers .warning')).toContainText('「全局设置」→「运行设置」检查凭证库')
   await s.open.click()
   await s.check.click()

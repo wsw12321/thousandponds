@@ -14,6 +14,7 @@ use tauri_plugin_autostart::ManagerExt;
 use thousandponds_runtime::app::Autostart;
 use thousandponds_runtime::app::Desktop;
 
+mod browser;
 #[cfg(target_os = "linux")]
 mod linux_credentials;
 mod terminal;
@@ -78,7 +79,7 @@ async fn dispatch<R: tauri::Runtime>(
                 .start_connect(|url| {
                     app.get_webview_window("main")
                         .is_some_and(|w| w.is_visible().unwrap_or(false))
-                        && tauri_plugin_opener::open_url(url, None::<&str>).is_ok()
+                        && browser::open(url)
                 })
                 .unwrap_or_else(|error| json!({"ok":false,"error":error}));
         }
