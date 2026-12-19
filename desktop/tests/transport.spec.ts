@@ -493,3 +493,147 @@ test('Codex 进程详情实时显示退出码和失败原因，不带入任务�
   await expect(page.getByLabel('任务文本')).toHaveValue('未发送的草稿')
   expect(await page.evaluate(() => localStorage.length + sessionStorage.length)).toBe(0)
 })
+
+test('每次项目发送须单独确认，身份变化或回执丢失时不代发也不降级', async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(navigator, 'userAgent', { value: 'Windows NT 10.0' }))
+  const snapshot = sample()
+  snapshot.services[0].allowDelegation = true
+  const requests: Command[] = []
+  const project = { id: 'selection-id', path: 'C:\\work\\合成项目' }
+  await connect(page, async (request) => {
+    if (request.op === 'snapshot') return { ok: true, snapshot }
+    requests.push(request)
+    if (request.op === 'pick_project') return { ok: true, project: requests.length === 1 ? null : project }
+    throw Error('private-marker')
+  })
+  await page.setViewportSize({ width: 880, height: 620 })
+  await page.locator('.tree-link').click()
+  const select = page.getByRole('button', { name: '选择项目', exact: true })
+  const draft = page.getByLabel('任务文本')
+  const dialog = page.getByRole('dialog')
+  const grant = dialog.getByRole('button', { name: '授权并发送' })
+  const confirm = dialog.getByRole('checkbox')
+  await select.click()
+  await expect(page.locator('.project-path')).toHaveCount(0)
+  await select.click()
+  await expect(page.locator('.project-path')).toContainText(project.path)
+  await page.getByLabel('递归委派').check()
+  await draft.fill('修改项目')
+  await draft.press('Enter')
+  await expect(dialog).toContainText(project.path)
+  await expect(dialog).toContainText('仅叶子助手执行')
+  await expect(dialog).toContainText('不含密钥或其他敏感信息')
+  await expect(dialog).toContainText('MXC')
+  await expect(dialog).toContainText(snapshot.services[0].url)
+  await expect(grant).toBeDisabled()
+  await confirm.check()
+  await expect(grant).toBeEnabled()
+  await page.keyboard.press('Escape')
+  await expect(draft).toHaveValue('修改项目')
+  await draft.press('Enter')
+  await expect(confirm).not.toBeChecked()
+  await confirm.check()
+  snapshot.services[0].id = 'v2'
+  snapshot.assistants[0].serviceId = 'v2'
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect(dialog).toContainText('助手或模型服务已变更')
+  await expect(grant).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('button', { name: '发送', exact: true })).toBeDisabled()
+  await draft.fill('改动项目')
+  await draft.press('Enter')
+  await expect(confirm).not.toBeChecked()
+  expect(requests).toEqual([{ op: 'pick_project' }, { op: 'pick_project' }])
+  await confirm.check()
+  await grant.click()
+  await expect(dialog.getByRole('alert')).toContainText('未收到操作回执')
+  await expect(dialog).not.toContainText('private-marker')
+  await expect(grant).toBeDisabled()
+  await page.keyboard.press('Escape')
+  await expect(draft).toHaveValue('改动项目')
+  await draft.press('Enter')
+  await expect(confirm).not.toBeChecked()
+  await page.keyboard.press('Escape')
+  await page.getByLabel('执行方式').selectOption('codex')
+  await page.getByLabel('执行方式').selectOption('responses')
+  await expect(page.locator('.project-path')).toHaveCount(0)
+  expect(requests.slice(2)).toEqual([{
+    op: 'submit', assistantId: 'assistant', prompt: '改动项目', sessionId: null,
+    serviceId: 'v2', authorized: true, projectId: project.id, projectAuthorized: true,
+  }])
+  expect(await page.evaluate(() => localStorage.length + sessionStorage.length)).toBe(0)
+})
+
+test('审批只绑定打开的单项请求，轮询、并发和失效都不会切换批准对象', async ({ page }) => {
+  const snapshot = sample()
+  const requests: Command[] = []
+  const approvals = ['a', 'b'].map((id) => ({
+    id, path: '/tmp/example', taskId: 'task-' + id, action: '写入 ' + id + '.js', detail: '<input> 文件归属 ' + id,
+    before: 'old', after: 'new\u202econtent',
+  }))
+  snapshot.projectApprovals = approvals
+  for (const { taskId } of approvals) {
+    snapshot.tasks.push({
+      id: taskId, rootId: 'assistant', assistantId: 'assistant', initiatorId: null, parentId: null,
+      sessionId: null, serviceId: 'v1', backend: 'responses', prompt: '修改项目', project: true, status: 'running',
+      result: null, createdAt: 0, updatedAt: 0,
+    })
+  }
+  await connect(page, async (request) => {
+    if (request.op === 'snapshot') return { ok: true, snapshot }
+    requests.push(request)
+    snapshot.projectApprovals = []
+    return { ok: true, id: null }
+  })
+  const dialog = page.getByRole('dialog')
+  const approve = dialog.getByRole('button', { name: '仅批准这一次' })
+  await expect(dialog).toHaveCount(0)
+  await page.getByRole('button', { name: /写入 a.js/ }).click()
+  await expect(dialog).toContainText('<input> 文件归属 a')
+  await expect(dialog).toContainText('new\\u202econtent')
+  await expect(dialog.locator('input')).toHaveCount(0)
+  snapshot.projectApprovals = [approvals[1]]
+  await expect(dialog).toContainText('操作已失效')
+  await expect(approve).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: /写入 b.js/ }).click()
+  await expect(dialog).toContainText('文件归属 b')
+  await approve.click()
+  await expect(dialog).toHaveCount(0)
+  await expect(page.locator('.project-requests')).toHaveCount(0)
+  expect(requests).toEqual([{ op: 'review_project', id: 'b', approved: true }])
+})
+
+test('命令审批标明实际参数，失败的沙箱退出码显示在对话和任务记录', async ({ page }) => {
+  const snapshot = sample()
+  const requests: Command[] = []
+  snapshot.sessions.push({ id: 's', assistantId: 'assistant', serviceId: 'v1', createdAt: 0 })
+  snapshot.tasks.push({
+    id: 't', rootId: 'assistant', assistantId: 'assistant', initiatorId: null, parentId: null,
+    sessionId: 's', serviceId: 'v1', backend: 'responses', prompt: '运行测试', status: 'running',
+    project: true, result: null, createdAt: 0, updatedAt: 0,
+  })
+  snapshot.projectApprovals = [{
+    id: 'one', path: '/demo', taskId: 't', action: 'node --test', detail: '离线执行 node --test，请检查项目脚本。',
+  }]
+  await connect(page, async (request) => {
+    if (request.op === 'snapshot') return { ok: true, snapshot }
+    requests.push(request)
+    snapshot.projectApprovals = []
+    snapshot.events = ['Codex 沙箱 · node --test · PID 42', 'node --test · 退出码 1 · 120 ms'].map((detail, seq) =>
+      ({ seq, detail, kind: 'project', taskId: 't', assistantId: 'assistant', createdAt: 0 }))
+    snapshot.tasks[0].status = 'failed'
+    snapshot.tasks[0].result = 'Codex 沙箱或命令失败'
+    return { ok: true, id: null }
+  })
+  await page.locator('.tree-link').click()
+  await page.getByRole('button', { name: /node --test/ }).click()
+  await expect(page.getByRole('dialog')).toContainText('离线执行 node --test')
+  await page.getByRole('button', { name: '仅批准这一次' }).click()
+  await expect(page.locator('.tool-progress')).toContainText('node --test · 退出码 1')
+  await expect(page.locator('.answer')).toContainText('失败')
+  await page.getByRole('button', { name: '查看任务记录' }).click()
+  await expect(page.locator('.task-info')).toContainText('PID 42')
+  await expect(page.locator('.task-info')).toContainText('node --test · 退出码 1')
+  expect(requests).toEqual([{ op: 'review_project', id: 'one', approved: true }])
+})

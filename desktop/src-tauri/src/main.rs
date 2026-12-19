@@ -63,6 +63,14 @@ async fn dispatch<R: tauri::Runtime>(
         if update::handles(&request) {
             return update::dispatch(&app, &host, request);
         }
+        if request == json!({"op":"pick_project"}) {
+            let selection = terminal::pick_project(&app)
+                .and_then(|dir| dir.map(|path| host.select_project(&path)).transpose());
+            return match selection {
+                Ok(project) => json!({"ok": true, "project": project}),
+                Err(error) => json!({"ok": false, "error": error}),
+            };
+        }
         if request["op"] == "open_interactive" {
             return match terminal::open(&app, request) {
                 Ok(()) => json!({"ok": true, "id": null}),
@@ -391,6 +399,14 @@ mod tests {
         assert!(invoke(&main, local, "plugin:autostart|is_enabled", Value::Null).is_err());
         let denied = invoke(&main, local, "plugin:dialog|open", Value::Null).unwrap_err();
         assert!(denied.to_string().contains("not allowed"), "{denied}");
+        let pick = json!({"op":"pick_project"});
+        assert!(invoke(&other, local, "dispatch", pick.clone()).is_err());
+        assert!(invoke(&main, "https://example.org/", "dispatch", pick).is_err());
+        let forged = json!({"op":"pick_project","path":data.path()});
+        assert_eq!(
+            invoke(&main, local, "dispatch", forged).unwrap()["ok"],
+            false
+        );
         let unauthorized =
             json!({"op":"open_interactive","backend":"codex","mode":"api","authorized":false});
         assert!(invoke(&other, local, "dispatch", unauthorized.clone()).is_err());

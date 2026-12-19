@@ -26,6 +26,7 @@ import { ProviderPage } from './providers'
 import { Workspace } from './workspace'
 import { MemoryPage, TaskPage } from './records'
 import { Dialogs } from './dialogs'
+import { ProjectRequests } from './project'
 import './styles.css'
 
 function Branch({ a }: { a: Assistant }) {
@@ -271,6 +272,7 @@ function App() {
     <AppState.Provider value={{ ...state, snapshot }}>
       <Sidebar />
       <main className="content">
+        <ProjectRequests />
         {offline && (
           <div role="alert" className="warning">
             {offline} 当前显示上次读取的记录。

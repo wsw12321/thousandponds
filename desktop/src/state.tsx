@@ -6,6 +6,8 @@ import {
   type ID,
   type Assistant,
   type Cli,
+  type Project,
+  type ProjectApproval,
   type Reply,
   type Snapshot,
   type Write,
@@ -25,6 +27,8 @@ export type Modal =
   | { name: 'record'; owner?: ID }
   | { name: 'settings' }
   | { name: 'processes' }
+  | { name: 'project'; project: Project; command: Extract<Write, { op: 'submit' }>; then: (id: ID | null) => void }
+  | { name: 'review'; approval: ProjectApproval }
   | { name: 'interactive'; backend?: Cli }
   | {
       name: 'confirm'
@@ -124,6 +128,26 @@ function usePonds(data: Snapshot | null) {
     setModal(null)
     navigate(next)
   }
+  async function pickProject(select: (project: Project) => void) {
+    if (lock.current || offline) return
+    lock.current = true
+    setBusy(true)
+    setError('')
+    try {
+      const reply = await invoke<Reply>('dispatch', { request: { op: 'pick_project' } })
+      if (!reply.ok) setError(reply.error)
+      else if (!('project' in reply)) throw Error()
+      else if (reply.project !== null) {
+        if (!reply.project.id || !reply.project.path) throw Error()
+        select(reply.project)
+      }
+    } catch {
+      setError('无法确认项目目录，请重新选择。')
+    } finally {
+      lock.current = false
+      setBusy(false)
+    }
+  }
   async function write(request: Write, message: string, done?: (id: ID | null) => void) {
     if (lock.current || offline) return
     lock.current = true
@@ -184,6 +208,7 @@ function usePonds(data: Snapshot | null) {
     error,
     setError,
     busy: busy || !!offline,
+    pickProject,
     write,
     active,
     byId,

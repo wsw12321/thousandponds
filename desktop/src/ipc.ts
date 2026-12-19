@@ -1,6 +1,16 @@
 export type ID = string
 export type Cli = 'codex' | 'claude' | 'opencode'
 export type CodexSource = 'bundled' | 'local'
+export type Project = { id: ID; path: string }
+export type ProjectApproval = {
+  id: ID
+  taskId: ID
+  path: string
+  action: string
+  detail: string
+  before?: string | null
+  after?: string
+}
 export type CodexProcess = {
   id: number
   taskId: ID
@@ -51,6 +61,8 @@ export type Binding = { providerId: ID; model: string; allowDelegation: boolean 
 export type Command =
   | UpdateRequest
   | { op: 'snapshot' }
+  | { op: 'pick_project' }
+  | { op: 'review_project'; id: ID; approved: boolean }
   | { op: 'open_interactive'; backend: Cli; mode: ConnectionMode; authorized: true }
   | ({ op: 'create_assistant'; parentId: ID | null; name: string; deletable: boolean } & Partial<Binding>)
   | { op: 'set_deletable'; id: ID; deletable: boolean }
@@ -69,6 +81,8 @@ export type Command =
       sessionId: ID | null
       prompt: string
       recursive?: boolean
+      projectId?: ID
+      projectAuthorized?: true
     }
   | {
       op: 'submit_cli'
@@ -89,6 +103,7 @@ export type Command =
 
 export type Reply =
   | { ok: true; models: string[] }
+  | { ok: true; project: Project | null }
   | { ok: true; update: UpdateStatus }
   | { ok: true; snapshot: Snapshot } // 仅 snapshot
   | { ok: true; id: ID | null } // 写操作返回新建 ID，其他 null
@@ -97,6 +112,7 @@ export type Reply =
 export type Snapshot = {
   codexSource: CodexSource
   codexProcesses: CodexProcess[]
+  projectApprovals?: ProjectApproval[]
   live?: Record<ID, string>
   providers: Provider[]
   assistants: {
@@ -132,6 +148,7 @@ export type Snapshot = {
     serviceId: ID | null
     backend: 'responses' | Cli
     phase?: 'standard' | 'planning' | 'leaf' | 'summarizing' // Older snapshots have no recursive phase.
+    project?: boolean
     prompt: string
     status: 'queued' | 'running' | 'waiting' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
     result: string | null
@@ -158,7 +175,7 @@ export type Assistant = Snapshot['assistants'][number]
 export type Service = Snapshot['services'][number]
 export type Memory = Snapshot['memories'][number]
 export type Task = Snapshot['tasks'][number]
-export type Write = Exclude<Command, { op: 'snapshot' | 'fetch_models' } | UpdateRequest>
+export type Write = Exclude<Command, { op: 'snapshot' | 'fetch_models' | 'pick_project' } | UpdateRequest>
 
 export const codexNames = { bundled: '内置 Codex', local: '本机 Codex' }
 export const agentEngine = (source: CodexSource) => codexNames[source] + ' 0.178.0'
