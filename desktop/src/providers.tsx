@@ -5,7 +5,7 @@ import { codexNames, protocols, type Binding, type Command, type Protocol, type 
 import { Empty, PageTitle } from './shared'
 import { useApp } from './state'
 
-const noKeychain = '无法使用系统凭证库。Linux 用户请安装 libsecret-tools 并启用桌面 Secret Service。'
+const noKeychain = '无法使用系统凭证库。Linux 用户请前往「全局设置」→「运行设置」检查凭证库。'
 
 function ProviderCard({ provider }: { provider: Provider }) {
   const { active, serviceOf, busy, show, write, snapshot } = useApp()
