@@ -63,6 +63,15 @@ async fn dispatch<R: tauri::Runtime>(
         if update::handles(&request) {
             return update::dispatch(&app, &host, request);
         }
+        if request == json!({"op":"start_connect"}) {
+            return host
+                .start_connect(|url| {
+                    app.get_webview_window("main")
+                        .is_some_and(|w| w.is_visible().unwrap_or(false))
+                        && tauri_plugin_opener::open_url(url, None::<&str>).is_ok()
+                })
+                .unwrap_or_else(|error| json!({"ok":false,"error":error}));
+        }
         if request == json!({"op":"pick_project"}) {
             let selection = terminal::pick_project(&app)
                 .and_then(|dir| dir.map(|path| host.select_project(&path)).transpose());
@@ -227,6 +236,7 @@ fn main() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
+                window.state::<Arc<Desktop>>().cancel_connect();
             }
         })
         .build(tauri::generate_context!())
@@ -399,6 +409,9 @@ mod tests {
         assert!(invoke(&main, local, "plugin:autostart|is_enabled", Value::Null).is_err());
         let denied = invoke(&main, local, "plugin:dialog|open", Value::Null).unwrap_err();
         assert!(denied.to_string().contains("not allowed"), "{denied}");
+        let connect = json!({"op":"start_connect"});
+        assert!(invoke(&other, local, "dispatch", connect.clone()).is_err());
+        assert!(invoke(&main, "https://codex.water555.com/", "dispatch", connect).is_err());
         let pick = json!({"op":"pick_project"});
         assert!(invoke(&other, local, "dispatch", pick.clone()).is_err());
         assert!(invoke(&main, "https://example.org/", "dispatch", pick).is_err());
@@ -434,6 +447,9 @@ mod tests {
         assert_eq!(changed["update"]["channel"], "preview");
         assert_eq!(host.update_channel().unwrap(), "preview");
         for bad in [
+            json!({"op":"start_connect","url":"https://example.org"}),
+            json!({"op":"start_connect","id":"thirdparty_app"}),
+            json!({"op":"save_connect","connectionId":"x","name":"a","defaultModel":"b","url":"https://example.org"}),
             json!({"op":"open_releases","url":"file:///anything"}),
             json!({"op":"check_update","endpoint":"https://example.org"}),
             json!({"op":"install_update","channel":"preview","version":"0.1.1-preview.1","authorized":true}),
