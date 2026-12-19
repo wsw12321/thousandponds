@@ -4093,6 +4093,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
  "dirs 7.0.0",
+ "gio",
  "libc",
  "minisign-verify",
  "reqwest",

@@ -31,6 +31,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Stora
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+gio = "0.22"
 tempfile = "3"
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]

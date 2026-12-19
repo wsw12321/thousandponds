@@ -1,7 +1,7 @@
 //! Linux Secret Service via libsecret-tools. Only the random reference and
 //! application ID enter the attributes. The secret travels through pipes.
 use super::{INVALID, UNAVAILABLE};
-use std::{env, fs, os::unix::fs::MetadataExt, process::Stdio, time::Duration};
+use std::{env, ffi::CString, fs, os::unix::fs::MetadataExt, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
@@ -24,8 +24,15 @@ pub enum SecretTool {
 /// Use the same trust check for the settings diagnosis and every vault operation.
 pub fn secret_tool_status() -> SecretTool {
     match fs::metadata(TOOL) {
-        Ok(f) if f.is_file() && f.uid() == 0 && f.mode() & 0o022 == 0 && f.mode() & 0o111 != 0 => {
-            SecretTool::Ready
+        Ok(f) if f.is_file() && f.uid() == 0 && f.mode() & 0o022 == 0 => {
+            let tool = CString::new(TOOL).unwrap();
+            // SAFETY: tool is a live, NUL-terminated constant path. Check the
+            // caller's execution rights, including ACLs and noexec mounts.
+            if unsafe { libc::access(tool.as_ptr(), libc::X_OK) } == 0 {
+                SecretTool::Ready
+            } else {
+                SecretTool::Unsafe
+            }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => SecretTool::Missing,
         _ => SecretTool::Unsafe,
