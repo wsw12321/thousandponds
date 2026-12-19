@@ -8,6 +8,7 @@ on:
       - release-notes/**
       - scripts/preview_*
       - scripts/test_preview_*
+      - scripts/windows_cli_fixture.py
       - scripts/prepare_release.py
       - scripts/*codex*.py
       - scripts/codex.json
@@ -21,6 +22,46 @@ permissions:
   contents: read
 
 jobs:
+  windows-agents:
+    if: github.repository == 'wsw12321/thousandponds' && github.event.repository.private == false
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.13.17'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - name: Prepare the preview toolchain and verified bundle only
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=1.100.1-x86_64-pc-windows-msvc" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$env:RUNNER_TEMP/native-target" >> $env:GITHUB_ENV
+          python -IB scripts/prepare_codex.py
+      - name: Confirm a local leaf fails before spawn on a bundle-only Windows runner
+        shell: pwsh
+        run: |
+          $env:PONDS_CODEX_TEST_BINARY = Join-Path $env:GITHUB_WORKSPACE 'desktop/src-tauri/codex-agent/codex.exe'
+          cargo test --release --locked -p thousandponds-runtime --lib --no-run
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $test = 'agent::tests::project::nested_leaf_respects_local_source'
+          $probe = cargo test --release --locked -p thousandponds-runtime --lib $test -- --ignored --exact --test-threads=1 2>&1
+          $expected = 'local leaf failed before spawn; native Codex resolution: Missing'
+          if ($LASTEXITCODE -ne 101 -or -not ($probe -match [regex]::Escape($expected))) {
+            throw 'Expected the local leaf to fail specifically on a missing native installation'
+          }
+          Write-Host "Verified refusal with bundle only: $expected"
+          exit 0
+      - name: Stage the local distribution and require the complete release-mode suite
+        shell: pwsh
+        run: ./scripts/preview_agents.ps1
+
   fixtures:
     if: github.repository == 'wsw12321/thousandponds' && github.event.repository.private == false
     runs-on: ubuntu-24.04
