@@ -101,11 +101,20 @@ impl Gateway {
     }
 
     fn receive(&self, base: &str) -> (TcpStream, Value) {
+        self.receive_checked(base, || {})
+    }
+
+    fn receive_checked(&self, base: &str, check: impl Fn()) -> (TcpStream, Value) {
         let start = Instant::now();
+        let mut next_check = start;
         let socket = loop {
             match self.listener.accept() {
                 Ok((s, _)) => break s,
                 Err(e) if e.kind() == ErrorKind::WouldBlock && start.elapsed() < DEADLINE => {
+                    if Instant::now() >= next_check {
+                        check();
+                        next_check = Instant::now() + Duration::from_millis(100);
+                    }
                     thread::sleep(Duration::from_millis(10));
                 }
                 _ => panic!("missing provider request for {:?}", self.protocol),

@@ -32,8 +32,10 @@ fn require_commands() -> bool {
 }
 
 struct Case {
-    app: Desktop,
+    // Drop the listener before joining workers. A sibling planner may have
+    // connected just as the test reports a failed leaf and stops replying.
     provider: Gateway,
+    app: Desktop,
     assistant: Value,
     service: Value,
     root: PathBuf,
@@ -166,7 +168,11 @@ class TestProject(unittest.TestCase):
     }
 
     fn next(&self) -> (TcpStream, Value) {
-        let (stream, request) = self.provider.receive("/custom/v1");
+        self.next_checked(|| {})
+    }
+
+    fn next_checked(&self, check: impl Fn()) -> (TcpStream, Value) {
+        let (stream, request) = self.provider.receive_checked("/custom/v1", check);
         let body = request.to_string();
         assert!(!body.contains(SENTINEL) && !body.contains("sample project"));
         (stream, request)
@@ -418,7 +424,27 @@ fn verify_tree(source: &str) {
     // Five plans, three executed leaves, one extra provider turn for
     // the approved edit, and two joins. Siblings can arrive in any order.
     for _ in 0..(11 + checks.len()) {
-        let (socket, request) = c.next();
+        // A leaf may finish before it can send its first provider request.
+        // Report only the failed stage and resolver error, never IPC data.
+        let (socket, request) = c.next_checked(|| {
+            let view = c.snapshot();
+            for row in view["codexProcesses"].as_array().unwrap() {
+                if row["status"] == "failed" && row["pid"].is_null() {
+                    assert_eq!(row["source"], source);
+                    assert_eq!(task(&view, &row["taskId"])["phase"], "leaf");
+                    if source == "local"
+                        && let Err(error) =
+                            crate::cli::verified_native(thousandponds_core::Backend::Codex)
+                    {
+                        assert_eq!(c.main_js(), BEFORE);
+                        panic!(
+                            "local leaf failed before spawn; native Codex resolution: {error:?}"
+                        );
+                    }
+                    panic!("{source} leaf failed before spawn");
+                }
+            }
+        });
         if request.get("tools").is_none() {
             let data: Value =
                 serde_json::from_str(request["input"][0]["content"].as_str().unwrap()).unwrap();

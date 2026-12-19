@@ -67,16 +67,11 @@ jobs:
           XDG_CACHE_HOME: ${{ runner.temp }}/preview-cache
         run: |
           python -IB scripts/preview_build.py build --source $env:GITHUB_SHA --version $env:VERSION --platform $env:PLATFORM --output "$env:RUNNER_TEMP/staging"
-      - name: Exercise the bundled agent against local model fixtures
+      - name: Exercise bundled and local agents against loopback model fixtures
         shell: pwsh
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/native-target
-        run: |
-          python -IB scripts/prepare_codex.py --check
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $binary = if ($IsWindows) { 'codex.exe' } else { 'codex' }
-          $env:PONDS_CODEX_TEST_BINARY = Join-Path $env:GITHUB_WORKSPACE "desktop/src-tauri/codex-agent/$binary"
-          cargo test --release --locked -p thousandponds-runtime --lib agent::tests:: -- --ignored --test-threads=1
+        run: ./scripts/preview_agents.ps1
       - name: Repeat inspection without signing or uploading
         if: ${{ !inputs.stage }}
         shell: pwsh
