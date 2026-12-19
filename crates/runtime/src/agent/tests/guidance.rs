@@ -433,3 +433,74 @@ fn revoking_while_the_supervisor_is_reviewing_prevents_the_commit() {
     assert_eq!(c.main_js(), BEFORE);
     send(&c.app, json!({"op":"cancel","taskId":root}));
 }
+
+#[test]
+#[ignore = "requires the packaged Codex executable"]
+fn parent_can_endorse_only_the_selected_offline_command() {
+    let check = super::PYTHON[0];
+    for allowed in [false, true] {
+        let c = Case::new();
+        let mut request = c.request("完成项目任务", true);
+        let authorized = if allowed { check.0 } else { "python_test" };
+        request["preapproval"] = json!({"writePaths":[],"commands":[authorized],"minutes":5});
+        let root = send(&c.app, request)["id"].take();
+        let (leaf, socket) = open_tree(&c, "bundled", &root);
+        native::call(
+            socket,
+            MODEL,
+            "build1",
+            "project_run",
+            json!({"command":check.0}),
+        );
+        let view = c.snapshot();
+        let parent = task(&view, &task(&view, &leaf)["parentId"]);
+        let (socket, input) = c.consultation(parent, "project");
+        assert_eq!(input["eligible"], allowed);
+        assert!(
+            input["request"]["action"]
+                .as_str()
+                .unwrap()
+                .contains(check.1)
+        );
+        compact(
+            socket,
+            &json!({"decision":"endorse","advice":ADVICE}).to_string(),
+        );
+        if !allowed {
+            c.advise(task(&view, &root), "project", "endorse", "建议运行。");
+            let pending = c.approval(&leaf);
+            assert!(pending["action"].as_str().unwrap().contains(check.1));
+            send(&c.app, review(&pending, false));
+            let view = c.wait(|v| task(v, &leaf)["status"] == "failed");
+            assert_eq!(project_events(&view, &leaf).count(), 0);
+            send(&c.app, json!({"op":"cancel","taskId":root}));
+            continue;
+        }
+        let success = |v: &Value| {
+            project_events(v, &leaf).any(|e| e.contains(check.1) && e.contains("退出码 0"))
+        };
+        let view = c.wait(|v| {
+            assert_eq!(v["projectApprovals"], json!([]));
+            success(v) || task(v, &leaf)["status"] != "running"
+        });
+        assert_eq!(c.main_js(), BEFORE);
+        assert!(!c.root.join("__pycache__").exists());
+        if !success(&view) {
+            Case::assert_unavailable(&view, &leaf, check);
+            assert!(!super::require_commands());
+            assert!(
+                task(&view, &leaf)["result"]
+                    .as_str()
+                    .unwrap()
+                    .contains("预检")
+            );
+            send(&c.app, json!({"op":"cancel","taskId":root}));
+            continue;
+        }
+        assert!(project_events(&view, &leaf).any(|e| e.contains(check.1) && e.contains("PID")));
+        let (socket, result) = c.next();
+        assert!(native::output(&result, "build1").contains("退出码 0"));
+        compact(socket, "已检查语法");
+        close_tree(&c, &root);
+    }
+}
