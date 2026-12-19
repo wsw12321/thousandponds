@@ -7,6 +7,17 @@ import { useApp } from './state'
 
 const noKeychain = '无法使用系统凭证库。Linux 用户请前往「全局设置」→「运行设置」检查凭证库。'
 
+function LegacyConnectNotice({ provider }: { provider: Provider }) {
+  // preview.9 did not distinguish Connect from manually configured providers.
+  if (provider.protocol !== 'openai' || provider.url !== 'https://codex.water555.com/v1/responses') return null
+  return (
+    <p className="warning">
+      若此项来自 preview.9 的「一键接入百川阁」，请在供应商设置中重新授权，用新名称保存后手动切换助手和默认供应商。
+      千潭阁不会自动将旧密钥转发到 ai.water555.com。
+    </p>
+  )
+}
+
 function ProviderCard({ provider }: { provider: Provider }) {
   const { active, serviceOf, busy, show, write, snapshot } = useApp()
   const { id, name, url, protocol, models, customModels, defaultModel, isDefault } = provider
@@ -37,6 +48,7 @@ function ProviderCard({ provider }: { provider: Provider }) {
           {owners.length} 位助手{owners.length > 0 && ' · ' + names}
         </dd>
       </dl>
+      <LegacyConnectNotice provider={provider} />
       <div className="row actions">
         {!isDefault && (
           <button
@@ -360,6 +372,7 @@ export function ProviderChoice({ binding, setBinding, provider, valid }: ReturnT
         </label>
       </div>
       <small>{protocols[provider.protocol]} · {provider.url}</small>
+      <LegacyConnectNotice provider={provider} />
       {provider.customModels.includes(binding.model) && (
         <small className="caution">自定义模型不一定可用，请确认供应商支持该模型。</small>
       )}
