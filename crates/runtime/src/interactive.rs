@@ -24,6 +24,8 @@ mod terminal;
 #[cfg(windows)]
 mod windows_environment;
 #[cfg(windows)]
+pub(crate) use terminal::Job as WindowsJob;
+#[cfg(windows)]
 mod windows_policy;
 #[cfg(windows)]
 use crate::windows_storage::directory;

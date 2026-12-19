@@ -1,0 +1,301 @@
+//! Use the same verified Codex as the current app-server. Build scripts run
+//! only under its named offline sandbox, in a fresh, filtered copy. There is
+//! no path from command output or generated files back to the original tree.
+use super::{Job, Result, Root, TurnError};
+use crate::{cli, interactive};
+use serde_json::json;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+const UNAVAILABLE: &str = if cfg!(windows) {
+    "无法启动 Codex 沙箱或构建工具。请确认 Windows 11 支持 MXC，且已安装对应工具。"
+} else {
+    "无法启动 Codex 沙箱或构建工具，请检查系统沙箱支持与工具安装。"
+};
+
+fn unavailable() -> TurnError {
+    TurnError::Failed(UNAVAILABLE.into())
+}
+
+// Never split a model string into arguments, even after approval. The first
+// argument always identifies a tool from our sanitized system path.
+fn command(id: &str) -> Result<&'static [&'static str]> {
+    match id {
+        "node_build" => Ok(&["node", "--check", "main.js"]),
+        "node_test" => Ok(&["node", "--test"]),
+        "python_build" => Ok(&["python3", "-I", "-m", "compileall", "-q", "."]),
+        "python_test" => Ok(&["python3", "-I", "-m", "unittest", "discover"]),
+        "npm_build" => Ok(&["npm", "--offline", "--ignore-scripts", "run", "build"]),
+        "npm_test" => Ok(&["npm", "--offline", "--ignore-scripts", "test"]),
+        "cargo_build" => Ok(&["cargo", "build", "--offline"]),
+        "cargo_test" => Ok(&["cargo", "test", "--offline"]),
+        _ => Err(TurnError::Failed(super::INVALID.into())),
+    }
+}
+
+#[cfg(unix)]
+fn executable(program: &str) -> Result<PathBuf> {
+    ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"]
+        .into_iter()
+        .map(|dir| Path::new(dir).join(program))
+        .find(|path| path.is_file())
+        .ok_or_else(unavailable)
+}
+
+#[cfg(windows)]
+fn executable(program: &str) -> Result<PathBuf> {
+    use windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles;
+    let root =
+        crate::windows_storage::known_folder(&FOLDERID_ProgramFiles).map_err(|_| unavailable())?;
+    // npm.cmd would invoke a host command interpreter. Use the system Node
+    // distribution's JavaScript entry point inside the sandbox instead.
+    let choices: &[&str] = match program {
+        "node" | "npm" => &[r"nodejs\node.exe"],
+        "python3" => &[
+            r"Python314\python.exe",
+            r"Python313\python.exe",
+            r"Python312\python.exe",
+        ],
+        "cargo" => &[r"Rust stable MSVC 1.0\bin\cargo.exe"],
+        _ => return Err(unavailable()),
+    };
+    choices
+        .iter()
+        .map(|name| root.join(name))
+        .find(|path| crate::windows_storage::local_path(path) && path.is_file())
+        .ok_or_else(unavailable)
+}
+
+fn prepare(cmd: &mut Command, binary: &Path, profile: &Path, args: &[&str]) -> Result<()> {
+    let tool = executable(args[0])?;
+    let work = profile.join("work");
+    let mut paths = vec![tool.parent().ok_or_else(unavailable)?.to_owned()];
+    let mut environment = Vec::new();
+    for (name, value) in cmd.get_envs() {
+        let Some(value) = value else { continue };
+        let name = name.to_str().ok_or_else(unavailable)?;
+        if name == "PATH" {
+            paths.extend(std::env::split_paths(value));
+        } else if matches!(
+            name,
+            "SystemRoot"
+                | "SystemDrive"
+                | "WINDIR"
+                | "ProgramFiles"
+                | "PATHEXT"
+                | "NoDefaultCurrentDirectoryInExePath"
+        ) {
+            environment.push(format!(
+                "{name}={}",
+                json!(value.to_str().ok_or_else(unavailable)?)
+            ));
+        }
+    }
+    let path = std::env::join_paths(paths).map_err(|_| unavailable())?;
+    environment.push(format!(
+        "PATH={}",
+        json!(path.to_str().ok_or_else(unavailable)?)
+    ));
+    for name in [
+        "HOME",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+    ] {
+        environment.push(format!("{name}={}", json!(work)));
+    }
+    let mut config = format!(
+        r#"default_permissions = "build"
+approval_policy = "never"
+allow_login_shell = false
+shell_environment_policy.inherit = "none"
+shell_environment_policy.set = {{ {} }}
+analytics.enabled = false
+feedback.enabled = false
+check_for_update_on_startup = false
+[permissions.build.filesystem]
+":minimal" = "read"
+"#,
+        environment.join(",")
+    );
+    // Linux's sandbox re-execs Codex to install its inner restrictions.
+    // Grant read access to the one program, never its installation directory.
+    if cfg!(target_os = "linux") {
+        let path = binary.to_str().ok_or_else(unavailable)?;
+        if path.contains(['*', '?', '[', ']', '{', '}']) {
+            return Err(unavailable());
+        }
+        config.push_str(&format!("{} = \"read\"\n", json!(path)));
+    }
+    config.push_str(
+        r#"[permissions.build.filesystem.":workspace_roots"]
+"." = "write"
+[permissions.build.network]
+enabled = false
+"#,
+    );
+    #[cfg(windows)]
+    config.push_str("[windows]\nsandbox = \"mxc\"\n");
+    fs::write(profile.join("config/config.toml"), config).map_err(|_| unavailable())?;
+    cmd.args([
+        "sandbox",
+        "--include-managed-config",
+        "--permission-profile",
+        "build",
+        "--",
+    ])
+    .arg(&tool);
+    #[cfg(windows)]
+    if args[0] == "npm" {
+        cmd.arg(
+            tool.parent()
+                .ok_or_else(unavailable)?
+                .join(r"node_modules\npm\bin\npm-cli.js"),
+        );
+    }
+    cmd.args(&args[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Ok(())
+}
+
+struct Build {
+    child: Child,
+    #[cfg(windows)]
+    job: interactive::WindowsJob,
+}
+
+impl Build {
+    fn spawn(cmd: &mut Command) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let child = cmd.process_group(0).spawn().map_err(|_| unavailable())?;
+            Ok(Self { child })
+        }
+        #[cfg(windows)]
+        {
+            let job = interactive::WindowsJob::new().map_err(|_| unavailable())?;
+            let child = job
+                .spawn_with_flags(cmd, windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+                .map_err(|_| unavailable())?;
+            Ok(Self { child, job })
+        }
+    }
+
+    fn wait(&mut self, job: &Job<'_>) -> Result<i32> {
+        let start = Instant::now();
+        loop {
+            job.check()?;
+            if let Some(status) = self.child.try_wait().map_err(|_| unavailable())? {
+                #[cfg(windows)]
+                self.job.finish().map_err(|_| unavailable())?;
+                return status.code().ok_or_else(unavailable);
+            }
+            if start.elapsed() > Duration::from_secs(120) {
+                return Err(TurnError::Failed(
+                    "Codex 沙箱运行超过两分钟，已停止。".into(),
+                ));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+impl Drop for Build {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            // SAFETY: this child owns a new process group, never the desktop's.
+            let pid = self.child.id() as i32;
+            if pid > 0 {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
+        #[cfg(windows)]
+        let _ = self.job.finish();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub(super) fn run(job: &Job<'_>, root: &Root, id: &str) -> Result<String> {
+    let args = command(id)?;
+    let label = args.join(" ");
+    let binary = job.binary.get().ok_or_else(unavailable)?;
+    let profile = interactive::profile().map_err(TurnError::Failed)?;
+    let mut cmd = interactive::agent_command(binary, profile.path()).map_err(TurnError::Failed)?;
+    let files = {
+        let _lock = job.projects.edits.lock().map_err(|_| unavailable())?;
+        job.check()?;
+        root.snapshot(&profile.path().join("work"))
+            .map_err(TurnError::Failed)?
+    };
+    if files == 0 {
+        return Err(TurnError::Failed("项目没有可用于构建的源文件。".into()));
+    }
+    let detail = format!(
+        "在离线 Codex 沙箱中执行 {label}。源文件副本共 {files} 个文件，可能运行项目脚本。不会复制隐藏文件、已安装依赖或回写构建产物。"
+    );
+    job.projects.confirm(job, root, &label, &detail, None)?;
+    job.record_project(&format!("请求运行 {label}"))?;
+    prepare(&mut cmd, binary, profile.path(), args)?;
+    // Both local and bundled paths already passed their source-specific
+    // checks. Re-verify the exact executable after the approval wait.
+    let _pin = cli::verify_bundled(binary).map_err(|_| unavailable())?;
+    let mut build = {
+        let _lock = job.projects.edits.lock().map_err(|_| unavailable())?;
+        job.check()?;
+        Build::spawn(&mut cmd)?
+    };
+    let started = Instant::now();
+    job.record_project(&format!("Codex 沙箱 · {label} · PID {}", build.child.id()))?;
+    let code = build.wait(job)?;
+    drop(build);
+    profile
+        .close()
+        .map_err(|_| TurnError::Interrupted("无法清理 Codex 沙箱的临时目录。".into()))?;
+    let result = format!(
+        "{label} · 退出码 {code} · {} ms",
+        started.elapsed().as_millis()
+    );
+    job.record_project(&result)?;
+    if code != 0 {
+        return Err(TurnError::Failed(format!(
+            "Codex 沙箱或命令失败，{result}。{UNAVAILABLE}"
+        )));
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_shell_text_or_file_names_in_command_selection() {
+        for name in [
+            "test",
+            "npm run build",
+            "node_test --test",
+            "node_test;echo",
+            "deploy",
+            "../cargo_build",
+            "",
+        ] {
+            assert!(command(name).is_err());
+        }
+    }
+}

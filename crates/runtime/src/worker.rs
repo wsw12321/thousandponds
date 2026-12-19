@@ -3,6 +3,7 @@ use crate::{
     cli::CliGrants,
     credentials::{ApiKey, Vault, service_key},
     processes::{Attempt, Processes, Status},
+    project::Projects,
     responses::TurnError,
 };
 use serde_json::{Value, json};
@@ -88,6 +89,7 @@ struct State {
     stopping: AtomicBool,
     healthy: AtomicBool,
     live: Live,
+    projects: Projects,
     processes: Processes,
     // Jobs and owner mutations may run together. Installation needs both
     // exclusive access and a drained queue. An idle poll is safe to wait for.
@@ -128,6 +130,7 @@ impl Worker {
             stopping: AtomicBool::new(false),
             healthy: AtomicBool::new(true),
             live: Live::default(),
+            projects: Projects::default(),
             processes,
             activity: RwLock::new(()),
             polling: Mutex::new(()),
@@ -141,6 +144,10 @@ impl Worker {
             state,
             dispatcher: Mutex::new(Some(dispatcher)),
         })
+    }
+
+    pub(crate) fn projects(&self) -> &Projects {
+        &self.state.projects
     }
 
     pub(crate) fn codex_processes(&self) -> Value {
@@ -265,7 +272,7 @@ impl State {
                 "任务已停止，未继续请求外部服务".into(),
             ));
         }
-        Ok(())
+        self.projects.check(&self.store, lease)
     }
 
     fn process(&self, lease: &Lease) {
@@ -288,12 +295,16 @@ impl State {
         } else {
             outcome
         };
+        let terminal = !matches!(outcome, Err(TurnError::Interrupted(_)));
         let saved = match outcome {
             Ok(Some(text)) if valid_text(&text) => self.store.finish(lease, true, &text),
             Ok(_) => self.store.finish(lease, false, "结果为空、过长或格式无效"),
             Err(TurnError::Failed(reason)) => self.store.finish(lease, false, &reason),
             Err(TurnError::Interrupted(reason)) => self.store.interrupt(lease, &reason),
         };
+        if lease.task.project && lease.task.parent_id.is_none() && terminal && saved.is_ok() {
+            self.projects.release(&lease.task.id);
+        }
         if saved.is_err() {
             // Do not repeat an external request if recording the result failed.
             let _ = self
@@ -342,8 +353,15 @@ impl State {
             key: &key,
             stopping: &self.stopping,
             live: &self.live,
+            projects: &self.projects,
+            binary: std::sync::OnceLock::new(),
         };
-        let result = self.runtime.agent(&job);
+        let result = self.runtime.agent(&job).and_then(|reply| {
+            if reply.is_some() && lease.task.project {
+                job.check()?;
+            }
+            Ok(reply)
+        });
         // Covers pre-spawn failures. An already reaped child keeps its first
         // outcome even when provider or temporary-profile cleanup finishes later.
         job.complete(&result);
@@ -363,6 +381,8 @@ pub struct Job<'a> {
     pub key: &'a ApiKey,
     pub(crate) stopping: &'a AtomicBool,
     pub(crate) live: &'a Live,
+    pub(crate) projects: &'a Projects,
+    pub(crate) binary: std::sync::OnceLock<PathBuf>,
 }
 
 impl Job<'_> {
@@ -397,7 +417,7 @@ impl Job<'_> {
                 "任务已停止，未继续请求外部服务".into(),
             ));
         }
-        Ok(())
+        self.projects.check(self.store, self.lease)
     }
 
     fn context(&self) -> Result<Context, TurnError> {

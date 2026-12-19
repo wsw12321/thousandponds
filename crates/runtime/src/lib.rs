@@ -6,6 +6,7 @@ mod discovery;
 #[cfg(any(unix, windows))]
 pub mod interactive;
 mod processes;
+mod project;
 pub mod responses;
 #[cfg(windows)]
 mod windows_storage;
