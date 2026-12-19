@@ -5,6 +5,9 @@ use thousandponds_core::{Provider, RuntimeService, Store};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "linux")]
+const UNAVAILABLE: &str = "系统凭证库不可用，请在「全局设置」→「运行设置」检查凭证库和访问授权。";
+#[cfg(not(target_os = "linux"))]
 const UNAVAILABLE: &str = "系统凭证库不可用，请检查系统凭据与访问授权";
 const INVALID: &str = "服务配置与凭证不匹配，请重新配置";
 
@@ -282,6 +285,9 @@ mod platform {
 }
 
 #[cfg(target_os = "linux")]
+pub use platform::{SecretTool, secret_tool_status};
+
+#[cfg(target_os = "linux")]
 #[path = "credentials/linux.rs"]
 mod platform;
 
@@ -387,7 +393,7 @@ mod tests {
         assert!(!error.contains("xxx"));
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     #[ignore = "creates and deletes a synthetic system credential"]
     fn native_keychain_round_trip() {
@@ -403,6 +409,8 @@ mod tests {
         assert!(Keychain.read(&entry.0, URL, "different").is_err());
         Keychain.delete(&entry.0).unwrap();
         assert!(Keychain.read(&entry.0, URL, "fixture").is_err());
+        // secret-tool clear returns a nonzero exit code for an absent entry.
+        #[cfg(not(target_os = "linux"))]
         Keychain.delete(&entry.0).unwrap();
     }
 

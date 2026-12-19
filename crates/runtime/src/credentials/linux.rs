@@ -13,10 +13,27 @@ use zeroize::Zeroizing;
 const TOOL: &str = "/usr/bin/secret-tool";
 const MAX_HEX: usize = 16_384;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecretTool {
+    Ready,
+    Missing,
+    Unsafe,
+}
+
+/// Use the same trust check for the settings diagnosis and every vault operation.
+pub fn secret_tool_status() -> SecretTool {
+    match fs::metadata(TOOL) {
+        Ok(f) if f.is_file() && f.uid() == 0 && f.mode() & 0o022 == 0 && f.mode() & 0o111 != 0 => {
+            SecretTool::Ready
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SecretTool::Missing,
+        _ => SecretTool::Unsafe,
+    }
+}
+
 pub(super) fn supported() -> bool {
-    fs::metadata(TOOL).is_ok_and(|f| {
-        f.is_file() && f.uid() == 0 && f.mode() & 0o022 == 0 && f.mode() & 0o111 != 0
-    })
+    secret_tool_status() == SecretTool::Ready
 }
 
 fn command(action: &str, reference: &str) -> Command {
