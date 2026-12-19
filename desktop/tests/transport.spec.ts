@@ -64,11 +64,15 @@ test('选择框中方向键只浏览，Escape 逐层退出，Tab 继续表单，
   const shortcut = combo(dialog, '发送快捷键')
   const source = combo(dialog, '助手 Codex 来源')
   await expect(shortcut).toBeFocused()
+  await shortcut.press('Enter')
+  const list = page.getByRole('listbox')
+  await expect(list.getByRole('option', { selected: true })).toBeFocused()
   await page.keyboard.press('Tab')
+  await expect(list).toBeHidden()
   await expect(source).toBeFocused()
   await page.keyboard.press('Enter')
-  const list = page.getByRole('listbox')
   await expect(list.getByRole('option', { selected: true })).toContainText('内置 Codex')
+  await expect(list.getByRole('option', { selected: true })).toBeFocused()
   await page.keyboard.press('ArrowDown')
   await expect(list.getByRole('option', { name: /^本机 Codex/ })).toBeFocused()
   await page.keyboard.press('Escape')
@@ -1140,6 +1144,7 @@ test('项目范围快捷填入限于选择目录与离线命令，编辑后需�
 })
 
 test('长助手列表可搜索，点到列表外不改筛选，清空选项恢复全部助手', async ({ page }) => {
+  await page.setViewportSize({ width: 880, height: 620 })
   const snapshot = sample()
   const root = snapshot.assistants[0]
   for (let i = 0; i < 12; i++) {
@@ -1152,6 +1157,9 @@ test('长助手列表可搜索，点到列表外不改筛选，清空选项恢�
   const owner = combo(page, '按助手筛选')
   const search = page.getByRole('searchbox', { name: /助手/ })
   await owner.click()
+  await expect(search).toBeFocused()
+  await expect(page.getByRole('listbox')).toBeInViewport({ ratio: 0.99 })
+  expect((await search.boundingBox())!.y).toBeGreaterThan((await owner.boundingBox())!.y)
   await search.fill('第11位')
   await expect(page.getByRole('option')).toHaveText(['写作组第11位 · agent-11'])
   await page.mouse.click(point.x + 2, point.y + 2)
@@ -1194,6 +1202,7 @@ test('助手资料在窄窗仍可展开，滚动回最新和调整宽度不会�
   await page.getByRole('button', { name: '收起助手资料' }).press('Enter')
   await expect(panel).toBeHidden()
   await history.press('Home')
+  await expect.poll(() => history.evaluate((el) => el.scrollTop)).toBe(0)
   await page.getByRole('button', { name: '回到最新' }).click()
   await expect(history).toBeFocused()
   await expect(history.getByText('查看任务记录')).toBeInViewport({ ratio: 1 })
