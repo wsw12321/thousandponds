@@ -3,6 +3,8 @@ import { Check, GitBranch, Plus, RotateCcw, Trash2 } from 'lucide-react'
 import {
   type Task,
   type ID,
+  type Snapshot,
+  codexNames,
   describe,
   phases,
   states,
@@ -14,7 +16,7 @@ import {
   unfinished,
 } from './ipc'
 import { useApp, type View } from './state'
-import { CodexProcesses, TaskExecution } from './processes'
+import { CodexProcesses, matchesProcess, ProcessBadge, ProcessFacts, retention, TaskExecution, taskScope } from './processes'
 import { ReviewRecords, TaskQuestion } from './project'
 import { Empty, Jump, PageTitle, SearchBox, Status } from './shared'
 
@@ -179,6 +181,67 @@ function TaskBranch({ task, selected, change }: { task: Task; selected: ID; chan
   )
 }
 
+// The process view uses only known event types and timing, never arbitrary
+// detail strings, model output or command data.
+const eventNames: Record<string, string> = {
+  ...states, model: '请求模型服务', cli: '调用本机工具', cli_end: '本机工具结束',
+  resumed: '恢复任务', project: '项目操作', review: '审阅记录', tool: '调用工具',
+}
+
+function TaskEvents({ events, summary = false }: { events: Snapshot['events']; summary?: boolean }) {
+  const rows = summary ? events.filter((e) => Object.hasOwn(eventNames, e.kind)) : events
+  if (!rows.length) return <p>暂无事件</p>
+  return (
+    <ol>
+      {rows.map((e) => (
+        <li key={e.seq}>
+          <small>
+            #{e.seq} · {dateTime(e.createdAt)} · {summary || e.kind === 'project' || e.kind === 'review' ? eventNames[e.kind] : e.kind}
+          </small>
+          {!summary && <p>{e.detail}</p>}
+        </li>
+      ))}
+    </ol>
+  )
+}
+
+export function ProcessPage({ view }: { view: Extract<View, { name: 'process' }> }) {
+  const { snapshot, who, go } = useApp()
+  const p = snapshot.codexProcesses.find((row) => matchesProcess(row, view))
+  const task = snapshot.tasks.find((t) => t.id === view.taskId)
+  return (
+    <div className="page process-page">
+      <PageTitle title={'Codex 进程 #' + view.id} subtitle={retention} />
+      {!p ? (
+        <Empty text="进程记录已过期">
+          {task && <Jump onClick={() => go({ name: 'tasks', id: task.id })}>查看任务</Jump>}
+        </Empty>
+      ) : (
+        <div className="panel task-info">
+          <div className="row">
+            <ProcessBadge p={p} />
+            <strong>{codexNames[p.source]}</strong>
+            {task && <span>{who(task.assistantId)}</span>}
+            {p.endedAt !== null && <small className="push">本次记录已结束</small>}
+          </div>
+          <ProcessFacts p={p} task={task} showTask />
+          {task && (
+            <>
+              <h2>关联任务记录</h2>
+              <p>以下记录涵盖整个任务，包括恢复和重试。</p>
+              <h3>执行范围</h3>
+              <p>{taskScope(task)}</p>
+              <ReviewRecords taskId={task.id} summary />
+              <h3>执行记录</h3>
+              <TaskEvents events={snapshot.events.filter((e) => e.taskId === task.id)} summary />
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
   const { snapshot, who, go, show, busy } = useApp()
   const service = snapshot.services.find((s) => s.id === t.serviceId)
@@ -301,20 +364,7 @@ function TaskDetails({ t, change }: { t: Task; change: (id: ID) => void }) {
       )}
       <ReviewRecords taskId={t.id} />
       <h3>执行记录</h3>
-      {events.length ? (
-        <ol>
-          {events.map((e) => (
-            <li key={e.seq}>
-              <small>
-                #{e.seq} · {dateTime(e.createdAt)} · {e.kind === 'project' ? '项目操作' : e.kind === 'review' ? '审阅记录' : e.kind}
-              </small>
-              <p>{e.detail}</p>
-            </li>
-          ))}
-        </ol>
-      ) : (
-        <p>暂无事件</p>
-      )}
+      <TaskEvents events={events} />
     </div>
   )
 }
