@@ -60,7 +60,10 @@ fn project_and_durable_tools_keep_order_without_storing_source() {
             let start = Instant::now();
             loop {
                 let view = send(&desktop, json!({"op":"snapshot"}))["snapshot"].take();
-                if view[field][0]["status"] == expected || view[field][0]["action"] == expected {
+                if view[field][0]["status"] == expected
+                    || view[field][0]["action"] == expected
+                    || view[field][0]["kind"] == expected
+                {
                     return view;
                 }
                 assert!(
@@ -84,6 +87,24 @@ fn project_and_durable_tools_keep_order_without_storing_source() {
         );
         let (socket, read) = gateway.next();
         assert!(read.to_string().contains(BEFORE));
+        const QUESTION: &str = "是否保留原来的变量名？";
+        const ANSWER: &str = "按示例替换名称。";
+        call(
+            protocol,
+            socket,
+            "guidance-1",
+            "ask_guidance",
+            json!({"question":QUESTION}),
+        );
+        let question = wait("projectApprovals", "question")["projectApprovals"][0].take();
+        assert_eq!(question["detail"], QUESTION);
+        assert_eq!(question["taskId"], task["id"]);
+        send(
+            &desktop,
+            json!({"op":"answer_question","id":question["id"],"answer":ANSWER}),
+        );
+        let (socket, guided) = gateway.next();
+        assert!(guided.to_string().contains(ANSWER));
         call(protocol, socket, "children-2", "list_children", json!({}));
         let (socket, listed) = gateway.next();
         assert!(listed.to_string().contains(BEFORE));
@@ -104,7 +125,9 @@ fn project_and_durable_tools_keep_order_without_storing_source() {
         let (socket, edited) = gateway.next();
         let wire = edited.to_string();
         assert!(wire.contains(BEFORE) && wire.contains(AFTER));
-        assert!(wire.find("read-1").unwrap() < wire.find("children-2").unwrap());
+        assert!(wire.contains(QUESTION) && wire.contains(ANSWER));
+        assert!(wire.find("read-1").unwrap() < wire.find("guidance-1").unwrap());
+        assert!(wire.find("guidance-1").unwrap() < wire.find("children-2").unwrap());
         assert!(wire.find("children-2").unwrap() < wire.find("write-3").unwrap());
         assert_eq!(fs::read_to_string(&file).unwrap(), AFTER);
         match protocol {
@@ -125,7 +148,9 @@ fn project_and_durable_tools_keep_order_without_storing_source() {
         }
         let view = wait("tasks", "succeeded");
         assert_eq!(view["tasks"][0]["result"], RESULT);
-        assert!(!view.to_string().contains(BEFORE) && !view.to_string().contains(AFTER));
+        for transient in [BEFORE, AFTER, QUESTION, ANSWER] {
+            assert!(!view.to_string().contains(transient));
+        }
 
         let db = rusqlite::Connection::open_with_flags(
             dir.path().join("state/thousandponds.sqlite3"),

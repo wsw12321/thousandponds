@@ -11,6 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "guidance.rs"]
+mod guidance;
+
 const BEFORE: &str = "module.exports = 17;\n";
 const AFTER: &str = "module.exports = 42;\n";
 const SENTINEL: &str = "synthetic-private-neighbor";
@@ -219,6 +222,7 @@ class TestProject(unittest.TestCase):
             json!({"command":name}),
             native::End::IdOnly,
         );
+        self.refer_project(id);
         let state = self
             .wait(|v| v["projectApprovals"][0].is_object() || task(v, id)["status"] != "running");
         if task(&state, id)["status"] == "running" {
@@ -270,6 +274,7 @@ class TestProject(unittest.TestCase):
             json!({"path":"main.js","content":AFTER}),
             native::End::IdOnly,
         );
+        self.refer_project(id);
         let row = self.approval(id);
         assert!(row["action"].as_str().unwrap().contains("main.js"));
         assert_eq!(row["before"], BEFORE);
@@ -405,25 +410,16 @@ fn nested_leaf_respects_local_source() {
     verify_tree("local");
 }
 
-fn verify_tree(source: &str) {
-    // The provider delivers complete output items and only an ID in
-    // response.completed, including every planner and both joins.
-    let compact = |socket, value: &str| {
-        native::split_text(socket, MODEL, value, "", || {}, native::End::IdOnly)
-    };
-    let c = Case::new();
-    if source == "local" {
-        send(&c.app, json!({"op":"set_codex_source","source":"local"}));
-    }
-    let root = c.submit("完成项目任务", true);
-    let mut checks = if require_commands() {
-        PYTHON.as_slice()
-    } else {
-        &[]
-    };
-    // Five plans, three executed leaves, one extra provider turn for
-    // the approved edit, and two joins. Siblings can arrive in any order.
-    for _ in 0..(11 + checks.len()) {
+fn compact(socket: TcpStream, value: &str) {
+    native::split_text(socket, MODEL, value, "", || {}, native::End::IdOnly)
+}
+
+// Hold the writer's initial response until the other leaves have received theirs.
+// This keeps concurrent sibling requests out of the review dialogue.
+fn open_tree(c: &Case, source: &str, root: &Value) -> (Value, TcpStream) {
+    let mut writer = None;
+    // Five plans and three leaves, in any legal order.
+    for _ in 0..8 {
         // A leaf may finish before it can send its first provider request.
         // Report only the failed stage and resolver error, never IPC data.
         let (socket, request) = c.next_checked(|| {
@@ -448,11 +444,7 @@ fn verify_tree(source: &str) {
         if request.get("tools").is_none() {
             let data: Value =
                 serde_json::from_str(request["input"][0]["content"].as_str().unwrap()).unwrap();
-            if let Some(children) = data["children"].as_array() {
-                assert!(children.iter().all(|row| row["status"] == "succeeded"));
-                compact(socket, "阶段完成");
-                continue;
-            }
+            assert!(data.get("children").is_none());
             let plan = match data["prompt"].as_str().unwrap() {
                 "完成项目任务" => json!({"kind":"split","tasks":[
                     {"name":"开发组","prompt":"实现新功能"},{"name":"资料组","prompt":"核对文档"}]}),
@@ -471,33 +463,53 @@ fn verify_tree(source: &str) {
             continue;
         }
         let view = c.snapshot();
-        let writer = view["tasks"]
+        let leaf = view["tasks"]
             .as_array()
             .unwrap()
             .iter()
             .find(|t| t["prompt"] == CHANGE)
             .unwrap();
-        assert_eq!(task(&view, &writer["parentId"])["parentId"], root);
-        if !request["input"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["call_id"] == "write")
-        {
-            let approval = c.pending_write(&writer["id"], socket);
-            send(&c.app, review(&approval, true));
-            continue;
-        }
-        assert!(native::output(&request, "write").contains("main.js"));
-        assert_eq!(c.main_js(), AFTER);
-        if let Some((&check, remaining)) = checks.split_first() {
-            assert!(c.run_check(&writer["id"], socket, check));
-            checks = remaining;
-        } else {
-            compact(socket, "修改完成");
+        assert_eq!(task(&view, &leaf["parentId"])["parentId"], *root);
+        assert!(writer.replace((leaf["id"].clone(), socket)).is_none());
+    }
+    writer.unwrap()
+}
+
+fn close_tree(c: &Case, root: &Value) -> Value {
+    for _ in 0..2 {
+        let (socket, request) = c.next();
+        assert!(request.get("tools").is_none());
+        let data: Value =
+            serde_json::from_str(request["input"][0]["content"].as_str().unwrap()).unwrap();
+        let children = data["children"].as_array().unwrap();
+        assert!(children.iter().all(|row| row["status"] == "succeeded"));
+        compact(socket, "阶段完成");
+    }
+    c.finished(root, "succeeded")
+}
+
+fn verify_tree(source: &str) {
+    let c = Case::new();
+    if source == "local" {
+        send(&c.app, json!({"op":"set_codex_source","source":"local"}));
+    }
+    let root = c.submit("完成项目任务", true);
+    let (writer, socket) = open_tree(&c, source, &root);
+    let approval = c.pending_write(&writer, socket);
+    send(&c.app, review(&approval, true));
+    let (mut socket, request) = c.next();
+    assert!(native::output(&request, "write").contains("main.js"));
+    assert_eq!(c.main_js(), AFTER);
+    if require_commands() {
+        for check in PYTHON {
+            assert!(c.run_check(&writer, socket, check));
+            let (next, request) = c.next();
+            assert!(native::output(&request, check.0).contains("退出码 0"));
+            socket = next;
         }
     }
-    let view = c.finished(&root, "succeeded");
+    compact(socket, "修改完成");
+    let view = close_tree(&c, &root);
     let rows = view["codexProcesses"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
     assert_eq!(view["tasks"].as_array().unwrap().len(), 5);
@@ -514,7 +526,6 @@ fn verify_tree(source: &str) {
         assert_eq!(row["exitCode"], 0);
     }
     assert_eq!(c.main_js(), AFTER);
-    assert!(checks.is_empty());
     eprintln!(
         "Verified nested {source}: host main.js changed from 17 to 42, three leaf processes, zero coordinator processes"
     );
