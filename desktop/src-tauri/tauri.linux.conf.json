@@ -1,5 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeBundleCommand": "npm run agent:prepare -- --check && python3 -IB ../scripts/prepare_appimage.py"
+  },
   "plugins": {
     "updater": {
       "pubkey": "",
@@ -8,6 +11,7 @@
     }
   },
   "bundle": {
+    "useLocalToolsDir": true,
     "targets": ["appimage"],
     "resources": [
       "codex-agent/LICENSE",
