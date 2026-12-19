@@ -111,6 +111,20 @@ fn diagnose(activate: bool) -> Status {
     }
 }
 
+// A working secret-tool alone cannot store a grant. Check the session before
+// sending the user to the browser, without starting or unlocking the keyring.
+pub(super) fn can_start_connect() -> bool {
+    can_store(secret_tool_status(), service::check(false))
+}
+
+fn can_store(tool: SecretTool, service: Service) -> bool {
+    tool == SecretTool::Ready
+        && matches!(
+            service,
+            Service::Ready | Service::Inactive | Service::Unconfigured | Service::Locked
+        )
+}
+
 // AppImage's loader, GTK modules, bundled tools and any APT_CONFIG must
 // stay out of the host process. PolicyKit contacts its own system bus.
 fn host_environment(command: &mut Command) {
@@ -250,6 +264,19 @@ mod tests {
             installer,
             packages: packages(tool, service, installer),
             message: None,
+        }
+    }
+
+    #[test]
+    fn connect_requires_a_tool_and_a_service_but_allows_first_use() {
+        use Service::*;
+        for service in [Ready, Inactive, Unconfigured, Locked] {
+            assert!(can_store(SecretTool::Ready, service));
+            assert!(!can_store(SecretTool::Missing, service));
+            assert!(!can_store(SecretTool::Unsafe, service));
+        }
+        for service in [Missing, Denied, NoSession, Unavailable] {
+            assert!(!can_store(SecretTool::Ready, service));
         }
     }
 

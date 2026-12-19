@@ -70,6 +70,10 @@ async fn dispatch<R: tauri::Runtime>(
             return update::dispatch(&app, &host, request);
         }
         if request == json!({"op":"start_connect"}) {
+            #[cfg(target_os = "linux")]
+            if !linux_credentials::can_start_connect() {
+                return json!({"ok":false,"error":"无法确认系统凭证库可用。请先前往「全局设置」→「运行设置」检查凭证库，再接入百川阁。"});
+            }
             return host
                 .start_connect(|url| {
                     app.get_webview_window("main")
