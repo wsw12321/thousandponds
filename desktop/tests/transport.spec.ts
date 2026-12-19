@@ -186,6 +186,7 @@ test('默认 Enter 直发，中文选词、长按、空白与重复提交不发�
   await expect(draft).toHaveValue('任\n\n务')
   expect(requests).toEqual([{
     op: 'submit', prompt: '任\n\n务', sessionId: null, assistantId: 'assistant', serviceId: 'v1', authorized: true,
+    codexMode: 'auto_review', assistantInteraction: true,
   }])
 })
 
@@ -222,6 +223,7 @@ test('递归委派需主动勾选，切换到单次 CLI 清除选择，提交失
   expect(requests).toEqual([{
     op: 'submit', prompt: '分别核对目录和正文', sessionId: null, assistantId: 'assistant',
     serviceId: 'v1', authorized: true, recursive: true,
+    codexMode: 'auto_review', assistantInteraction: true,
   }])
 })
 
@@ -530,7 +532,7 @@ test('分派聊天保留真实来源和未授权提示，选项目仅影响下�
   await connect(page, async (req) => {
     if (req.op === 'snapshot') return { ok: true, snapshot }
     changes.push(req)
-    return { ok: true, project: { id: 'new', path: '/test/repo' } }
+    return { ok: true, project: { id: 'new', path: '/test/repo', paths: ['/test/repo'] } }
   })
   await page.getByRole('button', { name: '助理', exact: true }).click()
   const answer = page.locator('.answer')
@@ -770,7 +772,7 @@ test('每次项目发送须单独确认，身份变化或回执丢失时不代�
   const snapshot = sample()
   snapshot.services[0].allowDelegation = true
   const requests: Command[] = []
-  const project = { id: 'selection-id', path: 'C:\\work\\合成项目' }
+  const project = { id: 'selection-id', path: 'C:\\work\\合成项目', paths: ['C:\\work\\合成项目'] }
   await connect(page, async (request) => {
     if (request.op === 'snapshot') return { ok: true, snapshot }
     requests.push(request)
@@ -831,7 +833,70 @@ test('每次项目发送须单独确认，身份变化或回执丢失时不代�
   expect(requests.slice(2)).toEqual([{
     op: 'submit', assistantId: 'assistant', prompt: '改动项目', sessionId: null,
     serviceId: 'v2', authorized: true, projectId: project.id, projectAuthorized: true,
+    codexMode: 'auto_review', assistantInteraction: true,
   }])
+  expect(await page.evaluate(() => localStorage.length + sessionStorage.length)).toBe(0)
+})
+
+test('Full Access 绑定本次目录和独立确认，交互开关不影响模式，提交不携带原始路径', async ({ page }) => {
+  await page.setViewportSize({ width: 880, height: 620 })
+  const snapshot = sample()
+  snapshot.services[0].allowDelegation = true
+  const requests: Command[] = []
+  const path = '/a/demo'
+  await connect(page, async (request) => {
+    if (request.op === 'snapshot') return { ok: true, snapshot }
+    requests.push(request)
+    if (request.op === 'pick_project') {
+      return { ok: true, project: request.previousProjectId
+        ? { id: 'both', path, paths: [path, '/b/other'] }
+        : { id: 'first', path, paths: [path] } }
+    }
+    return { ok: true, id: null }
+  })
+  await page.locator('.tree-link').click()
+  const mode = page.getByLabel('Codex 审批模式')
+  const interact = page.getByLabel('允许助手进行交互')
+  const send = page.getByRole('button', { name: '发送', exact: true })
+  const dialog = page.getByRole('dialog')
+  const full = dialog.getByLabel(/我明确启用 Full Access/)
+  const grant = dialog.getByRole('button', { name: '授权并发送' })
+  await expect(mode).toHaveValue('auto_review')
+  await expect(interact).toBeChecked()
+  await expect(mode.locator('option[value=full_access]')).toBeDisabled()
+  await page.getByRole('button', { name: '选择项目' }).click()
+  await mode.selectOption('full_access')
+  await page.getByRole('button', { name: '添加目录' }).click()
+  await expect(mode).toHaveValue('auto_review')
+  await mode.selectOption('full_access')
+  await interact.uncheck()
+  await expect(mode).toHaveValue('full_access')
+  await page.getByLabel('任务文本').fill('整理项目')
+  await send.click()
+  await expect(dialog).toContainText('Codex 文件和网络沙箱')
+  await expect(dialog).toContainText('目录名、文件名和读取的内容')
+  await expect(dialog).toContainText('直接交给我')
+  await expect(dialog.getByLabel('写入与离线执行')).toHaveCount(0)
+  await full.check()
+  await expect(grant).toBeDisabled()
+  await page.keyboard.press('Escape')
+  await send.click()
+  await expect(full).not.toBeChecked()
+  await dialog.getByLabel(/我有权共享项目代码/).check()
+  await expect(grant).toBeDisabled()
+  await full.check()
+  await grant.click()
+  await expect(dialog).toHaveCount(0)
+  await expect(mode).toHaveValue('auto_review')
+  await expect(interact).not.toBeChecked()
+  await expect(page.locator('.project-path')).toHaveCount(0)
+  expect(requests).toEqual([
+    { op: 'pick_project' },
+    { op: 'pick_project', previousProjectId: 'first' },
+    { op: 'submit', assistantId: 'assistant', serviceId: 'v1', sessionId: null, prompt: '整理项目',
+      authorized: true, projectId: 'both', projectAuthorized: true, codexMode: 'full_access',
+      assistantInteraction: false, fullAccessConfirmed: true },
+  ])
   expect(await page.evaluate(() => localStorage.length + sessionStorage.length)).toBe(0)
 })
 
@@ -917,6 +982,7 @@ test('技术询问绑定任务树、会话、期限与审阅内容，答复仅�
       id, rootId: 'assistant', assistantId: 'assistant', initiatorId: null, parentId: null,
       sessionId: id, serviceId: 'v1', backend: 'responses', prompt: '处理 ' + id, status: 'running',
       result: null, createdAt: 0, updatedAt: 0,
+      codexMode: 'auto_review', assistantInteraction: true, autonomous: id === 'current',
     })
     return {
       id, taskId: id, treeId: id, rootId: 'assistant', sessionId: id,
@@ -953,9 +1019,10 @@ test('技术询问绑定任务树、会话、期限与审阅内容，答复仅�
     await expect(send).toHaveCount(0)
     await page.keyboard.press('Escape')
   }
-  snapshot.projectApprovals = [questions[2], questions[1]]
-  await expect(page.getByRole('button', { name: /技术询问/ })).toHaveCount(2)
-  await open.click()
+  snapshot.projectApprovals = [{ ...questions[2], action: 'Codex 询问' }, questions[1]]
+  await page.getByRole('button', { name: /Codex 询问/ }).click()
+  await expect(dialog).toContainText('答复 Codex 询问')
+  await expect(dialog.getByRole('button', { name: '仅批准这一次' })).toHaveCount(0)
   await expect(dialog.getByLabel('我的答复')).toHaveValue('')
   await dialog.getByLabel('我的答复').fill('只回答命名')
   await send.evaluate((button: HTMLButtonElement) => { button.click(); button.click() })
@@ -969,7 +1036,7 @@ test('项目范围快捷填入限于选择目录与离线命令，编辑后需�
   const requests: Command[] = []
   await connect(page, async (request) => {
     if (request.op === 'snapshot') return { ok: true, snapshot }
-    if (request.op === 'pick_project') return { ok: true, project: { id: 'repo', path: '/demo' } }
+    if (request.op === 'pick_project') return { ok: true, project: { id: 'repo', path: '/demo', paths: ['/demo'] } }
     requests.push(request)
     return { ok: true, id: null }
   })
@@ -986,7 +1053,7 @@ test('项目范围快捷填入限于选择目录与离线命令，编辑后需�
   const confirm = dialog.getByLabel(/我有权共享项目代码/)
   const grant = dialog.getByRole('button', { name: '授权并发送' })
   const fill = dialog.getByRole('button', { name: '填入项目内全部受支持操作' })
-  await expect(select).toHaveValue('manual')
+  await expect(select).toHaveValue('standard')
   await select.selectOption('delegated')
   await fill.click()
   await expect(grant).toBeDisabled()
@@ -1011,6 +1078,7 @@ test('项目范围快捷填入限于选择目录与离线命令，编辑后需�
   expect(requests).toEqual([{
     op: 'submit', assistantId: 'assistant', serviceId: 'v1', sessionId: null,
     authorized: true, projectId: 'repo', projectAuthorized: true, autonomous: true, prompt: '检查目录',
+    codexMode: 'auto_review', assistantInteraction: true,
     preapproval: {
       writePaths: ['.'], minutes: 10,
       commands: ['node_build', 'node_test', 'python_build', 'python_test', 'npm_build', 'npm_test', 'cargo_build', 'cargo_test'],
@@ -1019,6 +1087,6 @@ test('项目范围快捷填入限于选择目录与离线命令，编辑后需�
   await expect(dialog).toHaveCount(0)
   await expect(page.getByLabel('完全自主模式')).not.toBeChecked()
   await open()
-  await expect(select).toHaveValue('manual')
+  await expect(select).toHaveValue('standard')
   await expect(confirm).not.toBeChecked()
 })
