@@ -383,7 +383,7 @@ fn read_stream(response: impl std::io::Read) -> Result<String, TurnError> {
                 && event["part"].is_null()
                 && event["output"].is_null() =>
             {
-                ()
+                continue;
             }
             Some(
                 "response.created"
