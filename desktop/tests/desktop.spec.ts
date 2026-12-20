@@ -554,21 +554,22 @@ test('最小窗口滚动表单中的长模型列表限制高度，滚轮和首�
   await expect(options).toHaveCount(models.length)
   await expect(list).toBeInViewport({ ratio: 0.99 })
   expect(await list.evaluate((el) => el.clientHeight)).toBeLessThanOrEqual(300)
-  const position = () => search.evaluate((el) => {
-    const { x, y } = el.getBoundingClientRect()
-    return [Math.round(x), Math.round(y)]
-  })
-  const initialPosition = await position()
+  const origin = (await search.boundingBox())!
+  // The positioned popup rounds to the device pixel grid as the list height changes.
+  const expectAnchored = () => expect.poll(async () => {
+    const box = (await search.boundingBox())!
+    return Math.max(Math.abs(box.x - origin.x), Math.abs(box.y - origin.y))
+  }).toBeLessThanOrEqual(1)
   const scroll = await form.evaluate((el) => el.scrollTop)
   await search.fill('ST-79')
   await expect(options).toHaveText(['test-79'])
-  await expect.poll(position).toEqual(initialPosition)
+  await expectAnchored()
   await search.fill('不存在')
   await expect(p.getByText(/没有匹配的选项/)).toBeVisible()
-  await expect.poll(position).toEqual(initialPosition)
+  await expectAnchored()
   await p.getByRole('button', { name: '清空筛选' }).click()
   await expect(options).toHaveCount(models.length)
-  await expect.poll(position).toEqual(initialPosition)
+  await expectAnchored()
   await list.hover()
   await p.mouse.wheel(0, 600)
   await expect.poll(() => list.evaluate((el) => el.scrollTop)).toBeGreaterThan(0)
@@ -577,7 +578,7 @@ test('最小窗口滚动表单中的长模型列表限制高度，滚轮和首�
   await expect(options.last()).toBeInViewport({ ratio: 0.99 })
   await expect(options.last()).toHaveText(long)
   expect(await list.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
-  expect(await position()).toEqual(initialPosition)
+  await expectAnchored()
   expect(await form.evaluate((el) => el.scrollTop)).toBe(scroll)
   await search.press('Home')
   await expect(options.first()).toBeInViewport({ ratio: 0.99 })
