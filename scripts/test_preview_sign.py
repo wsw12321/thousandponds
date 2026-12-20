@@ -181,6 +181,18 @@ class Preview(unittest.TestCase):
                 verify = lambda: sign.verify(self.output, VERSION, self.source, receipts)
                 verify()
                 self.assertEqual(len(list(self.output.iterdir())), 14)
+                client = sign.load("preview_verify_local")
+                with patch.object(client.common, "keys", return_value=c.keys()):
+                    for platform in c.PLATFORMS:
+                        self.assertEqual(client.verify(self.output, platform, VERSION), self.source)
+                    local = self.output / c.local_name("local-linux", VERSION)
+                    old = local.read_bytes()
+                    try:
+                        local.write_bytes(old + b"changed")
+                        with self.assertRaises(ValueError):
+                            client.verify(self.output, "linux", VERSION)
+                    finally:
+                        local.write_bytes(old)
                 for p in self.output.iterdir():
                     data = p.read_bytes()
                     self.assertNotIn(secret.encode(), data)
