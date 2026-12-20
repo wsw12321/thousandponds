@@ -47,7 +47,12 @@ use windows_sys::{
 };
 
 const STORAGE: &str = "需要当前用户专属的本机数据目录，请检查文件权限和目录链接。";
-const PROJECT: &str = "请选择本人拥有、非共享可写的本机项目目录，不支持网络路径或目录链接。";
+const PROJECT: &str = "请选择本机固定磁盘上的普通项目目录，不支持网络路径或目录链接。";
+const ACCESS: &str = "无法核对项目目录的所有者和访问权限，请检查目录权限。";
+const OWNER: &str = "无法确认当前用户拥有此目录，请选择本人拥有的本机项目目录。";
+const SHARED: &str =
+    "此目录向其他用户授予了写入权限，可能继承自上级目录。请选择非共享可写的项目目录。";
+const SCOPE: &str = "无法确认项目与千潭阁私有数据目录彼此独立，请检查上级目录权限。";
 const FILE_SECURITY: &str = "无法核对项目文件的所有者、所属组或访问权限，已停止写入。";
 
 fn wide(value: &OsStr) -> Vec<u16> {
@@ -273,7 +278,7 @@ impl User {
         }
     }
 
-    fn allowed(&self, file: &File, private: bool) -> bool {
+    fn check_access(&self, file: &File, private: bool) -> Result<(), &'static str> {
         const WRITE: u32 = GENERIC_WRITE
             | GENERIC_ALL
             | FILE_WRITE_DATA
@@ -299,11 +304,11 @@ impl User {
                 &mut sd,
             ) != 0
             {
-                return false;
+                return Err(ACCESS);
             }
             let _buffer = LocalBuffer(sd);
             if owner.is_null() || acl.is_null() {
-                return false;
+                return Err(ACCESS);
             }
             // An elevated process may create files owned by Administrators.
             let mut member = 0;
@@ -312,21 +317,21 @@ impl User {
                     || CheckTokenMembership(null_mut(), owner, &mut member) == 0
                     || member == 0)
             {
-                return false;
+                return Err(OWNER);
             }
             // Reject unknown ACE formats and any excessive grant, even if a
             // separate deny entry could mask it. Also check inheritable grants.
             for i in 0..(*acl).AceCount {
                 let mut raw = null_mut();
                 if GetAce(acl, i.into(), &mut raw) == 0 {
-                    return false;
+                    return Err(ACCESS);
                 }
                 let header = &*raw.cast::<ACE_HEADER>();
                 match u32::from(header.AceType) {
                     ACCESS_DENIED_ACE_TYPE => continue,
                     ACCESS_ALLOWED_ACE_TYPE
                         if usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>() => {}
-                    _ => return false,
+                    _ => return Err(ACCESS),
                 }
                 let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
                 let sid = (&raw mut (*ace).SidStart).cast();
@@ -341,17 +346,21 @@ impl User {
                     .iter()
                     .any(|&kind| IsWellKnownSid(sid, kind) != 0)
                 {
-                    return false;
+                    return Err(SHARED);
                 }
             }
         }
-        true
+        Ok(())
     }
 }
 
 fn open_metadata(path: &Path) -> std::io::Result<File> {
+    open_attributes(path, READ_CONTROL)
+}
+
+fn open_attributes(path: &Path, extra_access: u32) -> std::io::Result<File> {
     File::options()
-        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .access_mode(FILE_READ_ATTRIBUTES | extra_access)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
 }
@@ -378,12 +387,15 @@ pub(crate) fn directory(dir: &Path) -> Result<(PathBuf, (u64, u64)), String> {
     let path = checked_path(dir)
         .filter(|p| p.parent().is_some())
         .ok_or(PROJECT)?;
-    let file = open_metadata(&path).map_err(|_| PROJECT)?;
+    let file = open_metadata(&path).map_err(|_| ACCESS)?;
     let info = inspect(&file, true).ok_or(PROJECT)?;
     let identity = file_identity(&info);
-    if identity.1 == 0 || !User::current()?.allowed(&file, false) {
+    if identity.1 == 0 {
         return Err(PROJECT.into());
     }
+    User::current()
+        .map_err(|_| ACCESS)?
+        .check_access(&file, false)?;
     Ok((path, identity))
 }
 
@@ -405,7 +417,7 @@ pub(crate) fn ensure_private(dir: &Path) -> Result<(), String> {
         return Err(STORAGE.into());
     }
     let dir = open_metadata(&path).map_err(|_| STORAGE)?;
-    if inspect(&dir, true).is_none() || !user.allowed(&dir, true) {
+    if inspect(&dir, true).is_none() || user.check_access(&dir, true).is_err() {
         return Err(STORAGE.into());
     }
     Ok(())
@@ -418,18 +430,21 @@ pub(crate) fn private_directory(dir: &Path) -> bool {
     checked_path(dir)
         .and_then(|path| open_metadata(&path).ok())
         .is_some_and(|file| {
-            inspect(&file, true).is_some() && User::current().is_ok_and(|u| u.allowed(&file, true))
+            inspect(&file, true).is_some()
+                && User::current().is_ok_and(|u| u.check_access(&file, true).is_ok())
         })
 }
 
 #[cfg(feature = "local-ipc")]
 pub(crate) fn private_file(file: &File) -> bool {
-    inspect(file, false).is_some() && User::current().is_ok_and(|u| u.allowed(file, true))
+    inspect(file, false).is_some()
+        && User::current().is_ok_and(|u| u.check_access(file, true).is_ok())
 }
 
 pub(crate) fn check_files(dir: &Path, lock: &File) -> Result<(), String> {
     let user = User::current()?;
-    let valid = |file: &File| inspect(file, false).is_some() && user.allowed(file, true);
+    let valid =
+        |file: &File| inspect(file, false).is_some() && user.check_access(file, true).is_ok();
     if !valid(lock) {
         return Err(STORAGE.into());
     }
@@ -454,23 +469,30 @@ pub(crate) fn check_project_scope(dir: &Path, identity: (u64, u64)) -> Result<()
 
 fn check_scope(dir: &Path, identity: (u64, u64), app: &Path) -> Result<(), String> {
     if !local_path(app) {
-        return Err(PROJECT.into());
+        return Err(SCOPE.into());
     }
     let id = |path: &Path| -> Result<(u64, u64), String> {
-        let file = open_metadata(path).map_err(|_| PROJECT)?;
-        let info = inspect(&file, true).ok_or(PROJECT)?;
-        Ok(file_identity(&info))
+        // Only compare identities here. A user can own the project and read
+        // ancestor attributes without permission to read an ancestor's DACL.
+        // directory() still requires READ_CONTROL on the selected root.
+        let file = open_attributes(path, 0).map_err(|_| SCOPE)?;
+        let info = inspect(&file, true).ok_or(SCOPE)?;
+        let id = file_identity(&info);
+        if id.1 == 0 {
+            return Err(SCOPE.into());
+        }
+        Ok(id)
     };
     for ancestor in app.ancestors() {
-        if ancestor.try_exists().map_err(|_| PROJECT)? && id(ancestor)? == identity {
-            return Err(PROJECT.into());
+        if ancestor.try_exists().map_err(|_| SCOPE)? && id(ancestor)? == identity {
+            return Err(SCOPE.into());
         }
     }
-    if app.try_exists().map_err(|_| PROJECT)? {
+    if app.try_exists().map_err(|_| SCOPE)? {
         let app_id = id(app)?;
         for ancestor in dir.ancestors() {
             if id(ancestor)? == app_id {
-                return Err(PROJECT.into());
+                return Err(SCOPE.into());
             }
         }
     }
