@@ -97,7 +97,7 @@ impl Permissions {
         Ok(())
     }
 
-    pub fn verify_features(&self, result: &Value) -> Result<()> {
+    pub fn verify_features(&self, result: &Value, native_input: bool) -> Result<()> {
         let features = result["data"].as_array().ok_or_else(incompatible)?;
         let matches = |key: &str, enabled: bool| {
             let mut values = features.iter().filter(|item| item["name"] == key);
@@ -110,6 +110,7 @@ impl Permissions {
         // Fail before a turn, without retrying as another preset.
         if !result["nextCursor"].is_null()
             || (self.mode == CodexMode::AutoReview && !matches("guardian_approval", true))
+            || !matches("default_mode_request_user_input", native_input)
             || ![
                 "shell_tool",
                 "request_permissions_tool",
@@ -179,8 +180,17 @@ mod tests {
                 .unwrap()
                 .push(json!({"name":name,"enabled":false}));
         }
-        p.verify_features(&features).unwrap();
+        assert!(p.verify_features(&features, true).is_err());
+        features["data"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"default_mode_request_user_input","enabled":true}));
+        p.verify_features(&features, true).unwrap();
+        assert!(p.verify_features(&features, false).is_err());
+        features["data"].as_array_mut().unwrap().last_mut().unwrap()["enabled"] = json!(false);
+        p.verify_features(&features, false).unwrap();
+        assert!(p.verify_features(&features, true).is_err());
         features["data"][0]["enabled"] = json!(false);
-        assert!(p.verify_features(&features).is_err());
+        assert!(p.verify_features(&features, false).is_err());
     }
 }

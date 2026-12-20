@@ -149,6 +149,26 @@ impl Projects {
             .map_err(|_| "预授权已撤销，但无法保存撤销记录。".to_owned())
     }
 
+    // A tool-free adviser only needs the type of access. Never include
+    // paths, commands or grant identifiers, or treat advice as permission.
+    pub(crate) fn guidance_scope(&self, tree: &str) -> Result<Value> {
+        let invalid = || TurnError::Failed(EXPIRED.into());
+        let mut registry = self.registry.lock().map_err(|_| invalid())?;
+        let grant = registry
+            .grants
+            .values_mut()
+            .find(|g| g.tree == tree)
+            .ok_or_else(invalid)?;
+        grant.expire_policy();
+        let scoped = grant.policy.as_ref().map(|p| &p.consent);
+        Ok(json!({
+            "rootCount":grant.roots.0.len(),
+            "directWrites":grant.direct_writes,
+            "scopedWriteReview":scoped.is_some_and(|p| !p.write_paths.is_empty()),
+            "scopedCommandReview":scoped.is_some_and(|p| !p.commands.is_empty()),
+        }))
+    }
+
     pub(super) fn permits_write(&self, tree: &str, path: &str) -> bool {
         files::supported_write_path(path)
             && self.registry.lock().is_ok_and(|registry| {

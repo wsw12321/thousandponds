@@ -169,6 +169,13 @@ fn exercise(source: &str, mode: &str, interaction: bool) {
             serde_json::from_str(advice["input"][0]["content"].as_str().unwrap()).unwrap();
         assert_eq!(payload["kind"], "question");
         assert_eq!(payload["request"]["detail"], QUESTION);
+        assert_eq!(
+            payload["projectAccess"],
+            json!({
+                "rootCount":2, "directWrites":mode != "manual",
+                "scopedWriteReview":false, "scopedCommandReview":false
+            })
+        );
         assert_eq!(payload["prompt"], task(&c.snapshot(), &id)["prompt"]);
         native::text(
             socket,

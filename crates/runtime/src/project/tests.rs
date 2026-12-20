@@ -171,12 +171,24 @@ fn no_mode_can_expand_a_scoped_or_revoked_grant() {
         assert_eq!(projects.paths(&db, &lease).unwrap().len(), 1);
         assert_eq!(projects.permits_write(&tree, "b.js"), direct);
         assert!(!projects.permits_write(&tree, ".env"));
+        assert_eq!(
+            projects.guidance_scope(&tree).unwrap(),
+            json!({
+                "rootCount":1, "directWrites":direct,
+                "scopedWriteReview":limited, "scopedCommandReview":false
+            })
+        );
         if limited {
             projects.revoke(&db, &tree).unwrap();
+            assert_eq!(
+                projects.guidance_scope(&tree).unwrap()["scopedWriteReview"],
+                false
+            );
             assert!(!projects.permits_write(&tree, "a.js"));
             assert!(!projects.permits_write(&tree, "b.js"));
         }
         projects.cancel(&db, &tree).unwrap();
+        assert!(projects.guidance_scope(&tree).is_err());
         assert!(projects.paths(&db, &lease).is_err());
         assert!(!projects.permits_write(&tree, "b.js"));
     }

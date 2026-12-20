@@ -269,7 +269,12 @@ impl Session {
                 )
                 .await
                 .map_err(|_| incompatible())?;
-            permissions.verify_features(&features)?;
+            // Only Responses supports the native owner input namespace. Both
+            // interaction settings retain the same owner channel and sandbox.
+            permissions.verify_features(
+                &features,
+                service.protocol == thousandponds_core::Protocol::Openai,
+            )?;
             #[cfg(test)]
             super::tests::assert_thread(job, &thread);
         }
