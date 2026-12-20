@@ -1,0 +1,70 @@
+#requires -Version 7.2
+# Run the same authorization entry as the native picker in a fresh user profile.
+[CmdletBinding()]
+param([switch] $ConfirmDisposable, [switch] $Child)
+
+$ErrorActionPreference = 'Stop'
+if ($Child) {
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent()
+    if ([Security.Principal.WindowsPrincipal]::new($me).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Expected a standard user'
+    }
+    Write-Output 'PASS standard user, no Administrators membership'
+    $docs = [Environment]::GetFolderPath('MyDocuments', 'Create')
+    $local = [Environment]::GetFolderPath('LocalApplicationData', 'Create')
+    $env:USERPROFILE = [Environment]::GetFolderPath('UserProfile')
+    $env:LOCALAPPDATA = $local
+    $env:TEMP = $env:TMP = [IO.Directory]::CreateDirectory((Join-Path $local 'Temp')).FullName
+    $env:PONDS_TEST_PROFILE = Join-Path $local 'com.water555.thousandponds/local-v1'
+    $env:PONDS_TEST_PROJECTS = Join-Path $docs 'Picker projects'
+    $env:PONDS_TEST_PARENT = Join-Path $PSScriptRoot 'limited'
+    $env:PONDS_TEST_FOREIGN = Join-Path $PSScriptRoot 'foreign'
+    if (Test-Path $env:PONDS_TEST_PROFILE) { throw 'Profile not empty' }
+    $null = New-Item -Type Directory $env:PONDS_TEST_PROJECTS
+    foreach ($base in $env:PONDS_TEST_PROJECTS, $env:PONDS_TEST_PARENT) {
+        foreach ($name in 'plain','git-project') {
+            $dir = New-Item -Type Directory (Join-Path $base $name)
+            $acl = Get-Acl -LiteralPath $dir.FullName
+            if (!$acl.GetOwner([Security.Principal.SecurityIdentifier]).Equals($me.User) -or
+                !$acl.Access.Where({ $_.IsInherited })) { throw 'Expected owned directory with inherited permissions' }
+        }
+        git init --quiet $dir.FullName
+        if ($LASTEXITCODE) { throw 'git init failed' }
+        Write-Output 'PASS plain and git owned by standard user, inherited ACL'
+    }
+    $shared = New-Item -Type Directory (Join-Path $env:PONDS_TEST_PROJECTS 'shared')
+    icacls $shared.FullName /grant '*S-1-5-32-545:(OI)(CI)(M)' | Out-Null
+    if ($LASTEXITCODE) { throw 'Failed to create shared fixture' }
+    $null = New-Item -Type Junction (Join-Path $env:PONDS_TEST_PROJECTS 'junction') -Target (Join-Path $env:PONDS_TEST_PROJECTS 'plain')
+    & "$PSScriptRoot/test.exe" windows_picker_authorization --ignored --exact --nocapture
+    exit $LASTEXITCODE
+}
+
+if (!$ConfirmDisposable -or !$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+    throw 'Only on a fresh, disposable GitHub-hosted Windows runner'
+}
+$tests = @(Get-ChildItem target/debug/deps/windows_projects-*.exe)
+if ($tests.Count -ne 1) { throw 'Expected exactly one test executable' }
+$name = 'Ponds' + [guid]::NewGuid().ToString('N').Substring(0,10)
+$work = New-Item -Type Directory (Join-Path $env:ProgramData $name)
+Copy-Item $tests[0].FullName "$work/test.exe"
+Copy-Item $PSCommandPath "$work/run.ps1"
+$null = New-Item -Type Directory "$work/foreign"
+$null = New-Item -Type Directory "$work/limited"
+$password = ConvertTo-SecureString ("a9!" + [guid]::NewGuid().ToString('N').ToUpperInvariant()) -AsPlainText -Force
+$user = New-LocalUser -Name $name -Password $password
+try {
+    Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $user
+    # The parent allows directory creation and attribute reads, but not reading
+    # its security descriptor. Children inherit full access for the test user.
+    icacls "$work/limited" /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*$($user.SID):(RD,AD,REA,X,RA,S)" | Out-Null
+    if ($LASTEXITCODE) { throw 'Failed to configure parent' }
+    icacls "$work/limited" /grant "*$($user.SID):(OI)(CI)(IO)F" | Out-Null
+    if ($LASTEXITCODE) { throw 'Failed to configure inheritance' }
+    $cred = [PSCredential]::new(".\$name", $password)
+    $p = Start-Process "$PSHOME/pwsh.exe" -Credential $cred -LoadUserProfile -Wait -PassThru -WorkingDirectory $work -ArgumentList '-NoProfile','-File',"$work/run.ps1",'-Child' -RedirectStandardOutput "$work/out" -RedirectStandardError "$work/err"
+    Get-Content "$work/out", "$work/err"
+    if ($p.ExitCode) { throw 'Standard user project selection failed' }
+} finally {
+    Remove-LocalUser -SID $user.SID
+}

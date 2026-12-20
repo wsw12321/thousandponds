@@ -1,0 +1,20 @@
+name: Windows standard user project selection
+on:
+  push:
+    branches: [hotfix/windows-project-selection]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUSTUP_TOOLCHAIN: '1.100.1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: cargo test --locked -p thousandponds-runtime --test windows_projects --no-run
+      - run: ./scripts/windows_projects.ps1 -ConfirmDisposable
