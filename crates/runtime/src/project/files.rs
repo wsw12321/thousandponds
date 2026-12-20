@@ -255,10 +255,27 @@ struct Held {
     _handle: File,
 }
 
+// These values stay in memory. A temporary file may inherit a different
+// group or access list even if it lives alongside the original.
+#[derive(PartialEq)]
+struct WriteAccess {
+    permissions: fs::Permissions,
+    security: os::Security,
+}
+
+impl WriteAccess {
+    fn check_stage(&self, staged: &File) -> io::Result<()> {
+        if os::security(staged)? != self.security {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Before {
     path: PathBuf,
     chain: Vec<Held>,
-    permissions: Option<fs::Permissions>,
+    permissions: Option<WriteAccess>,
     text: Option<String>,
 }
 
@@ -284,13 +301,19 @@ impl Before {
             {
                 use std::os::unix::fs::MetadataExt;
                 // SAFETY: geteuid takes no arguments and has no preconditions.
-                if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o200 == 0 {
+                if metadata.uid() != unsafe { libc::geteuid() }
+                    || metadata.mode() & 0o200 == 0
+                    || metadata.mode() & 0o7000 != 0
+                {
                     return Err(DENIED.into());
                 }
             }
             #[cfg(windows)]
             os::check_write_access(target).map_err(|_| DENIED)?;
-            Some(metadata.permissions())
+            Some(WriteAccess {
+                permissions: metadata.permissions(),
+                security: os::security(&target.file).map_err(|_| DENIED)?,
+            })
         } else {
             None
         };
@@ -852,11 +875,60 @@ mod os {
         Ok(names)
     }
 
+    pub(super) type Security = (u32, u32);
+
+    // An atomic replacement cannot preserve an extended ACL by copying
+    // the ordinary permission bits. Refuse both a protected target and an
+    // incompatible inherited ACL on the still-empty staging file.
+    pub(super) fn security(file: &File) -> io::Result<Security> {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: the file descriptor is borrowed, and zero size asks
+            // only for the attribute length. No data is copied.
+            let length = unsafe {
+                libc::fgetxattr(
+                    file.as_raw_fd(),
+                    c"system.posix_acl_access".as_ptr(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if length >= 0
+                || !matches!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ENODATA | libc::ENOTSUP)
+                )
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            unsafe extern "C" {
+                fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+                fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+            }
+            // SAFETY: a successful call allocates one ACL, released exactly
+            // once here. Darwin reports ENOENT for a file without an ACL.
+            let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
+            if !acl.is_null() {
+                // SAFETY: this is the ACL just returned by acl_get_fd.
+                unsafe { acl_free(acl) };
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            if io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        let metadata = file.metadata()?;
+        Ok((metadata.uid(), metadata.gid()))
+    }
+
     pub(super) fn replace(
         dir: &Node,
         name: &str,
         content: &str,
-        existing: Option<&fs::Permissions>,
+        existing: Option<&WriteAccess>,
         verify: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let parent = dir.file.as_raw_fd();
@@ -877,11 +949,17 @@ mod os {
         }
         // SAFETY: fd is newly opened and owned by this File.
         let mut staged = unsafe { File::from_raw_fd(fd) };
-        let result = staged.write_all(content.as_bytes()).and_then(|()| {
+        let result = (|| -> io::Result<()> {
+            if let Some(previous) = existing {
+                previous.check_stage(&staged)?;
+            }
+            staged.write_all(content.as_bytes())?;
             if let Some(previous) = existing {
                 use std::os::unix::fs::PermissionsExt;
                 // Never take staged permissions from an unverified replacement.
-                staged.set_permissions(fs::Permissions::from_mode(previous.mode() & 0o777))?;
+                staged.set_permissions(fs::Permissions::from_mode(
+                    previous.permissions.mode() & 0o777,
+                ))?;
             }
             verify()?;
             // SAFETY: paths and parent live throughout. linkat is an atomic
@@ -898,7 +976,7 @@ mod os {
             } else {
                 Err(io::Error::last_os_error())
             }
-        });
+        })();
         if existing.is_none() || result.is_err() {
             // SAFETY: clean up only the generated temporary entry.
             unsafe {
@@ -916,7 +994,15 @@ mod os {
     use windows_sys::Win32::Storage::FileSystem::*;
 
     pub(super) fn project(path: &Path) -> Result<PathBuf> {
+        use std::os::windows::fs::MetadataExt;
         let (path, id) = crate::windows_storage::directory(path)?;
+        let attrs = path
+            .symlink_metadata()
+            .map_err(|_| SCOPE)?
+            .file_attributes();
+        if attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0 {
+            return Err(SCOPE.into());
+        }
         crate::windows_storage::check_project_scope(&path, id)?;
         let canonical = path.canonicalize().map_err(|_| SCOPE)?;
         let (path, canonical_id) = crate::windows_storage::directory(&canonical)?;
@@ -935,6 +1021,13 @@ mod os {
             return Err(SCOPE.into());
         }
         Ok(path)
+    }
+
+    pub(super) type Security = String;
+
+    pub(super) fn security(file: &File) -> io::Result<Security> {
+        crate::windows_storage::file_security(file)
+            .map_err(|_| io::ErrorKind::PermissionDenied.into())
     }
 
     // The held handle denies deletion, so this probes the same file. Request
@@ -1016,7 +1109,7 @@ mod os {
         dir: &Node,
         name: &str,
         content: &str,
-        existing: Option<&fs::Permissions>,
+        existing: Option<&WriteAccess>,
         verify: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let report = |_stage: &str, _error: &io::Error| {
@@ -1030,6 +1123,9 @@ mod os {
         };
         let mut temp =
             tempfile::NamedTempFile::new_in(&dir.path).inspect_err(|e| report("create", e))?;
+        if let Some(previous) = existing {
+            previous.check_stage(temp.as_file())?;
+        }
         temp.write_all(content.as_bytes())
             .inspect_err(|e| report("stage", e))?;
         verify().inspect_err(|e| report("recheck", e))?;
@@ -1132,6 +1228,43 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_staged_file_cannot_redirect_group_permissions() {
+        let (_temp, path, root) = project();
+        let mut before = root.previous("src/main.js").unwrap();
+        let access = before.permissions.as_mut().unwrap();
+        let staged = File::create_new(path.join("staged")).unwrap();
+        access.check_stage(&staged).unwrap();
+        access.security.1 ^= 1;
+        assert!(access.check_stage(&staged).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_extended_acl_cannot_be_dropped_by_an_automatic_write() {
+        let (_temp, path, root) = project();
+        let name = "src/main.js";
+        let approved = root.previous(name).unwrap();
+        // The ACL mask creates a real extended ACL without another user ID
+        // (which may not exist inside a test runner's user namespace).
+        if !Path::new("/usr/bin/setfacl").is_file() {
+            eprintln!("setfacl unavailable, skipping the Linux ACL fixture");
+            return;
+        }
+        assert!(
+            std::process::Command::new("/usr/bin/setfacl")
+                .args(["-m", "m::---"])
+                .arg(path.join(name))
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(root.previous(name).is_err());
+        assert!(root.write(name, "unapproved", &approved).is_err());
+        assert_eq!(root.read(name).unwrap(), approved.text().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_permissions_only_change_invalidates_an_existing_write() {
         use std::os::unix::fs::PermissionsExt;
         let (_temp, path, root) = project();
@@ -1140,6 +1273,30 @@ mod tests {
         let before = root.previous(file).unwrap();
         fs::set_permissions(path.join(file), fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(root.write(file, "stale", &before).unwrap_err(), CHANGED);
+        assert_eq!(root.read(file).unwrap(), before.text().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_hidden_or_system_root_invalidates_selection_and_pending_writes() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_SYSTEM, SetFileAttributesW,
+        };
+        let (_temp, path, root) = project();
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let set = |attributes| {
+            // SAFETY: name is NUL-terminated and belongs to the test fixture.
+            assert_ne!(unsafe { SetFileAttributesW(name.as_ptr(), attributes) }, 0);
+        };
+        let file = "src/main.js";
+        let before = root.previous(file).unwrap();
+        for attribute in [FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM] {
+            set(attribute);
+            assert!(Root::open(&path).is_err());
+            assert!(root.write(file, "stale", &before).is_err());
+        }
+        set(FILE_ATTRIBUTE_NORMAL);
         assert_eq!(root.read(file).unwrap(), before.text().unwrap());
     }
 
