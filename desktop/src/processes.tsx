@@ -6,7 +6,7 @@ import { useApp, type View } from './state'
 const status = { ...states, starting: '启动中', waiting: '已分派' }
 const clock = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' })
 const preciseTime = (ms: number) => clock.format(ms) + '.' + String(ms % 1000).padStart(3, '0')
-export const retention = '保留运行中的进程和最近 64 条结束记录，退出应用后清空。'
+export const retention = '保留运行中的进程和最近 64 条结束记录，停止本机后台后清空。'
 
 // The log starts before spawn. Keep unconfirmed attempts in the global and task lists only.
 function started(p: CodexProcess) {

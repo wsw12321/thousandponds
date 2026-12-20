@@ -24,6 +24,7 @@ import { Select } from './select'
 import { useApp } from './state'
 import { Avatar, Jump, PageTitle } from './shared'
 import { Conversation } from './conversation'
+import { browser } from './transport'
 import { projectPaths } from './project'
 
 export function Workspace({ assistant: a, selected }: { assistant: Assistant; selected?: ID | null }) {
@@ -56,6 +57,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
   const secret = useRef<HTMLInputElement>(null)
   const draft = useRef<HTMLTextAreaElement>(null)
   const composing = useRef(false)
+  const cliText = !browser && snapshot.cliTextSupported
   const cli = backend !== 'responses'
   const provider = backend === 'claude' ? 'Anthropic' : 'OpenAI'
   const tasks = session ? snapshot.tasks.filter((t) => t.assistantId === a.id && t.sessionId === session) : []
@@ -239,8 +241,10 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                     : service
                       ? project
                         ? '发送前请核对全部目录、写入权限和模型服务。'
-                        : '若需读写本机文件，请点「选择项目」并授权一个或多个文件夹，无需 Git 仓库。'
-                      : snapshot.cliTextSupported
+                        : browser
+                          ? '请在执行端的终端输入 project 和目录绝对路径，再点「选择项目」。发送前请核对并授权。'
+                          : '若需读写本机文件，请点「选择项目」并授权一个或多个文件夹，无需 Git 仓库。'
+                      : cliText
                         ? '配置模型服务，或在下方选择单次文本任务。'
                         : '配置模型服务后可发送任务，也可为本次任务选择项目。'}
                 </p>
@@ -284,12 +288,13 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
               <div className="autonomous-mode">
                 <Select
                   label="Codex 审批模式"
-                  title="自动审核和手动审批使用工作区写入沙箱。Full Access 需先选择项目并单独确认。"
+                  title={browser ? '网页仅提供自动审核和手动审批，均使用工作区写入沙箱。'
+                    : '自动审核和手动审批使用工作区写入沙箱。Full Access 需先选择项目并单独确认。'}
                   disabled={busy} value={codexMode}
                   onChange={(value) => setMode(value as CodexMode)}
-                  options={Object.entries(codexModes).map(([value, label]) => ({
-                    value, label, disabled: value === 'full_access' && !project,
-                  }))}
+                  options={Object.entries(codexModes)
+                    .filter(([value]) => !browser || value !== 'full_access')
+                    .map(([value, label]) => ({ value, label, disabled: value === 'full_access' && !project }))}
                 />
                 <label className="check">
                   <input
@@ -358,13 +363,15 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                 <FolderOpen size={15} />
                 {project.paths.length > 1 && <strong>{project.paths.length} 个目录</strong>}
                 <bdi className="grow" tabIndex={0}>{projectPaths(project)}</bdi>
-                <button
-                  className="text project-pick" disabled={busy || project.paths.length >= 16}
-                  title="向本次项目添加其他目录，最多 16 个，不能重复或相互包含"
-                  onClick={() => void pickProject(selectProject, project.id)}
-                >
-                  <Plus size={15} />添加目录
-                </button>
+                {!browser && (
+                  <button
+                    className="text project-pick" disabled={busy || project.paths.length >= 16}
+                    title="向本次项目添加其他目录，最多 16 个，不能重复或相互包含"
+                    onClick={() => void pickProject(selectProject, project.id)}
+                  >
+                    <Plus size={15} />添加目录
+                  </button>
+                )}
                 <button
                   className="icon" aria-label="移除项目" title="清空全部目录，改为无项目聊天"
                   disabled={busy} onClick={() => selectProject(null)}
@@ -401,7 +408,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                 value={backend} disabled={busy} onChange={(value) => switchBackend(value as Task['backend'])}
                 options={[
                   { value: 'responses', label: agentEngine(snapshot.codexSource) },
-                  ...(snapshot.cliTextSupported ? Object.entries(clients).map(([value, client]) => ({
+                  ...(cliText ? Object.entries(clients).map(([value, client]) => ({
                     value, group: '单次文本工具',
                     label: (value === 'codex' ? codexNames[snapshot.codexSource] : client.name) + ' · 单次文本',
                   })) : []),
@@ -422,10 +429,11 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                   <span className="cut">{service?.model ?? '配置服务'}</span>
                 </button>
               )}
-              {!cli && !old && service?.configured && (
+              {!cli && !old && service?.configured && !(browser && project) && (
                 <button
                   className="text project-pick" disabled={busy}
-                  title={project ? '重新选择全部目录' : '选择一个或多个本机文件夹，发送前确认授权。未选择时只聊天。'}
+                  title={browser ? '仅使用本机执行端预选的目录，选择一次后失效。未选择时只聊天。'
+                    : project ? '重新选择全部目录' : '选择一个或多个本机文件夹，发送前确认授权。未选择时只聊天。'}
                   onClick={() => void pickProject(selectProject)}
                 >
                   <FolderOpen size={15} />
@@ -445,7 +453,9 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
               : old ? '历史会话仅供查看，当前设置只影响后续任务。'
               : <>
                 {service?.configured && (
-                  <span>{project ? '仅新任务使用此项目，发送前需授权' : '未授权项目。查看目录前请点「选择项目」并授权新任务。'}</span>
+                  <span>{project ? '仅新任务使用此项目，发送前需授权' : browser
+                    ? '未授权项目。请在执行端输入 project 加目录绝对路径。'
+                    : '未授权项目。查看目录前请点「选择项目」并授权新任务。'}</span>
                 )}
                 {service && <span>{recursive
                   ? '递归委派可能多次计费'

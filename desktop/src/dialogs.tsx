@@ -11,6 +11,7 @@ import { CodexProcesses } from './processes'
 import { Interactive } from './interactive'
 import { GrantDetails, ProjectGrant, ReviewProject } from './project'
 import { UpdateSettings } from './updates'
+import { browser } from './transport'
 import { CredentialSettings } from './credentials'
 
 function Submit({ label, disabled, danger }: { label: string; disabled?: boolean; danger?: boolean }) {
@@ -320,8 +321,8 @@ function Settings() {
             />
           </label>
           <small>
-            助手模型服务在启动进程时选用此来源。{snapshot.cliTextSupported && 'Codex 单次文本任务在提交时固定来源。'}
-            校验失败时停止，授权和计费方式不变。交互式 CLI 仍需本机安装。
+            助手模型服务在启动进程时选用此来源。{!browser && snapshot.cliTextSupported && 'Codex 单次文本任务在提交时固定来源。'}
+            校验失败时停止，授权和计费方式不变。{!browser && '交互式 CLI 仍需本机安装。'}
           </small>
           <label className="check">
             <input
@@ -335,32 +336,48 @@ function Settings() {
           <button className="rail-action" aria-label="供应商设置" onClick={() => go({ name: 'providers' })}>
             <Server size={16} />
             供应商设置
-            <small className="cut">{provider ? provider.name + ' · ' + provider.defaultModel : '添加供应商'}</small>
+            <small className="cut">{provider ? provider.name + ' · ' + provider.defaultModel : browser ? '本机配置说明' : '添加供应商'}</small>
             <ChevronRight size={16} />
           </button>
         </section>
-        <div className="runtime-settings">
-          <h3>运行设置</h3>
-          <dl>
-            <dt>本机后台</dt>
-            <dd>{offline ? '连接已断开' : snapshot.workerRunning ? '运行中' : '已停止'}</dd>
-            <dt>系统凭证库</dt>
-            <dd><CredentialSettings /></dd>
-            <dt>登录时启动</dt>
-            <dd>{snapshot.autostart === null ? '状态不可用' : snapshot.autostart ? '已开启' : '已关闭'}</dd>
-          </dl>
-          <p>关闭窗口后，后台会继续运行。可从托盘或再次打开应用恢复窗口。退出应用、关机或休眠会暂停待命。</p>
-          {snapshot.autostart !== null && (
-            <button
-              className="outline"
-              disabled={busy}
-              onClick={() => void write({ op: 'set_autostart', enabled: !snapshot.autostart }, '启动设置已更新')}
-            >
-              {snapshot.autostart ? '关闭' : '开启'}登录时启动
-            </button>
-          )}
-          <UpdateSettings updater={updater} blocked={busy} />
-        </div>
+        {browser ? (
+          <div className="runtime-settings">
+            <h3>本机执行端</h3>
+            <dl>
+              <dt>状态</dt>
+              <dd>{offline ? '连接已断开' : snapshot.workerRunning ? '运行中' : '已停止'}</dd>
+              <dt>系统凭证库</dt>
+              <dd>{snapshot.keychainSupported ? '使用时验证访问权限' : '未检测到凭证库工具'}</dd>
+            </dl>
+            <p>使用已保存的密钥需要本机系统凭证库。Linux 需安装 libsecret-tools，执行端所在的用户会话需连接并解锁 Secret Service。</p>
+            <p>在执行端的终端输入 <code>project 目录绝对路径</code> 预选项目。多个目录可在启动时重复指定 <code>--project</code>。每次发送前均需确认授权，网页不支持 Full Access。</p>
+            <p>交互式 CLI、单次 CLI 文本、登录启动和软件更新仅在原桌面版提供。请先停止执行端再启动原桌面版。</p>
+            <p>关闭网页或退出会话不会停止任务。在执行端或网页服务的终端输入 <code>quit</code> 或按 Ctrl+C 可停止对应进程。</p>
+          </div>
+        ) : (
+          <div className="runtime-settings">
+            <h3>运行设置</h3>
+            <dl>
+              <dt>本机后台</dt>
+              <dd>{offline ? '连接已断开' : snapshot.workerRunning ? '运行中' : '已停止'}</dd>
+              <dt>系统凭证库</dt>
+              <dd><CredentialSettings /></dd>
+              <dt>登录时启动</dt>
+              <dd>{snapshot.autostart === null ? '状态不可用' : snapshot.autostart ? '已开启' : '已关闭'}</dd>
+            </dl>
+            <p>关闭窗口后，后台会继续运行。可从托盘或再次打开应用恢复窗口。退出应用、关机或休眠会暂停待命。</p>
+            {snapshot.autostart !== null && (
+              <button
+                className="outline"
+                disabled={busy}
+                onClick={() => void write({ op: 'set_autostart', enabled: !snapshot.autostart }, '启动设置已更新')}
+              >
+                {snapshot.autostart ? '关闭' : '开启'}登录时启动
+              </button>
+            )}
+            <UpdateSettings updater={updater} blocked={busy} />
+          </div>
+        )}
       </div>
     </>
   )

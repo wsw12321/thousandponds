@@ -1,15 +1,11 @@
-import { invoke } from '@tauri-apps/api/core'
+import { dispatch } from './transport'
 import { ExternalLink, LockKeyhole } from 'lucide-react'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { codexNames, protocols, type ConnectRequest, type Reply } from './ipc'
+import { codexNames, protocols } from './ipc'
 import { Select } from './select'
 import { useApp } from './state'
 
 const origin = 'https://ai.water555.com'
-
-function dispatch(request: ConnectRequest) {
-  return invoke<Reply>('dispatch', { request })
-}
 
 function cancel(connectionId: string) {
   // On transport loss the native deadline still releases the listener and any pending key.

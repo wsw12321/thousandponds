@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { dispatch } from './transport'
 import { Download, RefreshCw } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { CredentialRequest, CredentialStatus, Reply } from './ipc'
@@ -35,7 +35,7 @@ let active: { op: Operation; result: Promise<Result> } | null = null
 
 async function request(op: Operation): Promise<Result> {
   try {
-    const reply = await invoke<Reply>('dispatch', { request: { op } })
+    const reply = await dispatch({ op })
     if (!reply.ok || 'credentials' in reply) return reply
   } catch {
     // A failed transport can leave the native action running. Don't echo details.

@@ -1,12 +1,12 @@
-import { invoke } from '@tauri-apps/api/core'
+import { dispatch as send } from './transport'
 import { ArrowUpRight, Download, RefreshCw } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Reply, UpdateRequest, UpdateStatus } from './ipc'
+import type { UpdateRequest, UpdateStatus } from './ipc'
 
 type Action = Exclude<UpdateRequest, { op: 'update_status' }>
 
 async function dispatch(request: UpdateRequest) {
-  const reply = await invoke<Reply>('dispatch', { request })
+  const reply = await send(request)
   if (reply.ok && !('update' in reply)) throw Error()
   return reply
 }

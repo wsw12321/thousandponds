@@ -109,6 +109,7 @@ ul, ol { list-style: none }
 .fold { position: absolute; left: 1px; width: 19px; height: 29px; color: #496c63 }
 .fold[aria-expanded=true] svg { transform: rotate(90deg) }
 .settings { margin: 14px 0; gap: 7px; white-space: nowrap; padding: 0 8px }
+.sidebar .sign-out { margin-top: -10px }
 .settings small { display: flex; align-items: center; gap: 6px }
 .settings i { display: block; width: 7px; height: 7px; border-radius: 50%; background: #9d735a; margin-left: 3px }
 .settings i.online { background: #27876b; box-shadow: 0 0 0 4px #d8eae1 }
@@ -501,7 +502,8 @@ dialog[aria-labelledby=settings-title] { width: min(900px,94vw); gap: 20px }
   .preferences { border-right: 0; padding-right: 0 }
 }
 .providers .back-settings { margin: 0 0 12px -4px }
-.providers .warning { margin-bottom: 18px }
+.providers .warning, .providers > .box { margin-bottom: 18px }
+.providers > .box code { display: inline-block }
 .providers .empty { background: var(--wash); border-radius: var(--panel-radius) }
 .provider-list {
   display: grid; grid-template-columns: repeat(auto-fill, minmax(min(390px,100%), 1fr)); gap: 16px

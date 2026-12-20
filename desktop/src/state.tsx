@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { browser, dispatch } from './transport'
 import { useUpdates } from './updates'
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import {
@@ -8,7 +8,6 @@ import {
   type Cli,
   type Project,
   type ProjectApproval,
-  type Reply,
   type Snapshot,
   type Write,
 } from './ipc'
@@ -43,7 +42,7 @@ export type Modal =
       then?: () => void
     }
 
-// Only these two UI preferences are persisted in the WebView.
+// UI preferences belong to this browser origin or WebView.
 type Preferences = { ctrlToSend: boolean; defaultDelegation: boolean }
 const preferenceKey = 'thousandponds.preferences.v1'
 function loadPreferences(): Preferences {
@@ -66,15 +65,15 @@ function initialView(): View {
   return { name: 'home' }
 }
 
-function usePonds(data: Snapshot | null) {
+export function usePonds() {
   const [view, navigate] = useState<View>(initialView)
   const [modal, setModal] = useState<Modal | null>(null)
-  const updater = useUpdates(modal?.name === 'settings')
+  const updater = useUpdates(!browser && modal?.name === 'settings')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
   const [offline, setOffline] = useState('')
-  const [snapshot, setSnapshot] = useState(data)
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
   const [preferences, setPreferences] = useState(loadPreferences)
   const pollingMs = snapshot?.codexProcesses.some((p) => p.endedAt === null) || snapshot?.tasks.some((task) =>
     task.status === 'queued' || task.status === 'running' || task.status === 'waiting',
@@ -95,7 +94,7 @@ function usePonds(data: Snapshot | null) {
 
   const refresh = useCallback(() => {
     if (polling.current) return polling.current
-    polling.current = invoke<Reply>('dispatch', { request: { op: 'snapshot' } })
+    polling.current = dispatch({ op: 'snapshot' })
       .then((reply) => {
         if (!reply.ok) setOffline(reply.error)
         else if ('snapshot' in reply) {
@@ -103,7 +102,9 @@ function usePonds(data: Snapshot | null) {
           setOffline('')
         } else setOffline('后台没有返回水域数据。')
       })
-      .catch(() => setOffline('无法连接本机后台，请从千潭阁桌面应用打开。'))
+      .catch(() => setOffline(browser
+        ? '无法连接本机后台。请确认网页服务和执行端正在运行，页面会自动重连。'
+        : '无法连接本机后台，请从千潭阁桌面应用打开。'))
       .finally(() => {
         polling.current = null
       })
@@ -155,8 +156,8 @@ function usePonds(data: Snapshot | null) {
     setBusy(true)
     setError('')
     try {
-      const request = { op: 'pick_project', ...(previousProjectId && { previousProjectId }) }
-      const reply = await invoke<Reply>('dispatch', { request })
+      const request = { op: 'pick_project', ...(previousProjectId && { previousProjectId }) } as const
+      const reply = await dispatch(request)
       if (!reply.ok) setError(reply.error)
       else if (!('project' in reply)) throw Error()
       else if (reply.project !== null) {
@@ -182,7 +183,7 @@ function usePonds(data: Snapshot | null) {
     try {
       // Drain the previous read before the mutation, and never retry a write on transport failure.
       if (polling.current) await polling.current
-      const reply = await invoke<Reply>('dispatch', { request })
+      const reply = await dispatch(request)
       if (!reply.ok) {
         setError(reply.error)
         return
@@ -244,6 +245,3 @@ function usePonds(data: Snapshot | null) {
 type Context = ReturnType<typeof usePonds> & { snapshot: Snapshot }
 export const AppState = createContext<Context | null>(null)
 export const useApp = () => useContext(AppState)!
-export function useDesktop() {
-  return usePonds(null)
-}
