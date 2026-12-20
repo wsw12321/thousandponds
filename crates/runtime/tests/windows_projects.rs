@@ -1,8 +1,11 @@
 //! Only run with scripts/windows_projects.ps1 on a disposable Windows runner.
 #![cfg(windows)]
 
-use std::{env, path::PathBuf};
+use std::{env, fs::File, io::ErrorKind, os::windows::fs::OpenOptionsExt, path::PathBuf, slice};
 use thousandponds_runtime::app::{Autostart, Desktop};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, READ_CONTROL,
+};
 
 struct NoLogin;
 impl Autostart for NoLogin {
@@ -18,11 +21,6 @@ impl Autostart for NoLogin {
 #[ignore = "requires a disposable standard-user profile"]
 fn windows_picker_authorization() {
     let folder = |key| PathBuf::from(env::var_os(key).unwrap());
-    use std::{fs::File, io::ErrorKind, os::windows::fs::OpenOptionsExt};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        READ_CONTROL,
-    };
     let projects = folder("PONDS_TEST_PROJECTS");
     let limited = folder("PONDS_TEST_PARENT");
     let open = |access| {
@@ -59,8 +57,8 @@ fn windows_picker_authorization() {
                 println!("FAIL {label} / {name} / {:?}", other.err());
             }
         };
-        check("plain", app.select_projects(&[plain.clone()]), 1);
-        check("git", app.select_projects(&[git.clone()]), 1);
+        check("plain", app.select_projects(slice::from_ref(&plain)), 1);
+        check("git", app.select_projects(slice::from_ref(&git)), 1);
         check("canonical", app.select_projects(&[canonical]), 1);
         check(
             "multi",
@@ -74,18 +72,19 @@ fn windows_picker_authorization() {
             2,
         );
     }
-    for name in ["shared", "junction", "foreign"] {
-        let invalid = if name == "foreign" {
-            folder("PONDS_TEST_FOREIGN")
-        } else {
-            projects.join(name)
-        };
+    for (name, invalid, reason) in [
+        ("shared", projects.join("shared"), "写入权限"),
+        ("inherited write", projects.join("shared/child"), "写入权限"),
+        ("junction", projects.join("junction"), "目录链接"),
+        ("foreign", folder("PONDS_TEST_FOREIGN"), "本人拥有"),
+        ("unreadable ACL", folder("PONDS_TEST_PARENT"), "访问权限"),
+    ] {
         assert!(invalid.is_dir());
-        assert!(
-            app.select_projects(&[projects.join("plain"), invalid])
-                .is_err(),
-            "{name}"
-        );
+        let error = app
+            .select_projects(&[projects.join("plain"), invalid])
+            .unwrap_err();
+        assert!(error.contains(reason), "{name}");
+        assert!(!error.contains(['\\', '/']) && !error.contains("S-1-"));
         println!("PASS rejected {name}");
     }
     app.shutdown();

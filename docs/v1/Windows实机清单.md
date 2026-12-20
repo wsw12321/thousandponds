@@ -37,6 +37,8 @@ Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256
 
 编译器、解释器和项目依赖不随包安装。按项目需要使用系统级安装。Python 检查 `%ProgramFiles%\Python314`、`Python313` 或 `Python312` 下的 `python.exe`，Node.js 检查 `%ProgramFiles%\nodejs\node.exe`。仅在用户目录中安装或调整 PATH 不生效。
 
+先在当前用户的「文档」下新建普通文件夹和 Git 仓库。用「选择项目」分别选取，再用「添加目录」核对两个目录的路径和顺序。选择目录无需发送任务。若提示共享可写，请在文件夹「属性 → 安全 → 高级」查看是否有其他用户或组获得了写入权限，包括继承的权限。可改选本人拥有、未共享写入的本机目录，无需提升权限或更改系统目录的权限。
+
 1. 用空白测试用户建立临时 Git 仓库，创建 `main.js`，写入 `module.exports = 17;`。另创建 `test_value.py`，内容如下。仅使用获准共享的合成内容及测试供应商。
 
    ```python
