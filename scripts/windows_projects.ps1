@@ -16,18 +16,27 @@ if ($Child) {
         throw 'Expected a standard user'
     }
     Write-Output 'PASS standard user, no Administrators membership'
+    # Start-Process -Credential can inherit the runner's environment even
+    # when Windows has loaded the new profile. Resolve the actual token's profile.
+    $profiles = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+    $profileDir = Get-ItemPropertyValue "$profiles\$($me.User.Value)" ProfileImagePath
+    if ((Split-Path $profileDir -Leaf) -ne (Split-Path $PSScriptRoot -Leaf)) { throw 'Unexpected user profile' }
+    $env:USERPROFILE = $env:HOME = $profileDir
+    $env:APPDATA = Join-Path $profileDir 'AppData/Roaming'
+    $env:LOCALAPPDATA = Join-Path $profileDir 'AppData/Local'
+    $env:TEMP = $env:TMP = [IO.Directory]::CreateDirectory((Join-Path $env:LOCALAPPDATA 'Temp')).FullName
     $docs = [Environment]::GetFolderPath('MyDocuments', 'Create')
-    $local = [Environment]::GetFolderPath('LocalApplicationData', 'Create')
-    $env:USERPROFILE = [Environment]::GetFolderPath('UserProfile')
-    $env:LOCALAPPDATA = $local
-    $env:TEMP = $env:TMP = [IO.Directory]::CreateDirectory((Join-Path $local 'Temp')).FullName
-    $env:PONDS_TEST_PROFILE = Join-Path $local 'com.water555.thousandponds/local-v1'
+    if ($docs -ne (Join-Path $profileDir 'Documents') -or
+        [Environment]::GetFolderPath('LocalApplicationData') -ne $env:LOCALAPPDATA) { throw 'Unexpected known folders' }
+    $env:PONDS_TEST_PROFILE = Join-Path $env:LOCALAPPDATA 'com.water555.thousandponds/local-v1'
     $env:PONDS_TEST_PROJECTS = Join-Path $docs 'Picker projects'
     $env:PONDS_TEST_PARENT = Join-Path $PSScriptRoot 'limited'
     $env:PONDS_TEST_FOREIGN = Join-Path $PSScriptRoot 'foreign'
     if (Test-Path $env:PONDS_TEST_PROFILE) { throw 'Profile not empty' }
     $null = New-Item -Type Directory $env:PONDS_TEST_PROJECTS
-    if (Get-Acl -LiteralPath $env:PONDS_TEST_PARENT -ErrorAction SilentlyContinue) { throw 'Expected limited parent ACL' }
+    $readable = $true
+    try { $null = Get-Acl -LiteralPath $env:PONDS_TEST_PARENT } catch [UnauthorizedAccessException] { $readable = $false }
+    if ($readable) { throw 'Expected limited parent ACL' }
     foreach ($base in $env:PONDS_TEST_PROJECTS, $env:PONDS_TEST_PARENT) {
         foreach ($name in 'plain','git-project') {
             $dir = New-Item -Type Directory (Join-Path $base $name)
