@@ -47,13 +47,15 @@ if ($Child) {
     exit $LASTEXITCODE
 }
 
-$tests = @(Get-ChildItem target/debug/deps/windows_projects-*.exe)
+$tests = @(cargo test --locked -p thousandponds-runtime --test windows_projects --no-run --message-format=json |
+    ConvertFrom-Json | Where-Object { $_.target.name -eq 'windows_projects' -and $_.executable })
+if ($LASTEXITCODE) { throw 'Cannot build Windows selection test' }
 if ($tests.Count -ne 1) { throw 'Expected exactly one test executable' }
 $name = 'Ponds' + [guid]::NewGuid().ToString('N').Substring(0,10)
 $work = New-Item -Type Directory (Join-Path "$env:SystemDrive\" $name)
 icacls $work.FullName /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
 if ($LASTEXITCODE) { throw 'Failed to configure fixture root' }
-Copy-Item $tests[0].FullName "$work/test.exe"
+Copy-Item $tests[0].executable "$work/test.exe"
 Copy-Item $PSCommandPath "$work/run.ps1"
 $null = New-Item -Type Directory "$work/foreign"
 $null = New-Item -Type Directory "$work/limited"
