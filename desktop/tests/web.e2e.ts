@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -108,12 +108,13 @@ async function create(page: Page) {
 }
 
 const snapshot = { op: 'snapshot' }
-test('无桌面启动、会话边界、单写者、断开重连与退出', async ({ page, services: { run, profile } }) => {
+test('无桌面启动、会话边界、单写者、断开重连与退出', async ({ page, services: { run, profile, root } }) => {
   const server = run(web, '--data-dir', profile)
   const url = await server.link()
   const command = await login(page, url)
   expect((await command(snapshot)).status()).toBe(503)
   const worker = run(executor, '--data-dir', profile)
+  if (!windows) worker.input.end() // No interactive terminal. Stop via SIGTERM below.
   await create(page)
   await expect(button(page, '交互式 CLI')).toHaveCount(0)
   await expect(page.getByLabel('API Key')).toHaveCount(0)
@@ -158,8 +159,13 @@ test('无桌面启动、会话边界、单写者、断开重连与退出', async
   await page.unroute('**/api/v1/commands')
   await worker.stop(!windows)
   await expect(page.getByRole('alert')).toContainText('当前显示上次读取的记录')
-  const restarted = run(executor, '--data-dir', profile)
+  mkdirSync(join(root, 'native-project'))
+  const folder = realpathSync.native(join(root, 'native-project'))
+  const restarted = run(executor, '--data-dir', profile, '--project', folder)
   await expect(page.getByRole('alert')).toHaveCount(0)
+  const pick = { op: 'pick_project' }
+  expect((await (await command(pick)).json()).project.paths).toEqual([folder])
+  expect((await (await command(pick)).json()).ok).toBe(false)
   await expect(button(page, '网页助手')).toBeVisible()
   await button(page, '退出网页会话').click()
   await expect(page.getByRole('status')).toContainText('已退出网页会话')
@@ -170,7 +176,7 @@ test('无桌面启动、会话边界、单写者、断开重连与退出', async
   await server.stop()
   const next = run(web, '--data-dir', profile, '--port', url.port)
   await next.link()
-  await page.reload()
+  // The existing page must discard the stale session on its next poll.
   await expect(page.getByRole('status')).toContainText('网页会话已失效')
   await restarted.stop()
   await next.stop()
@@ -182,6 +188,11 @@ test('离线模型任务和项目逐项审批，正式执行端重新读取历�
   const offline = run(fixture, profile)
   const server = run(web, '--data-dir', data)
   const command = await login(page, await server.link())
+  await button(page, '全局设置').click()
+  await button(page, '供应商设置').click()
+  await expect(page.getByText(/--add-provider/)).toBeVisible()
+  await expect(button(page, '添加供应商')).toHaveCount(0)
+  await expect(page.locator('input[type=password]')).toHaveCount(0)
   await create(page)
   const { snapshot: view } = await (await command(snapshot)).json()
   const owner = view.assistants[0]

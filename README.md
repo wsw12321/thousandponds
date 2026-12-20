@@ -2,7 +2,25 @@
 
 面向个人用户的多助手管理产品。用户可以建立多个助手水系，由源泉持续待命并调度下级助手。助手默认由[内置 Codex 0.178.0](docs/v1/内置Codex助手.md) 驱动，兼容 OpenAI Responses、OpenAI Chat Completions 和 Claude Messages，可连续调用工具、并行分派任务并汇总结果。
 
-## 运行本地桌面版
+## 在浏览器使用千潭阁
+
+本地版由两个可独立启停的程序组成。**执行端**负责助手、任务、项目授权和本机数据，无需桌面会话或 WebView。**网页服务**将同一套 React 界面提供给本机浏览器。两个进程都只监听 `127.0.0.1`。Linux 上使用供应商密钥仍需解锁用户会话的 Secret Service。
+
+从仓库根目录构建，需 Node.js 24、Python 3.11+、Rust 和本机 C/C++ 编译工具。Windows 将 `python3` 换成 `python`。
+
+```sh
+npm ci --prefix desktop --ignore-scripts --no-audit --no-fund
+python3 -IB scripts/package_local.py
+```
+
+1. 从原桌面版的托盘选择「退出并停止待命」。在一个终端运行 `./target/local/thousandponds-executor`。
+2. 在另一终端运行 `./target/local/thousandponds-web`，在本机浏览器打开终端显示的一次性链接。链接失效时，在网页服务终端输入 `open` 并回车。
+3. 已有用户使用原来的本机数据目录。首次配置可用执行端的 `--add-provider`。需要项目时，在执行端终端输入 `project /项目的绝对路径`，再在网页点击「选择项目」并核对授权。
+4. 退出网页会话后任务继续运行。在对应终端输入 `quit` 并回车或按 Ctrl+C 停止该进程。
+
+Windows 运行同名 `.exe`。构建目录已存在时，用 `--output` 指定新目录。此包独立于原签名安装包，保留原版安装、升级和本机维护入口。[详细用法、权限与验收](docs/v1/本地执行端与网页服务.md)
+
+## 原桌面版与安装升级
 
 当前是开发版。[Windows x64 构建与实机清单](docs/v1/Windows实机清单.md)列出未签名 NSIS 安装包的生成方式、系统要求、支持的原版 CLI 和实测范围。Linux 桌面入口和离线协议见[实测记录与截图](docs/v1/验收记录.md)。macOS 系统钥匙串、签名安装、真实模型服务及 24 小时连续待命仍待实机验收。
 

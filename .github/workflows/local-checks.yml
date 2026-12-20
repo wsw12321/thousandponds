@@ -1,0 +1,63 @@
+name: Local executor and browser
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/local-checks.yml
+      - Cargo.*
+      - crates/**
+      - desktop/**
+      - scripts/package_local.py
+      - scripts/prepare_codex.py
+      - scripts/codex.json
+
+permissions:
+  contents: read
+
+concurrency:
+  group: local-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    if: github.repository == 'wsw12321/thousandponds' && github.event.repository.private == false
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.13.17'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - working-directory: desktop
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Build and smoke-test both release binaries with the verified Codex distribution
+        run: python -IB scripts/package_local.py
+      - name: Build the offline task fixture separately
+        run: cargo build --locked -p thousandponds-local --example web_fixture
+      - name: Open the packaged application in Chrome
+        working-directory: desktop
+        shell: pwsh
+        env:
+          PONDS_WEB_BIN: ${{ github.workspace }}/target/local/thousandponds-web${{ runner.os == 'Windows' && '.exe' || '' }}
+          PONDS_EXECUTOR_BIN: ${{ github.workspace }}/target/local/thousandponds-executor${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: |
+          $env:CHROMIUM_PATH = if ($IsWindows) {
+            Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'
+          } else {
+            (Get-Command google-chrome).Source
+          }
+          npx --no-install playwright test -c playwright.web.config.ts
