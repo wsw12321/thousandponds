@@ -18,13 +18,15 @@ use windows_sys::{
         Security::{
             ACCESS_ALLOWED_ACE, ACE_HEADER,
             Authorization::{
-                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+                ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+                SDDL_REVISION_1, SE_FILE_OBJECT,
             },
-            CheckTokenMembership, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetTokenInformation,
-            IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES,
-            SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid,
-            WinCreatorOwnerRightsSid, WinCreatorOwnerSid, WinLocalSystemSid,
+            CheckTokenMembership, DACL_SECURITY_INFORMATION, EqualSid, GROUP_SECURITY_INFORMATION,
+            GetAce, GetTokenInformation, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID,
+            SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser,
+            WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid, WinCreatorOwnerSid,
+            WinLocalSystemSid,
         },
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, DELETE, FILE_APPEND_DATA,
@@ -46,6 +48,7 @@ use windows_sys::{
 
 const STORAGE: &str = "需要当前用户专属的本机数据目录，请检查文件权限和目录链接。";
 const PROJECT: &str = "请选择本人拥有、非共享可写的本机项目目录，不支持网络路径或目录链接。";
+const FILE_SECURITY: &str = "无法核对项目文件的所有者、所属组或访问权限，已停止写入。";
 
 fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain([0]).collect()
@@ -160,6 +163,52 @@ impl Drop for LocalBuffer {
         unsafe {
             LocalFree(self.0);
         }
+    }
+}
+
+// Compare the original and staged files by handle. Keep the SDDL in memory
+// only, since it includes account identifiers and the access rules.
+pub(crate) fn file_security(file: &File) -> Result<String, String> {
+    let flags = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let (mut owner, mut group, mut acl, mut sd) = (null_mut(), null_mut(), null_mut(), null_mut());
+    // SAFETY: the handle is borrowed for the call. The pointers to the owner,
+    // group and DACL are part of sd. Both returned allocations live through
+    // conversion and the copy of the NUL-terminated string.
+    unsafe {
+        if GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            flags,
+            &mut owner,
+            &mut group,
+            &mut acl,
+            null_mut(),
+            &mut sd,
+        ) != 0
+            || sd.is_null()
+        {
+            return Err(FILE_SECURITY.into());
+        }
+        let _descriptor = LocalBuffer(sd);
+        if owner.is_null() || group.is_null() || acl.is_null() {
+            return Err(FILE_SECURITY.into());
+        }
+        let mut text = null_mut();
+        if ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            flags,
+            &mut text,
+            null_mut(),
+        ) == 0
+            || text.is_null()
+        {
+            return Err(FILE_SECURITY.into());
+        }
+        let _text = LocalBuffer(text.cast());
+        copy_string(text)
+            .filter(|value| value.contains("O:") && value.contains("G:") && value.contains("D:"))
+            .ok_or_else(|| FILE_SECURITY.into())
     }
 }
 
@@ -477,6 +526,48 @@ mod tests {
         ensure_private(&project).unwrap();
         assert_ne!(directory(&project).unwrap().1, identity);
         assert!(directory(path.ancestors().last().unwrap()).is_err());
+    }
+
+    #[test]
+    fn staged_security_matches_inherited_but_not_protected_file_rules() {
+        use windows_sys::Win32::{
+            Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE},
+            Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        ensure_private(&project).unwrap();
+        let inherited = File::create_new(project.join("main.js")).unwrap();
+        let staged = tempfile::NamedTempFile::new_in(&project).unwrap();
+        let expected = file_security(staged.as_file()).unwrap();
+        assert!(file_security(&inherited).unwrap() == expected);
+
+        // Explicitly protect the second file from inheriting the directory's
+        // rules, even though both files remain writable by this user.
+        let descriptor = User::current().unwrap().descriptor().unwrap();
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        };
+        let path = wide(project.join("protected.js").as_os_str());
+        // SAFETY: path and the descriptor remain valid through creation.
+        // A successful call transfers one owned handle to File.
+        let protected = unsafe {
+            let handle = CreateFileW(
+                path.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                &attrs,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            );
+            assert_ne!(handle, INVALID_HANDLE_VALUE);
+            File::from_raw_handle(handle)
+        };
+        assert!(file_security(&protected).unwrap() != expected);
     }
 
     #[test]

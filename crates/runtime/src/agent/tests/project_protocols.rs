@@ -49,13 +49,17 @@ fn project_and_durable_tools_keep_order_without_storing_source() {
         const AFTER: &str = "const afterExample = 42;";
         fs::write(&file, BEFORE).unwrap();
         let selection = desktop.select_project(&root).unwrap();
-        let task = send(
-            &desktop,
-            json!({
-                "op":"submit","assistantId":assistant["id"],"sessionId":null,"serviceId":service,
-                "prompt":PROMPT,"authorized":true,"projectId":selection["id"],"projectAuthorized":true
-            }),
-        );
+        let mut submit = json!({
+            "op":"submit","assistantId":assistant["id"],"sessionId":null,"serviceId":service,
+            "prompt":PROMPT,"authorized":true,"projectId":selection["id"],"projectAuthorized":true
+        });
+        // Retain the legacy .11 request on Responses. Translated providers
+        // must still use the negotiated app-server options and owner inbox.
+        if protocol != Protocol::Openai {
+            submit["codexMode"] = json!("manual");
+            submit["assistantInteraction"] = json!(false);
+        }
+        let task = send(&desktop, submit);
         let wait = |field: &str, expected: &str| {
             let start = Instant::now();
             loop {

@@ -63,6 +63,8 @@ row_model!(Task {
     phase,
     project,
     autonomous,
+    codex_mode,
+    assistant_interaction,
     prompt,
     status,
     result,

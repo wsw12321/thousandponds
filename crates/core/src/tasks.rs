@@ -25,6 +25,7 @@ pub(crate) enum Origin<'a> {
     Owner {
         session: &'a str,
         options: ReviewOptions<'a>,
+        codex: Option<(CodexMode, bool)>,
     },
     Assignment(&'a Task),
     Cli(Backend),
@@ -38,13 +39,18 @@ pub(crate) fn enqueue(
     phase: Phase,
 ) -> Result<Task> {
     require(bounded(prompt, 16384), "任务内容需为 1 至 16384 个字符")?;
-    let (backend, session, parent, grant, autonomous) = match origin {
-        Origin::Owner { session, options } => (
+    let (backend, session, parent, grant, autonomous, codex) = match origin {
+        Origin::Owner {
+            session,
+            options,
+            codex,
+        } => (
             Backend::Responses,
             Some(session),
             None,
             options.grant,
             options.autonomous,
+            codex,
         ),
         Origin::Assignment(parent) => (
             Backend::Responses,
@@ -52,9 +58,11 @@ pub(crate) fn enqueue(
             Some(parent),
             None,
             parent.autonomous,
+            Some((parent.codex_mode, parent.assistant_interaction)),
         ),
-        Origin::Cli(backend) => (backend, None, None, None, false),
+        Origin::Cli(backend) => (backend, None, None, None, false, None),
     };
+    let (mode, interaction) = codex.unwrap_or((CodexMode::Legacy, false));
     let tid = id();
     let tree_id = if let Some(parent) = parent {
         let tree: String =
@@ -89,8 +97,9 @@ pub(crate) fn enqueue(
     };
     db.execute(
         "INSERT INTO tasks(id,root_id,assistant_id,initiator_id,parent_id,tree_id,session_id,
-        service_id,backend,prompt,status,created_at,updated_at,phase,project,autonomous)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'queued',?11,?11,?12,?13,?14)",
+        service_id,backend,prompt,status,created_at,updated_at,phase,project,autonomous,
+        codex_mode,assistant_interaction)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'queued',?11,?11,?12,?13,?14,?15,?16)",
         params![
             tid,
             owner.root_id,
@@ -105,7 +114,9 @@ pub(crate) fn enqueue(
             now(),
             phase,
             parent.map_or(grant.is_some(), |task| task.project),
-            autonomous
+            autonomous,
+            mode,
+            interaction
         ],
     )?;
     if let Some(grant) = grant {
@@ -115,7 +126,20 @@ pub(crate) fn enqueue(
         )?;
     }
     event(db, &tid, "queued", "任务已排队")?;
-    if autonomous {
+    let label = match mode {
+        CodexMode::AutoReview => Some("自动审核"),
+        CodexMode::Manual => Some("手动审批"),
+        CodexMode::FullAccess => Some("Full Access（取消 Codex 文件沙箱）"),
+        CodexMode::Legacy => None,
+    };
+    if let Some(label) = label {
+        let guidance = if interaction {
+            "允许助手进行交互"
+        } else {
+            "交互直接交给用户"
+        };
+        event(db, &tid, "review", &format!("Codex · {label} · {guidance}"))?;
+    } else if autonomous {
         event(db, &tid, "review", "技术询问由助手自主研判，项目权限不变")?;
     }
     task(db, &tid)
@@ -176,6 +200,7 @@ pub(crate) fn project_grant(db: &Connection, lease: &Lease) -> Result<Option<Str
          JOIN tasks top ON top.id=t.tree_id AND top.parent_id IS NULL
          LEFT JOIN project_grants g ON g.tree_id=top.id
          WHERE t.id=?1 AND t.tree_id=?2 AND top.project=t.project AND top.autonomous=t.autonomous
+           AND top.codex_mode=t.codex_mode AND top.assistant_interaction=t.assistant_interaction
            AND ((t.project=0 AND g.tree_id IS NULL)
              OR (t.project=1 AND g.assistant_id=top.assistant_id
                AND g.service_id=top.service_id AND t.service_id=top.service_id
@@ -185,6 +210,7 @@ pub(crate) fn project_grant(db: &Connection, lease: &Lease) -> Result<Option<Str
                AND NOT EXISTS (
                  SELECT 1 FROM unfinished u LEFT JOIN assistants a ON a.id=u.assistant_id
                  WHERE u.tree_id=top.id AND (u.project<>1 OR u.root_id<>top.root_id
+                   OR u.codex_mode<>top.codex_mode OR u.assistant_interaction<>top.assistant_interaction
                    OR u.service_id IS NOT g.service_id OR a.service_id IS NOT g.service_id
                    OR a.deleted_at IS NOT NULL))))",
         [&actor.id, &lease.tree_id],
@@ -200,6 +226,7 @@ struct Submission<'a> {
     allow_queue: bool,
     recursive: Option<bool>,
     options: ReviewOptions<'a>,
+    codex: Option<(CodexMode, bool)>,
 }
 
 impl Store {
@@ -299,15 +326,6 @@ impl Store {
         recursive: Option<bool>,
         options: ReviewOptions<'_>,
     ) -> Result<Task> {
-        if let Some(grant) = options.grant {
-            require(
-                (1..=128).contains(&grant.len())
-                    && grant
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
-                "项目授权标识无效",
-            )?;
-        }
         self.submit_inner(
             assistant_id,
             session_id,
@@ -317,6 +335,43 @@ impl Store {
                 allow_queue: true,
                 recursive,
                 options,
+                codex: None,
+            },
+        )
+    }
+
+    /// A trusted host confirms the settings for this owner message only.
+    /// No model action or session default can choose the mode of a new tree.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_codex(
+        &self,
+        assistant_id: &str,
+        session_id: Option<&str>,
+        prompt: &str,
+        service_id: &str,
+        recursive: Option<bool>,
+        options: ReviewOptions<'_>,
+        codex_mode: CodexMode,
+        assistant_interaction: bool,
+    ) -> Result<Task> {
+        require(
+            codex_mode != CodexMode::Legacy,
+            "请选择有效的 Codex 审批模式",
+        )?;
+        require(
+            codex_mode != CodexMode::FullAccess || options.grant.is_some(),
+            "Full Access 需要本次项目授权",
+        )?;
+        self.submit_inner(
+            assistant_id,
+            session_id,
+            prompt,
+            Submission {
+                expected: Some(service_id),
+                allow_queue: true,
+                recursive,
+                options,
+                codex: Some((codex_mode, assistant_interaction)),
             },
         )
     }
@@ -333,7 +388,17 @@ impl Store {
             allow_queue,
             recursive,
             options,
+            codex,
         } = options;
+        if let Some(grant) = options.grant {
+            require(
+                (1..=128).contains(&grant.len())
+                    && grant
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
+                "项目授权标识无效",
+            )?;
+        }
         self.write(|db| {
             let owner = assistant(db, assistant_id)?;
             let sid = owner
@@ -376,7 +441,7 @@ impl Store {
             } else {
                 Phase::Standard
             };
-            enqueue(db, &owner, Origin::Owner { session: &session, options }, prompt, phase)
+            enqueue(db, &owner, Origin::Owner { session: &session, options, codex }, prompt, phase)
         })
     }
 

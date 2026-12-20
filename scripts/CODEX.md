@@ -52,3 +52,13 @@ PONDS_CODEX_TEST_BINARY="$PWD/desktop/src-tauri/codex-agent/codex" \
 - [Codex rust-v0.178.0](https://github.com/openai/codex/tree/rust-v0.178.0) 的原生程序随包原样分发。保留上游 [Apache-2.0 许可证](../desktop/src-tauri/codex-agent/LICENSE)和 [NOTICE](../desktop/src-tauri/codex-agent/NOTICE)。
 - NOTICE 涉及的 Ratatui 代码附带 [MIT 许可证](../desktop/src-tauri/codex-agent/RATATUI-LICENSE)。文件取自上游 Cargo.lock 固定的 [ratatui 0.30.2](https://crates.io/crates/ratatui/0.30.2)。
 - 升级时重新核验 npm 包的来源、签名、归档摘要、主程序摘要和许可，更新本清单与 Rust 运行时的固定版本及校验值。复测各平台的工具范围、临时配置、回环服务、协议事件、取消、进程回收和安装升级，再发布含新版本的整包。回退也需通过相同的核验和发布流程。
+
+## 助手权限核查
+
+本次核查以随包 0.178.0 可执行文件的 `app-server generate-ts --experimental --out <临时目录>`、隔离的 `app-server --stdio` 实测和同版本[上游预设](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/utils/approval-presets/src/lib.rs#L28-L61)、[客户端权限选择](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/tui/src/chatwidget/permissions_menu.rs#L173-L199)为依据。具体模式和用户确认步骤见[内置助手说明](../docs/v1/内置Codex助手.md#本次-codex-权限)。
+
+- 进程先以只读、禁止审批启动。在 `thread/start` 分别设置 `sandbox`、`approvalPolicy`、`approvalsReviewer` 和 `runtimeWorkspaceRoots`。自动审核、手动审批使用同样的项目写入沙箱和按需审批，分别选 `auto_review`、`user`。Full Access 需要用户单独确认，选择 `danger-full-access`、`never`、`user`。交互开关不参与上述设置。
+- 进程的工作目录始终是私有临时目录。核对线程、唯一的本地执行环境、实际工作目录、授权根目录和返回的沙箱。允许工作区写入时禁用网络和系统临时目录例外。无项目时工作区只有私有目录，不开放项目工具。校验 `experimentalFeature/list`，自动审核要求 `guardian_approval` 生效。新任务还核对 `default_mode_request_user_input`，仅在直连 Responses 时启用，与技术交互开关独立。缺少所需能力、版本或回执不符时停止。实测 Linux 上 `unified_exec` 可能仍显示启用，单独验证 `shell_tool` 关闭，固定模型的 `shell_type` 为 `disabled` 并检查发给供应商的工具清单。
+- [自动审核](https://learn.chatgpt.com/docs/sandboxing/auto-review)针对 Codex 原生审批。[动态工具](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/core/src/tools/handlers/dynamic.rs#L124-L164)由宿主实现。[原生审核支持范围](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/core/src/guardian/recorded_tool_call.rs#L138-L172)有限，实测直接请求 `thread/guardianReview` 审核项目动态工具得到 `-32600`。项目读写按本次明确授权和千潭阁的逐次路径校验执行，离线命令保留独立沙箱。模式回执只能确认有效配置，不能据此声称某次操作通过了原生模型复核。
+- 可交给助手的技术问题通过 `ask_guidance` 处理。审阅上下文中的 `projectAccess` 仅说明目录数、是否允许直接写入、是否有范围受限的写入或命令审阅，不提供本机绝对路径、授权标识或可执行凭据。[原生用户回复可能进入确认上下文](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/core/src/session/retained_context.rs#L53-L96)，因此 `item/tool/requestUserInput` 只接受本人答复，不据此修改千潭阁授权。Responses 直连网关还需支持命名空间工具 `message_user.request_user_input`。不支持的原生审批或询问会安全停止。
+- 回归测试使用临时项目、占位凭据、回环服务和真实进程。Linux 本机来源用隔离 PATH 发现同版程序，Windows 使用专用的本机发行包测试环境。普通桌面构建使用复制到可执行文件旁的资源。Linux PR 打包检查另从 AppImage 读取内置程序，核对字节后重跑三种模式与交互开关组合。代码入口见[线程核验](../crates/runtime/src/agent/permissions.rs)和[真实进程测试](../crates/runtime/src/agent/tests/access.rs)。

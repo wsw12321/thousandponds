@@ -14,7 +14,7 @@ use std::{
     thread,
     time::Duration,
 };
-use thousandponds_core::{Backend, CodexSource, MAX_RESULT, MAX_ROUNDS, Protocol, Step};
+use thousandponds_core::{Backend, CodexMode, CodexSource, MAX_RESULT, MAX_ROUNDS, Protocol, Step};
 use tokio::{
     net::TcpListener,
     process::Command,
@@ -23,6 +23,7 @@ use tokio::{
 };
 
 mod native;
+mod permissions;
 mod relay;
 mod rpc;
 #[cfg(test)]
@@ -227,13 +228,19 @@ fn start(binary: &Path, job: &Job<'_>, target: Destination) -> Result<Option<Str
     };
     job.binary.set(binary.clone()).map_err(|_| invalid())?;
     let profile = interactive::profile().map_err(TurnError::Failed)?;
-    let cmd = interactive::agent_command(&binary, profile.path()).map_err(TurnError::Failed)?;
+    let mut cmd = interactive::agent_command(&binary, profile.path()).map_err(TurnError::Failed)?;
+    native::configure_model(
+        &mut cmd,
+        profile.path(),
+        &job.bound.service.model,
+        job.lease.task.project,
+    )?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| stopped())?;
     let result = match job.bound.service.protocol {
-        Protocol::Openai => runtime.block_on(native::launch(cmd, job, target, profile.path())),
+        Protocol::Openai => runtime.block_on(native::launch(cmd, job, target)),
         Protocol::OpenaiChat | Protocol::Claude => thread::scope(|scope| {
             let (tx, rx) = mpsc::channel();
             scope.spawn(move || provider(job, target, rx));
@@ -306,7 +313,9 @@ async fn launch(
         r#"web_search="disabled""#,
         r#"shell_environment_policy.inherit="none""#,
         "project_doc_max_bytes=0",
-        "tools.experimental_request_user_input.enabled=false",
+        "sandbox_workspace_write.exclude_slash_tmp=true",
+        "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+        "sandbox_workspace_write.network_access=false",
         "include_environment_context=false",
         "include_permissions_instructions=false",
         "skills.include_instructions=false",
@@ -317,7 +326,28 @@ async fn launch(
     ] {
         cmd.args(["-c", setting]);
     }
+    // The process itself always starts read-only. Only the lease-specific
+    // ephemeral thread can be given the selected permissions.
+    if job.lease.task.codex_mode != CodexMode::Legacy && relay.is_none() {
+        cmd.args([
+            "--enable",
+            "default_mode_request_user_input",
+            "-c",
+            "tools.experimental_request_user_input.enabled=true",
+        ]);
+    } else {
+        cmd.args(["-c", "tools.experimental_request_user_input.enabled=false"]);
+    }
+    #[cfg(windows)]
+    if matches!(
+        job.lease.task.codex_mode,
+        CodexMode::AutoReview | CodexMode::Manual
+    ) {
+        cmd.args(["-c", r#"windows.sandbox="mxc""#]);
+    }
     for feature in [
+        "request_permissions_tool",
+        "skill_mcp_dependency_install",
         "shell_tool",
         "unified_exec",
         "code_mode",
@@ -363,12 +393,15 @@ async fn launch(
             .map_err(|_| TurnError::Failed("本机 Codex 在启动前未通过复核".into()))?;
         job.check()?;
     }
+    let work = cmd.get_current_dir().ok_or_else(invalid)?.to_owned();
+    #[cfg(unix)]
+    let work = work.canonicalize().map_err(|_| stopped())?;
     let mut child = Command::from(cmd)
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| TurnError::Failed("Codex 进程启动失败，请检查安装和执行权限".into()))?;
     job.attempt.spawned(child.id());
-    let mut rpc = rpc::Session::attach(&mut child)?;
+    let mut rpc = rpc::Session::attach(&mut child, work)?;
     *job.server.0.lock().map_err(|_| stopped())? = Some(child);
     let cancelled = async {
         loop {

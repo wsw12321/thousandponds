@@ -639,6 +639,8 @@ fn project_tools_require_scope_and_reject_extra_authority() {
             json!({"path":"app.js","content":"export default 1;"}),
         ),
         ("project_run", json!({"command":"node_test"})),
+        ("project_run", json!({"command":"@2/node_test"})),
+        ("project_read", json!({"path":"@2/app.js"})),
         (
             "project_request",
             json!({"kind":"install","reason":"缺少测试依赖"}),
@@ -676,6 +678,10 @@ fn project_tools_require_scope_and_reject_extra_authority() {
             json!({"command":"node_test","approved":true}),
         ),
         ("project_run", json!({"command":"node_test --help"})),
+        ("project_run", json!({"command":"@2/node_test --help"})),
+        ("project_run", json!({"command":"@0/node_test"})),
+        ("project_run", json!({"command":"@2/../node_test"})),
+        ("project_run", json!({"command":"@1/@2/node_test"})),
         ("project_request", json!({"kind":"shell","reason":"测试"})),
         (
             "project_request",
@@ -860,6 +866,32 @@ fn assert_coordination(service: &Service, stream: &str, json: &Value) {
 fn message(text: &str) -> Value {
     json!({"type":"message","role":"assistant","status":"completed",
         "content":[{"type":"output_text","text":text}]})
+}
+
+#[test]
+fn task_guidance_does_not_grant_delegation_or_model_tools() {
+    let svc = Service {
+        url: "https://api.example.invalid/v1".into(),
+        allow_delegation: false,
+        ..service()
+    };
+    let input = r#"{"kind":"question","prompt":"检查格式"}"#;
+    let answer = r#"{"decision":"answer","advice":"使用 UTF-8"}"#;
+    let body = json!({"status":"completed","output":[message(answer)]});
+    let (addr, server) = provider_gateway(svc.protocol, "200 OK", &body.to_string());
+    // Even identical prompt text cannot select the task-only path.
+    assert!(coordinate_local(&svc, &key(), crate::review::GUIDANCE, input, addr).is_err());
+    assert!(task_guidance_local(&svc, &key(), KEY, addr).is_err());
+    assert_eq!(
+        task_guidance_local(&svc, &key(), input, addr).unwrap(),
+        answer
+    );
+    let request = server.join().unwrap();
+    assert_eq!(request["instructions"], crate::review::GUIDANCE);
+    assert_eq!(request["input"], json!([{"role":"user","content":input}]));
+    assert_eq!(request["store"], false);
+    assert!(request.get("tools").is_none());
+    assert!(request.get("tool_choice").is_none());
 }
 
 #[test]

@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "access.rs"]
+mod access;
 #[path = "guidance.rs"]
 mod guidance;
 

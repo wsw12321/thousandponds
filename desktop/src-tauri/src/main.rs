@@ -83,9 +83,22 @@ async fn dispatch<R: tauri::Runtime>(
                 })
                 .unwrap_or_else(|error| json!({"ok":false,"error":error}));
         }
-        if request == json!({"op":"pick_project"}) {
+        if request["op"] == "pick_project" {
+            // Only an opaque prior selection can be supplied by the webview.
+            // Every additional path must come from another native picker.
+            let previous = request["previousProjectId"].as_str();
+            let expected = match previous {
+                Some(id) => json!({"op":"pick_project","previousProjectId":id}),
+                None => json!({"op":"pick_project"}),
+            };
+            if request != expected {
+                return json!({"ok":false,"error":"请选择本机项目目录。"});
+            }
             let selection = terminal::pick_project(&app)
-                .and_then(|dir| dir.map(|path| host.select_project(&path)).transpose());
+                .and_then(|dirs| dirs.map(|paths| match previous {
+                    Some(id) => host.append_projects(id, &paths),
+                    None => host.select_projects(&paths),
+                }).transpose());
             return match selection {
                 Ok(project) => json!({"ok": true, "project": project}),
                 Err(error) => json!({"ok": false, "error": error}),
@@ -436,11 +449,17 @@ mod tests {
         let pick = json!({"op":"pick_project"});
         assert!(invoke(&other, local, "dispatch", pick.clone()).is_err());
         assert!(invoke(&main, "https://example.org/", "dispatch", pick).is_err());
-        let forged = json!({"op":"pick_project","path":data.path()});
-        assert_eq!(
-            invoke(&main, local, "dispatch", forged).unwrap()["ok"],
-            false
-        );
+        for forged in [
+            json!({"op":"pick_project","path":data.path()}),
+            json!({"op":"pick_project","paths":[data.path()]}),
+            json!({"op":"pick_project","previousProjectId":null}),
+            json!({"op":"pick_project","previousProjectId":"stale","paths":[data.path()]}),
+        ] {
+            assert_eq!(
+                invoke(&main, local, "dispatch", forged).unwrap()["ok"],
+                false
+            );
+        }
         let unauthorized =
             json!({"op":"open_interactive","backend":"codex","mode":"api","authorized":false});
         assert!(invoke(&other, local, "dispatch", unauthorized.clone()).is_err());

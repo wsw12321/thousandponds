@@ -139,13 +139,16 @@ pub(crate) fn private_codex_command(binary: &Path, root: &Path) -> Result<Comman
     Ok(cmd)
 }
 
+#[cfg(unix)]
+pub(crate) const PROFILE_PREFIX: &str = "thousandponds-tui-";
+
 pub(crate) fn profile() -> Result<tempfile::TempDir, String> {
     // Do not allow a caller's TMPDIR to put API state inside a repository.
     #[cfg(windows)]
     let root = crate::windows_storage::private_temp()?;
     #[cfg(unix)]
     let root = tempfile::Builder::new()
-        .prefix("thousandponds-tui-")
+        .prefix(PROFILE_PREFIX)
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
         .tempdir_in("/tmp")
         .map_err(|_| BAD_PROFILE)?;

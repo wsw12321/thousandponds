@@ -122,7 +122,7 @@ impl Projects {
                 grant.expire_policy();
                 let p = grant.policy.as_ref()?;
                 Some(json!({
-                    "treeId":grant.tree, "path":grant.root.path(),
+                    "treeId":grant.tree, "path":grant.roots.0[0].path(),
                     "writePaths":p.consent.write_paths, "commands":p.consent.commands,
                     "expiresAt":p.expires_at.duration_since(UNIX_EPOCH).ok()?.as_millis()
                 }))
@@ -147,6 +147,36 @@ impl Projects {
         store
             .record_preapproval(tree_id, "用户撤销本次项目预授权，后续操作需逐项批准")
             .map_err(|_| "预授权已撤销，但无法保存撤销记录。".to_owned())
+    }
+
+    // A tool-free adviser only needs the type of access. Never include
+    // paths, commands or grant identifiers, or treat advice as permission.
+    pub(crate) fn guidance_scope(&self, tree: &str) -> Result<Value> {
+        let invalid = || TurnError::Failed(EXPIRED.into());
+        let mut registry = self.registry.lock().map_err(|_| invalid())?;
+        let grant = registry
+            .grants
+            .values_mut()
+            .find(|g| g.tree == tree)
+            .ok_or_else(invalid)?;
+        grant.expire_policy();
+        let scoped = grant.policy.as_ref().map(|p| &p.consent);
+        Ok(json!({
+            "rootCount":grant.roots.0.len(),
+            "directWrites":grant.direct_writes,
+            "scopedWriteReview":scoped.is_some_and(|p| !p.write_paths.is_empty()),
+            "scopedCommandReview":scoped.is_some_and(|p| !p.commands.is_empty()),
+        }))
+    }
+
+    pub(super) fn permits_write(&self, tree: &str, path: &str) -> bool {
+        files::supported_write_path(path)
+            && self.registry.lock().is_ok_and(|registry| {
+                registry
+                    .grants
+                    .values()
+                    .any(|grant| grant.tree == tree && grant.direct_writes)
+            })
     }
 
     fn scope(&self, tree: &str, op: Operation<'_>) -> Result<(bool, &'static str)> {
@@ -198,6 +228,11 @@ impl Job<'_> {
         mut view: Value,
     ) -> Result<Permit<'a>> {
         self.check()?;
+        if let Operation::Write(path) = op
+            && self.projects.permits_write(self.lease.tree_id(), path)
+        {
+            return Ok(Permit(None));
+        }
         let (eligible, policy) = self.projects.scope(self.lease.tree_id(), op)?;
         view["policy"] = json!(policy);
         let delegated = self.review_project(call_id, view, eligible)?;
@@ -330,18 +365,19 @@ mod tests {
                     id.clone(),
                     Some(consent(&["../main.js"], &[], 1)),
                     db,
+                    false,
                     |_| { panic!("invalid policy must not submit") }
                 )
                 .is_err()
         );
         let task = projects
-            .submit(id.clone(), policy, db, |nonce| {
+            .submit(id.clone(), policy, db, false, |nonce| {
                 db.submit_project(&owner.id, None, "开发", &service.id, None, nonce)
             })
             .unwrap();
         assert!(
             projects
-                .submit(id, None, db, |_| panic!("reused selection"))
+                .submit(id, None, db, false, |_| panic!("reused selection"))
                 .is_err()
         );
         task
@@ -413,22 +449,28 @@ mod tests {
             let file = "main.js";
             let before = root.previous(file).unwrap();
             assert!(projects.scope(&task, Write(file)).unwrap().0);
-            let result = root.write_checked(file, "expired", &before, || {
-                let mut registry = projects.registry.lock().unwrap();
-                let grant = registry
-                    .grants
-                    .values_mut()
-                    .find(|g| g.tree == task)
-                    .unwrap();
-                let policy = grant.policy.as_mut().unwrap();
-                if wall_clock {
-                    policy.expires_at = UNIX_EPOCH;
-                } else {
-                    policy.deadline = Instant::now();
-                }
-                drop(registry);
-                projects.scope(&task, Write(file)).unwrap().0
-            });
+            let result = root.write_checked(
+                file,
+                "expired",
+                &before,
+                || true,
+                || {
+                    let mut registry = projects.registry.lock().unwrap();
+                    let grant = registry
+                        .grants
+                        .values_mut()
+                        .find(|g| g.tree == task)
+                        .unwrap();
+                    let policy = grant.policy.as_mut().unwrap();
+                    if wall_clock {
+                        policy.expires_at = UNIX_EPOCH;
+                    } else {
+                        policy.deadline = Instant::now();
+                    }
+                    drop(registry);
+                    projects.scope(&task, Write(file)).unwrap().0
+                },
+            );
             assert_eq!(result.unwrap_err(), REVOKED);
             assert_eq!(root.read(file).unwrap(), "original");
             assert!(!projects.scope(&task, Command("node_test")).unwrap().0);

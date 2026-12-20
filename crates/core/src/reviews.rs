@@ -61,6 +61,8 @@ fn route(db: &Connection, lease: &Lease) -> Result<Vec<ReviewNode>> {
                     && assignment.service_id == actor.service_id
                     && assignment.project == actor.project
                     && assignment.autonomous == actor.autonomous
+                    && assignment.codex_mode == actor.codex_mode
+                    && assignment.assistant_interaction == actor.assistant_interaction
                     && assignment.status == Status::Waiting,
                 ROUTE,
             )?;
