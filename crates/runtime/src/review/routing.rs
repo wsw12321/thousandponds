@@ -169,7 +169,9 @@ fn non_delegating_task_gets_only_authorized_advice_and_escalates_uncertainty() {
         );
         let snapshot = store.snapshot().unwrap();
         let log = json!(snapshot).to_string();
-        assert!(log.contains("用户已答复技术询问"));
+        assert_eq!(log.matches("用户已答复技术询问").count(), 2);
+        assert_eq!(log.matches("收到 Codex 原生询问").count(), 1);
+        assert_eq!(log.matches("用户已答复 Codex 原生询问").count(), 1);
         assert_eq!(log.contains("当前助手已提供技术指导"), enabled);
         assert!(!log.contains("本人答复") && !log.contains("试图授权"));
         assert_eq!(job.projects.inbox.history()[0]["action"], "Codex 询问");

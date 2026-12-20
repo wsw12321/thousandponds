@@ -193,8 +193,13 @@ impl Job<'_> {
         view["sessionId"] = json!(task.session_id);
         view["rootId"] = json!(task.root_id);
         view["reviews"] = json!([]);
+        let audit_kind = if request == Request::OwnerInput {
+            "codex_input"
+        } else {
+            kind
+        };
         self.store
-            .begin_review(self.lease, &id, call_id, kind)
+            .begin_review(self.lease, &id, call_id, audit_kind)
             .map_err(stale)?;
         let mut review = Review {
             job: self,
@@ -475,11 +480,15 @@ impl Review<'_, '_> {
     fn owner(&self) -> Result<Resolution> {
         let job = self.job;
         self.audit("已汇入水系根助手待办，等待用户处理")?;
-        let reply = job.projects.inbox.wait(job, &self.view)?;
+        let reply = job.projects.inbox.wait(job, &self.view, self.request)?;
         match reply {
             Reply::Answer(answer) if answer.is_empty() => self.complete(
                 "用户拒绝回答",
-                Resolution::Blocked("用户拒绝回答技术询问，任务已停止。"),
+                Resolution::Blocked(if self.request == Request::OwnerInput {
+                    "用户拒绝回答 Codex 原生询问，任务已停止。"
+                } else {
+                    "用户拒绝回答技术询问，任务已停止。"
+                }),
                 true,
             ),
             Reply::Answer(answer) => {
