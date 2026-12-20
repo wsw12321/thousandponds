@@ -61,6 +61,8 @@ fn route(db: &Connection, lease: &Lease) -> Result<Vec<ReviewNode>> {
                     && assignment.service_id == actor.service_id
                     && assignment.project == actor.project
                     && assignment.autonomous == actor.autonomous
+                    && assignment.codex_mode == actor.codex_mode
+                    && assignment.assistant_interaction == actor.assistant_interaction
                     && assignment.status == Status::Waiting,
                 ROUTE,
             )?;
@@ -129,9 +131,12 @@ impl Store {
     /// The host generates a fresh opaque request ID. A provider's call ID
     /// is untrusted and is never copied to the review table or event stream.
     pub fn begin_review(&self, lease: &Lease, id: &str, call_id: &str, kind: &str) -> Result<()> {
-        let detail = match kind {
-            "question" => "收到技术询问",
-            "project" if lease.task.project => "收到项目操作申请",
+        // Both question sources use the same single-use reply protocol in
+        // SQLite. Preserve the host's distinction in the durable audit log.
+        let (kind, detail) = match kind {
+            "question" => ("question", "收到技术询问"),
+            "codex_input" => ("question", "收到 Codex 原生询问"),
+            "project" if lease.task.project => ("project", "收到项目操作申请"),
             _ => return Err(Error::Invalid(INVALID)),
         };
         require(

@@ -1,5 +1,5 @@
 //! The model supplies relative names, never a working directory. Reopen and
-//! compare the complete selected directory chain and Git marker on each use.
+//! compare the complete directory chain and optional Git marker on each use.
 use aws_lc_rs::digest::{Context, SHA256};
 use std::{
     fs::{self, File},
@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const SCOPE: &str = "请选择本人拥有的本机 Git 项目根目录，不支持链接、系统目录或已失效的项目。";
+const SCOPE: &str = "请选择本人拥有的本机项目目录，不支持链接、系统目录、敏感目录或已失效的项目。";
 const DENIED: &str = "项目路径或文件不受支持，请检查目录、权限、链接及敏感文件。";
 const TEXT: &str = "仅支持不含凭据的 UTF-8 源文件，每个文件最多 64 KiB。";
 const CHANGED: &str = "审批期间文件已变更，未写入。";
@@ -44,17 +44,6 @@ fn allowed(name: &str) -> bool {
         "nul",
         "conin$",
         "conout$",
-        "id_rsa",
-        "id_ed25519",
-        "id_ecdsa",
-        "id_dsa",
-        "auth",
-        "env",
-        "token",
-        "tokens",
-        "oauth",
-        "cookies",
-        "key",
         "node_modules",
         "target",
         "dist",
@@ -68,7 +57,29 @@ fn allowed(name: &str) -> bool {
                 matches!(n, "¹" | "²" | "³") || n.len() == 1 && n.as_bytes()[0].is_ascii_digit()
             })
         })
-        && ![
+        && !sensitive_component(&name)
+}
+
+// A sensitive ancestor is still private when the picker starts inside it.
+// Do not rely solely on checks relative to the model's chosen root.
+fn sensitive_component(name: &str) -> bool {
+    let name = name.trim_start_matches('.').to_ascii_lowercase();
+    let stem = name.split('.').next().unwrap().trim_end();
+    [
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "auth",
+        "env",
+        "token",
+        "tokens",
+        "oauth",
+        "cookies",
+        "key",
+    ]
+    .contains(&stem)
+        || [
             "credential",
             "password",
             "secret",
@@ -244,9 +255,27 @@ struct Held {
     _handle: File,
 }
 
+// These values stay in memory. A temporary file may inherit a different
+// group or access list even if it lives alongside the original.
+#[derive(PartialEq)]
+struct WriteAccess {
+    permissions: fs::Permissions,
+    security: os::Security,
+}
+
+impl WriteAccess {
+    fn check_stage(&self, staged: &File) -> io::Result<()> {
+        if os::security(staged)? != self.security {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Before {
     path: PathBuf,
     chain: Vec<Held>,
+    permissions: Option<WriteAccess>,
     text: Option<String>,
 }
 
@@ -261,6 +290,33 @@ impl Before {
         }
         let dir = parents.last().ok_or(DENIED)?;
         let file = dir.child(name)?;
+        // Atomic rename can otherwise replace a read-only file using only
+        // permission to write its directory. Recheck on every capture.
+        let permissions = if let Some(target) = &file {
+            let metadata = target.file.metadata().map_err(|_| DENIED)?;
+            if metadata.permissions().readonly() {
+                return Err(DENIED.into());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                // SAFETY: geteuid takes no arguments and has no preconditions.
+                if metadata.uid() != unsafe { libc::geteuid() }
+                    || metadata.mode() & 0o200 == 0
+                    || metadata.mode() & 0o7000 != 0
+                {
+                    return Err(DENIED.into());
+                }
+            }
+            #[cfg(windows)]
+            os::check_write_access(target).map_err(|_| DENIED)?;
+            Some(WriteAccess {
+                permissions: metadata.permissions(),
+                security: os::security(&target.file).map_err(|_| DENIED)?,
+            })
+        } else {
+            None
+        };
         let chain = parents
             .iter()
             .chain(file.iter())
@@ -270,12 +326,14 @@ impl Before {
         Ok(Self {
             path: dir.path.join(name),
             chain,
+            permissions,
             text,
         })
     }
 
     fn same(&self, other: &Self) -> bool {
         self.path == other.path
+            && self.permissions == other.permissions
             && self.text == other.text
             && self
                 .chain
@@ -288,7 +346,7 @@ impl Before {
 pub(super) struct Root {
     // Keeping the handles alive also prevents file-id reuse after removal.
     ancestors: Vec<Node>,
-    git: Held,
+    git: Option<Held>,
     _locked_git: Option<Node>,
 }
 
@@ -299,15 +357,39 @@ impl Root {
 
     fn acquire(path: &Path, locked: bool) -> Result<Self> {
         let path = os::project(path)?;
+        let home = std::env::home_dir().ok_or(SCOPE)?;
+        #[cfg(unix)]
+        os::check_private_paths(&path, &home)?;
+
         if path.parent().is_none()
             || path.ancestors().count() > 64
             || !path.to_str().is_some_and(printable)
-            || std::env::home_dir().is_some_and(|home| home.starts_with(&path))
+            || home.starts_with(&path)
             || path.iter().any(|c| {
-                c.eq_ignore_ascii_case("com.water555.thousandponds")
-                    || c.eq_ignore_ascii_case(".git")
-                    || c.eq_ignore_ascii_case(".codex")
-                    || c.eq_ignore_ascii_case(".ssh")
+                [
+                    "com.water555.thousandponds",
+                    ".git",
+                    ".github",
+                    ".vscode",
+                    ".idea",
+                    ".cargo",
+                    ".codex",
+                    ".ssh",
+                    ".aws",
+                    ".azure",
+                    ".kube",
+                    ".gnupg",
+                    ".config",
+                    ".docker",
+                    ".npm",
+                    ".pki",
+                    ".password-store",
+                    ".secrets",
+                    ".env",
+                ]
+                .iter()
+                .any(|name| c.eq_ignore_ascii_case(name))
+                    || c.to_str().is_some_and(sensitive_component)
             })
         {
             return Err(SCOPE.into());
@@ -321,19 +403,39 @@ impl Root {
             ancestors.push(node);
         }
         let root = ancestors.last().ok_or(SCOPE)?;
-        let git = os::open(Some(root), &path.join(".git"), true, locked).map_err(|_| SCOPE)?;
-        if !git.directory || git.id.0 != root.id.0 {
-            return Err(SCOPE.into());
-        }
+        // Only a confirmed absence is a non-Git root. Never reinterpret an
+        // inaccessible marker, symlink or junction as an ordinary directory.
+        let git = match os::open(Some(root), &path.join(".git"), true, locked) {
+            Ok(git) if git.directory && git.id.0 == root.id.0 => Some(git),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            _ => return Err(SCOPE.into()),
+        };
         Ok(Self {
             ancestors,
-            git: git.hold()?,
-            _locked_git: locked.then_some(git),
+            git: git.as_ref().map(Node::hold).transpose()?,
+            _locked_git: git.filter(|_| locked),
         })
     }
 
     pub(super) fn path(&self) -> &Path {
         &self.ancestors.last().unwrap().path
+    }
+
+    // Compare directory identities, including the leaf, so aliases and
+    // case-insensitive spellings cannot defeat duplicate/ancestor checks.
+    pub(super) fn overlaps(&self, other: &Self) -> bool {
+        let contains = |a: &Self, b: &Self| {
+            let id = a.ancestors.last().unwrap().id;
+            b.ancestors.iter().any(|node| node.id == id)
+        };
+        contains(self, other) || contains(other, self)
+    }
+
+    pub(super) fn label(&self) -> Option<&str> {
+        self.path()
+            .file_name()?
+            .to_str()
+            .filter(|name| allowed(name))
     }
 
     pub(super) fn check(&self) -> Result<()> {
@@ -342,7 +444,7 @@ impl Root {
 
     fn pin(&self) -> Result<Self> {
         let fresh = Self::acquire(self.path(), true)?;
-        if self.git.id != fresh.git.id
+        if self.git.as_ref().map(|n| n.id) != fresh.git.as_ref().map(|n| n.id)
             || !self
                 .ancestors
                 .iter()
@@ -430,7 +532,7 @@ impl Root {
 
     #[cfg(test)]
     fn write(&self, path: &str, content: &str, expected: &Before) -> Result<()> {
-        self.write_checked(path, content, expected, || true)
+        self.write_checked(path, content, expected, || true, || true)
     }
 
     pub(super) fn write_checked(
@@ -438,6 +540,7 @@ impl Root {
         path: &str,
         content: &str,
         expected: &Before,
+        revalidate: impl FnOnce() -> bool,
         permitted: impl FnOnce() -> bool,
     ) -> Result<()> {
         let (parent, name) = split(path)?;
@@ -449,7 +552,13 @@ impl Root {
             let dir = parents.last().ok_or(DENIED)?;
             // Rewalk from the root after staging, immediately before publishing.
             // This also covers replacement of a parent of a proposed new file.
-            os::replace(dir, name, content, expected.text().is_some(), || {
+            os::replace(dir, name, content, expected.permissions.as_ref(), || {
+                // Do the expensive lease and all-root checks first. An editor
+                // may change the target during this walk. Only the final
+                // liveness / expiry check belongs after our last comparison.
+                if !revalidate() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
                 if !self.previous(path).is_ok_and(|now| expected.same(&now)) {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
@@ -592,6 +701,25 @@ mod os {
         },
     };
 
+    // Project roots are already canonical. HOME may itself be a symlink,
+    // and /tmp normally resolves to /private/tmp on macOS. Never expose
+    // another live agent's private configuration as a non-Git project.
+    pub(super) fn check_private_paths(path: &Path, home: &Path) -> Result<()> {
+        if home.canonicalize().map_err(|_| SCOPE)?.starts_with(path) {
+            return Err(SCOPE.into());
+        }
+        let temp = Path::new("/tmp").canonicalize().map_err(|_| SCOPE)?;
+        if let Ok(relative) = path.strip_prefix(temp)
+            && relative.iter().next().is_none_or(|name| {
+                name.as_encoded_bytes()
+                    .starts_with(crate::interactive::PROFILE_PREFIX.as_bytes())
+            })
+        {
+            return Err(SCOPE.into());
+        }
+        Ok(())
+    }
+
     pub(super) fn project(path: &Path) -> Result<PathBuf> {
         if !path.is_absolute()
             || !path.to_str().is_some_and(printable)
@@ -611,7 +739,7 @@ mod os {
             ]
             .iter()
             .any(|p| path.starts_with(p))
-            || path.canonicalize().map_err(|_| SCOPE)? != path
+            || path.canonicalize().map_err(|_| SCOPE)?.as_os_str() != path.as_os_str()
         {
             return Err(SCOPE.into());
         }
@@ -747,11 +875,60 @@ mod os {
         Ok(names)
     }
 
+    pub(super) type Security = (u32, u32);
+
+    // An atomic replacement cannot preserve an extended ACL by copying
+    // the ordinary permission bits. Refuse both a protected target and an
+    // incompatible inherited ACL on the still-empty staging file.
+    pub(super) fn security(file: &File) -> io::Result<Security> {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: the file descriptor is borrowed, and zero size asks
+            // only for the attribute length. No data is copied.
+            let length = unsafe {
+                libc::fgetxattr(
+                    file.as_raw_fd(),
+                    c"system.posix_acl_access".as_ptr(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if length >= 0
+                || !matches!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ENODATA | libc::ENOTSUP)
+                )
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            unsafe extern "C" {
+                fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+                fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+            }
+            // SAFETY: a successful call allocates one ACL, released exactly
+            // once here. Darwin reports ENOENT for a file without an ACL.
+            let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
+            if !acl.is_null() {
+                // SAFETY: this is the ACL just returned by acl_get_fd.
+                unsafe { acl_free(acl) };
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            if io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        let metadata = file.metadata()?;
+        Ok((metadata.uid(), metadata.gid()))
+    }
+
     pub(super) fn replace(
         dir: &Node,
         name: &str,
         content: &str,
-        existing: bool,
+        existing: Option<&WriteAccess>,
         verify: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let parent = dir.file.as_raw_fd();
@@ -772,18 +949,23 @@ mod os {
         }
         // SAFETY: fd is newly opened and owned by this File.
         let mut staged = unsafe { File::from_raw_fd(fd) };
-        let result = staged.write_all(content.as_bytes()).and_then(|()| {
-            if existing {
+        let result = (|| -> io::Result<()> {
+            if let Some(previous) = existing {
+                previous.check_stage(&staged)?;
+            }
+            staged.write_all(content.as_bytes())?;
+            if let Some(previous) = existing {
                 use std::os::unix::fs::PermissionsExt;
-                let previous = open(Some(dir), &dir.path.join(name), false, true)?;
-                let mode = previous.file.metadata()?.mode() & 0o777;
-                staged.set_permissions(fs::Permissions::from_mode(mode))?;
+                // Never take staged permissions from an unverified replacement.
+                staged.set_permissions(fs::Permissions::from_mode(
+                    previous.permissions.mode() & 0o777,
+                ))?;
             }
             verify()?;
             // SAFETY: paths and parent live throughout. linkat is an atomic
             // create-only publication, renameat replaces the directory entry.
             let status = unsafe {
-                if existing {
+                if existing.is_some() {
                     libc::renameat(parent, temp.as_ptr(), parent, target.as_ptr())
                 } else {
                     libc::linkat(parent, temp.as_ptr(), parent, target.as_ptr(), 0)
@@ -794,8 +976,8 @@ mod os {
             } else {
                 Err(io::Error::last_os_error())
             }
-        });
-        if !existing || result.is_err() {
+        })();
+        if existing.is_none() || result.is_err() {
             // SAFETY: clean up only the generated temporary entry.
             unsafe {
                 libc::unlinkat(parent, temp.as_ptr(), 0);
@@ -812,7 +994,15 @@ mod os {
     use windows_sys::Win32::Storage::FileSystem::*;
 
     pub(super) fn project(path: &Path) -> Result<PathBuf> {
+        use std::os::windows::fs::MetadataExt;
         let (path, id) = crate::windows_storage::directory(path)?;
+        let attrs = path
+            .symlink_metadata()
+            .map_err(|_| SCOPE)?
+            .file_attributes();
+        if attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0 {
+            return Err(SCOPE.into());
+        }
         crate::windows_storage::check_project_scope(&path, id)?;
         let canonical = path.canonicalize().map_err(|_| SCOPE)?;
         let (path, canonical_id) = crate::windows_storage::directory(&canonical)?;
@@ -831,6 +1021,24 @@ mod os {
             return Err(SCOPE.into());
         }
         Ok(path)
+    }
+
+    pub(super) type Security = String;
+
+    pub(super) fn security(file: &File) -> io::Result<Security> {
+        crate::windows_storage::file_security(file)
+            .map_err(|_| io::ErrorKind::PermissionDenied.into())
+    }
+
+    // The held handle denies deletion, so this probes the same file. Request
+    // data-write access without creating, truncating or following a link.
+    // Having permission to rename in a parent isn't file write permission.
+    pub(super) fn check_write_access(target: &Node) -> io::Result<()> {
+        File::options()
+            .access_mode(FILE_WRITE_DATA)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&target.path)
+            .map(drop)
     }
 
     pub(super) fn open(_: Option<&Node>, path: &Path, dir: bool, locked: bool) -> io::Result<Node> {
@@ -901,7 +1109,7 @@ mod os {
         dir: &Node,
         name: &str,
         content: &str,
-        existing: bool,
+        existing: Option<&WriteAccess>,
         verify: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let report = |_stage: &str, _error: &io::Error| {
@@ -915,11 +1123,14 @@ mod os {
         };
         let mut temp =
             tempfile::NamedTempFile::new_in(&dir.path).inspect_err(|e| report("create", e))?;
+        if let Some(previous) = existing {
+            previous.check_stage(temp.as_file())?;
+        }
         temp.write_all(content.as_bytes())
             .inspect_err(|e| report("stage", e))?;
         verify().inspect_err(|e| report("recheck", e))?;
         let temp = temp.into_temp_path();
-        if existing {
+        if existing.is_some() {
             temp.persist(dir.path.join(name))
                 .inspect_err(|e| report("replace", &e.error))?;
         } else {
@@ -946,6 +1157,21 @@ mod tests {
         (temp, path, root)
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_home_alias_still_protects_the_actual_home_and_its_parents() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let home = base.join("actual");
+        let alias = base.join("alias");
+        let project = home.join("project");
+        fs::create_dir_all(&project).unwrap();
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        assert!(os::check_private_paths(&home, &alias).is_err());
+        assert!(os::check_private_paths(&base, &alias).is_err());
+        os::check_private_paths(&project, &alias).unwrap();
+    }
+
     #[test]
     fn create_and_replace_only_the_approved_version() {
         let (_temp, path, root) = project();
@@ -964,6 +1190,132 @@ mod tests {
         assert_eq!(root.read(file).unwrap(), "const answer = 42;");
         root.write("test.js", "test()", &new).unwrap();
         assert_eq!(root.read("test.js").unwrap(), "test()");
+    }
+
+    #[test]
+    fn a_read_only_file_cannot_be_replaced_using_directory_permissions() {
+        let (_temp, path, root) = project();
+        let file = "src/main.js";
+        let before = root.previous(file).unwrap();
+        let original = fs::metadata(path.join(file)).unwrap().permissions();
+        let mut protected = original.clone();
+        protected.set_readonly(true);
+        fs::set_permissions(path.join(file), protected).unwrap();
+        assert!(root.previous(file).is_err());
+        assert!(root.write(file, "unapproved", &before).is_err());
+        assert_eq!(root.read(file).unwrap(), before.text().unwrap());
+        fs::set_permissions(path.join(file), original).unwrap();
+    }
+
+    #[test]
+    fn concurrent_edits_during_grant_revalidation_are_preserved() {
+        let (_temp, path, root) = project();
+        let file = "src/main.js";
+        let before = root.previous(file).unwrap();
+        let result = root.write_checked(
+            file,
+            "stale",
+            &before,
+            || {
+                fs::write(path.join(file), "editor").unwrap();
+                true
+            },
+            || true,
+        );
+        assert_eq!(result.unwrap_err(), CHANGED);
+        assert_eq!(root.read(file).unwrap(), "editor");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_file_cannot_redirect_group_permissions() {
+        let (_temp, path, root) = project();
+        let mut before = root.previous("src/main.js").unwrap();
+        let access = before.permissions.as_mut().unwrap();
+        let staged = File::create_new(path.join("staged")).unwrap();
+        access.check_stage(&staged).unwrap();
+        access.security.1 ^= 1;
+        assert!(access.check_stage(&staged).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_extended_acl_cannot_be_dropped_by_an_automatic_write() {
+        let (_temp, path, root) = project();
+        let name = "src/main.js";
+        let approved = root.previous(name).unwrap();
+        // The ACL mask creates a real extended ACL without another user ID
+        // (which may not exist inside a test runner's user namespace).
+        if !Path::new("/usr/bin/setfacl").is_file() {
+            eprintln!("setfacl unavailable, skipping the Linux ACL fixture");
+            return;
+        }
+        assert!(
+            std::process::Command::new("/usr/bin/setfacl")
+                .args(["-m", "m::---"])
+                .arg(path.join(name))
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(root.previous(name).is_err());
+        assert!(root.write(name, "unapproved", &approved).is_err());
+        assert_eq!(root.read(name).unwrap(), approved.text().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_permissions_only_change_invalidates_an_existing_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temp, path, root) = project();
+        let file = "src/main.js";
+        fs::set_permissions(path.join(file), fs::Permissions::from_mode(0o700)).unwrap();
+        let before = root.previous(file).unwrap();
+        fs::set_permissions(path.join(file), fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(root.write(file, "stale", &before).unwrap_err(), CHANGED);
+        assert_eq!(root.read(file).unwrap(), before.text().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_hidden_or_system_root_invalidates_selection_and_pending_writes() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_SYSTEM, SetFileAttributesW,
+        };
+        let (_temp, path, root) = project();
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let set = |attributes| {
+            // SAFETY: name is NUL-terminated and belongs to the test fixture.
+            assert_ne!(unsafe { SetFileAttributesW(name.as_ptr(), attributes) }, 0);
+        };
+        let file = "src/main.js";
+        let before = root.previous(file).unwrap();
+        for attribute in [FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM] {
+            set(attribute);
+            assert!(Root::open(&path).is_err());
+            assert!(root.write(file, "stale", &before).is_err());
+        }
+        set(FILE_ATTRIBUTE_NORMAL);
+        assert_eq!(root.read(file).unwrap(), before.text().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_rights_alone_do_not_authorize_writes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+        let (_temp, path, root) = project();
+        let file = "src/main.js";
+        let before = root.previous(file).unwrap();
+        let _reader = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(path.join(file))
+            .unwrap();
+        assert!(root.previous(file).is_err());
+        assert!(root.write(file, "stale", &before).is_err());
+        assert_eq!(root.read(file).unwrap(), before.text().unwrap());
     }
 
     #[test]
@@ -1012,7 +1364,7 @@ mod tests {
     #[test]
     fn anchored_paths_only_and_no_secrets_or_aliases() {
         let (temp, path, root) = project();
-        assert!(Root::open(temp.path()).is_err());
+        assert!(Root::open(&temp.path().join("missing")).is_err());
         let new = root.previous("test.js").unwrap();
         for name in [
             "../outside.js",

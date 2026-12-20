@@ -2,11 +2,17 @@
 
 #[cfg(not(windows))]
 use std::fs;
-use std::{fs::File, path::Path, sync::Arc};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use thousandponds_core::{Backend, CodexSource, MemoryState, Protocol, ReviewOptions, Store};
+use thousandponds_core::{
+    Backend, CodexMode, CodexSource, MemoryState, Protocol, ReviewOptions, Store,
+};
 use zeroize::Zeroize;
 
 mod connect;
@@ -120,6 +126,12 @@ enum Request {
         session_id: Option<String>,
         recursive: Option<bool>,
         #[serde(default, deserialize_with = "present")]
+        codex_mode: Option<CodexMode>,
+        #[serde(default, deserialize_with = "present")]
+        assistant_interaction: Option<bool>,
+        #[serde(default, deserialize_with = "present")]
+        full_access_confirmed: Option<bool>,
+        #[serde(default, deserialize_with = "present")]
         project_id: Option<String>,
         #[serde(default, deserialize_with = "present")]
         project_authorized: Option<bool>,
@@ -224,6 +236,7 @@ pub struct Desktop {
     login: Box<dyn Autostart>,
     cli: Box<dyn CliSubmission>,
     // Keep the lock until all workers and CLI grants have been dropped.
+    storage: PathBuf,
     _lock: File,
 }
 
@@ -337,6 +350,7 @@ impl Desktop {
             vault,
             cli,
             login: Box::new(login),
+            storage: dir.canonicalize().map_err(|_| INVALID)?,
             _lock: lock,
         })
     }
@@ -345,7 +359,38 @@ impl Desktop {
     /// can reference its opaque selection but cannot provide an arbitrary cwd.
     pub fn select_project(&self, path: &Path) -> Result<Value, String> {
         let _active = self.worker.begin_mutation()?;
+        self.check_storage(path)?;
         self.worker.projects().select(path)
+    }
+
+    pub fn select_projects(&self, paths: &[PathBuf]) -> Result<Value, String> {
+        let _active = self.worker.begin_mutation()?;
+        for path in paths {
+            self.check_storage(path)?;
+        }
+        self.worker.projects().select_many(paths)
+    }
+
+    pub fn append_projects(&self, previous_id: &str, paths: &[PathBuf]) -> Result<Value, String> {
+        let _active = self.worker.begin_mutation()?;
+        for path in paths {
+            self.check_storage(path)?;
+        }
+        self.worker.projects().append(previous_id, paths)
+    }
+
+    fn check_storage(&self, path: &Path) -> Result<(), String> {
+        // Even a legitimate picker selection must never include our SQLite
+        // files, private credentials or their parent directory.
+        #[cfg(windows)]
+        crate::windows_storage::directory(path)?;
+        let selected = path
+            .canonicalize()
+            .map_err(|_| "项目目录已失效，请重新选择。")?;
+        if selected.starts_with(&self.storage) || self.storage.starts_with(selected) {
+            return Err("项目不能包含千潭阁私有数据目录，或位于该目录内。".into());
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -532,6 +577,9 @@ impl Desktop {
                 authorized,
                 session_id,
                 recursive,
+                codex_mode,
+                assistant_interaction,
+                full_access_confirmed,
                 project_id,
                 project_authorized,
                 autonomous,
@@ -541,7 +589,34 @@ impl Desktop {
                 if !authorized {
                     return Err("缺少发送授权，任务未提交。".into());
                 }
+                // A .11 sender omits the entire group. A partial request
+                // cannot silently opt into a different mode or authority.
+                let settings = match (codex_mode, assistant_interaction, full_access_confirmed) {
+                    (None, None, None) => None,
+                    (Some(CodexMode::AutoReview), Some(enabled), None)
+                        if enabled || preapproval.is_none() => Some((CodexMode::AutoReview, enabled)),
+                    (Some(CodexMode::Manual), Some(enabled), None) if preapproval.is_none() =>
+                        Some((CodexMode::Manual, enabled)),
+                    (Some(CodexMode::FullAccess), Some(enabled), Some(true))
+                        if project_id.is_some() && project_authorized == Some(true) && preapproval.is_none() =>
+                        Some((CodexMode::FullAccess, enabled)),
+                    (Some(CodexMode::FullAccess), _, _) => return Err(
+                        "Full Access 会取消 Codex 文件和网络沙箱，请重新选择项目并明确确认本次使用。".into()),
+                    _ => return Err("请核对本次的 Codex 审批模式、交互开关和授权范围。".into()),
+                };
                 let submit = |grant: Option<&str>| {
+                    if let Some((mode, enabled)) = settings {
+                        return db.submit_codex(
+                            &assistant_id,
+                            session_id.as_deref(),
+                            &prompt,
+                            &service_id,
+                            recursive,
+                            ReviewOptions { autonomous, grant },
+                            mode,
+                            enabled,
+                        );
+                    }
                     db.submit_reviewed(
                         &assistant_id,
                         session_id.as_deref(),
@@ -555,11 +630,13 @@ impl Desktop {
                     (None, None) if preapproval.is_none() => {
                         submit(None).map_err(|e| e.to_string())?.id
                     }
-                    (Some(id), Some(true)) => {
-                        self.worker
-                            .projects()
-                            .submit(id, preapproval, db, |nonce| submit(Some(nonce)))?
-                    }
+                    (Some(id), Some(true)) => self.worker.projects().submit(
+                        id,
+                        preapproval,
+                        db,
+                        settings.is_some(),
+                        |nonce| submit(Some(nonce)),
+                    )?,
                     _ => return Err("请重新选择项目并明确授权本次任务。".into()),
                 })
             }
@@ -658,6 +735,12 @@ mod tests {
             json!({"op":"submit_cli","assistantId":"x","backend":"claude","model":"m",
                    "prompt":"t","apiKey":"fixture","authorized":true,"args":["--extra"]}),
             json!({"op":"read_credential"}),
+            json!({"op":"submit","assistantId":"a","serviceId":"s","sessionId":null,
+                "prompt":"p","authorized":true,"codexMode":"danger-full-access"}),
+            json!({"op":"submit","assistantId":"a","serviceId":"s","sessionId":null,
+                "prompt":"p","authorized":true,"assistantInteraction":null}),
+            json!({"op":"submit","assistantId":"a","serviceId":"s","sessionId":null,
+                "prompt":"p","authorized":true,"fullAccessConfirmed":null}),
             json!({"op":"answer_question","id":"test","answer":"ok","approved":true}),
             json!({"op":"review_project","id":"test","approved":true,"rootId":"fake"}),
             json!({"op":"submit","assistantId":"a","serviceId":"s","sessionId":null,

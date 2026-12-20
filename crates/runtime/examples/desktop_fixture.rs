@@ -200,7 +200,12 @@ impl Runtime for Fixture {
                 "询问命名" => {
                     Turn::Final(job.guidance_call("fixture-question", "导出函数叫什么？")?)
                 }
-                "修改项目" | "再次修改项目" => {
+                "修改项目" | "再次修改项目" | "修改第二目录" => {
+                    let path = if prompt == "修改第二目录" {
+                        "@2/new.js"
+                    } else {
+                        "main.js"
+                    };
                     let content = if prompt == "再次修改项目" {
                         "module.exports = 43;\n"
                     } else {
@@ -209,7 +214,7 @@ impl Runtime for Fixture {
                     job.project_call(
                         "fixture-write",
                         "project_write",
-                        &json!({"path":"main.js","content":content}),
+                        &json!({"path":path,"content":content}),
                     )?;
                     Turn::Final("项目修改完成".into())
                 }
@@ -288,7 +293,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         FixtureCli,
     )?;
     let project = dir.path().join("demo");
-    std::fs::create_dir_all(project.join(".git"))?;
+    std::fs::create_dir(&project)?;
+    let second = dir.path().join("second");
+    std::fs::create_dir(&second)?;
+    #[cfg(unix)]
+    let second = second.canonicalize()?;
     std::fs::write(project.join("main.js"), "module.exports = 17;\n")?;
     #[cfg(unix)]
     let project = project.canonicalize()?;
@@ -298,6 +307,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // The offline bridge must never reach the real model directory.
         let reply = if request == json!({"op":"pick_project"}) {
             json!({"ok":true,"project":desktop.select_project(&project)?})
+        } else if let Some(previous) = request["previousProjectId"].as_str()
+            && request == json!({"op":"pick_project","previousProjectId":previous})
+        {
+            match desktop.append_projects(previous, std::slice::from_ref(&second)) {
+                Ok(project) => json!({"ok":true,"project":project}),
+                Err(error) => json!({"ok":false,"error":error}),
+            }
         } else if request == json!({"op":"start_connect"}) {
             #[cfg(feature = "connect-fixture")]
             {

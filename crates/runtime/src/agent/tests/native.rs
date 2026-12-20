@@ -13,6 +13,14 @@ pub(super) fn has_tool(request: &Value, name: &str) -> bool {
 }
 
 pub(super) fn assert_request(request: &Value) {
+    assert_tools(request, false);
+}
+
+pub(super) fn assert_owner_input_request(request: &Value) {
+    assert_tools(request, true);
+}
+
+fn assert_tools(request: &Value, owner_input: bool) {
     let input = request["input"].as_array().unwrap();
     assert!(
         input
@@ -25,13 +33,23 @@ pub(super) fn assert_request(request: &Value) {
     assert!(request["reasoning"]["summary"].is_null());
     assert!(has_tool(request, "search_memory"));
     assert!(has_tool(request, "ask_guidance"));
-    assert!(
-        request["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|tool| tool["type"] == "function")
-    );
+    // Legacy threads must expose only top-level dynamic functions. New
+    // threads add exactly the owner's native question namespace.
+    let mut extra = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|tool| tool["type"] != "function");
+    if owner_input {
+        let ns = extra.next().expect("missing native question tool");
+        assert_eq!(ns["type"], "namespace");
+        assert_eq!(ns["name"], "message_user");
+        let tools = ns["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["type"], "function");
+        assert_eq!(tools[0]["name"], "request_user_input");
+    }
+    assert!(extra.next().is_none(), "unexpected additional tools");
 }
 
 pub(super) enum End {
@@ -126,6 +144,9 @@ pub(super) fn call_ending(
     let item_id = format!("fc_{id}");
     let mut item = json!({"type":"function_call","status":"in_progress","id":item_id,
         "name":name,"arguments":"","call_id":id});
+    if name == "request_user_input" {
+        item["namespace"] = json!("message_user");
+    }
     s.event(json!({"type":"response.output_item.added","output_index":0,"item":item}));
     item["arguments"] = json!(args.to_string());
     s.event(

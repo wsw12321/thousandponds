@@ -30,6 +30,9 @@ macro_rules! text_enum {
 
 text_enum!(Protocol { Openai => "openai", OpenaiChat => "openai_chat", Claude => "claude" });
 text_enum!(CodexSource { Bundled => "bundled", Local => "local" });
+// Legacy means pre-v5 behavior, including the existing guidance rules.
+// It is never an alias for a current Codex preset.
+text_enum!(CodexMode { Legacy => "legacy", AutoReview => "auto_review", Manual => "manual", FullAccess => "full_access" });
 text_enum!(Backend { Responses => "responses", Codex => "codex", Claude => "claude", Opencode => "opencode" });
 text_enum!(Phase { Standard => "standard", Planning => "planning", Leaf => "leaf", Summarizing => "summarizing" });
 text_enum!(Status { Queued => "queued", Running => "running", Waiting => "waiting", Succeeded => "succeeded", Failed => "failed", Cancelled => "cancelled", Interrupted => "interrupted" });
@@ -108,6 +111,8 @@ pub struct Task {
     pub phase: Phase,
     pub project: bool,
     pub autonomous: bool,
+    pub codex_mode: CodexMode,
+    pub assistant_interaction: bool,
     pub prompt: String,
     pub status: Status,
     pub result: Option<String>,

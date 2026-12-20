@@ -1,7 +1,9 @@
 export type ID = string
 export type Cli = 'codex' | 'claude' | 'opencode'
 export type CodexSource = 'bundled' | 'local'
-export type Project = { id: ID; path: string }
+export const codexModes = { auto_review: '自动审核', manual: '手动审批', full_access: 'Full Access' }
+export type CodexMode = keyof typeof codexModes
+export type Project = { id: ID; path: string; paths: string[] }
 export type Preapproval = { writePaths: string[]; commands: string[]; minutes: number }
 export type ActiveGrant = Omit<Preapproval, 'minutes'> & { treeId: ID; path: string; expiresAt: number }
 export type ProjectApproval = {
@@ -93,7 +95,7 @@ export type Command =
   | ConnectRequest
   | { op: 'save_connect'; connectionId: ID; name: string; defaultModel: string }
   | { op: 'snapshot' }
-  | { op: 'pick_project' }
+  | { op: 'pick_project'; previousProjectId?: ID }
   | { op: 'review_project'; id: ID; approved: boolean }
   | { op: 'answer_question'; id: ID; answer: string }
   | { op: 'revoke_preapproval'; treeId: ID }
@@ -114,6 +116,9 @@ export type Command =
       authorized: true
       sessionId: ID | null
       prompt: string
+      codexMode: CodexMode
+      assistantInteraction: boolean
+      fullAccessConfirmed?: true
       recursive?: boolean
       projectId?: ID
       projectAuthorized?: true
@@ -190,6 +195,8 @@ export type Snapshot = {
     backend: 'responses' | Cli
     phase?: 'standard' | 'planning' | 'leaf' | 'summarizing' // Older snapshots have no recursive phase.
     project?: boolean
+    codexMode?: CodexMode | 'legacy'
+    assistantInteraction?: boolean
     autonomous?: boolean
     prompt: string
     status: 'queued' | 'running' | 'waiting' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'

@@ -97,9 +97,9 @@ function Sidebar() {
     ['memories', '记忆库', BookOpen, snapshot.memories.filter((m) => m.state === 'pending').length],
   ] as const
   return (
-    <aside className="sidebar">
+    <aside className="sidebar" aria-label="应用导航">
       <Brand />
-      <nav>
+      <nav aria-label="工作区">
         {links.map(([name, label, Icon, count]) => (
           <button
             key={name}
@@ -133,7 +133,7 @@ function Sidebar() {
           <Plus size={18} />
         </button>
       </div>
-      <div className="tree">
+      <div className="tree" role="region" aria-label="我的水系">
         {roots.length ? (
           <ul>
             {roots.map((r) => (
@@ -141,11 +141,7 @@ function Sidebar() {
             ))}
           </ul>
         ) : (
-          <p>
-            创建源泉后，在这里查看
-            <br />
-            它和下级助手。
-          </p>
+          <p>新建源泉后，可在这里切换助手。</p>
         )}
       </div>
       <button className="settings" aria-label="全局设置" aria-haspopup="dialog" onClick={() => show({ name: 'settings' })}>
@@ -166,11 +162,11 @@ function Home() {
   const pending = snapshot.memories.filter((m) => m.state === 'pending').length
   const tasks = snapshot.tasks.slice(-6).reverse()
   return (
-    <div className="page home">
+    <div className={roots.length ? 'page home populated' : 'page home'}>
       <div className="hero">
         <Landscape />
         <div className="intro">
-          <div className="eyebrow">THOUSAND PONDS · PERSONAL AI</div>
+          {!roots.length && <div className="eyebrow">THOUSAND PONDS · PERSONAL AI</div>}
           <h1>{roots.length ? '我的水域' : '建立第一条水系'}</h1>
           <p>
             {roots.length
@@ -203,7 +199,7 @@ function Home() {
                 >
                   <Avatar a={root} />
                   <div className="grow">
-                    <strong className="cut">{root.name}</strong>
+                    <strong className="cut" title={root.name}>{root.name}</strong>
                     <small>
                       {team.length - 1} 个支流 · {count} 项未结束
                     </small>
@@ -222,7 +218,7 @@ function Home() {
               tasks.map((t) => (
                 <button key={t.id} onClick={() => go({ name: 'tasks', id: t.id })}>
                   <Status task={t} />
-                  <span className="cut">{t.prompt}</span>
+                  <span className="cut" title={t.prompt}>{t.prompt}</span>
                   <small className="cut">{who(t.assistantId)}</small>
                   <small>{dateTime(t.createdAt)}</small>
                   <ChevronRight size={16} />

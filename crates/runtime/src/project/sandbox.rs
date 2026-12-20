@@ -284,9 +284,15 @@ impl Drop for Build {
     }
 }
 
-pub(super) fn run(job: &Job<'_>, root: &Root, call_id: &str, id: &str) -> Result<String> {
+pub(super) fn run(
+    job: &Job<'_>,
+    root: &Root,
+    call_id: &str,
+    id: &str,
+    prefix: &str,
+) -> Result<String> {
     let args = command(id)?;
-    let label = args.join(" ");
+    let label = format!("{prefix}{}", args.join(" "));
     let binary = job.binary.get().ok_or_else(unavailable)?;
     let profile = interactive::profile().map_err(TurnError::Failed)?;
     let mut probe =

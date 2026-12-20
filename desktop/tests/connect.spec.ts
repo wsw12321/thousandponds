@@ -4,6 +4,7 @@ import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { test, expect } from '@playwright/test'
 import { connect, start } from './fixture'
+import { choose, combo, expectOptions } from './choices'
 
 const origin = 'https://ai.water555.com'
 const legacyOrigin = 'https://codex.water555.com'
@@ -266,7 +267,7 @@ test('百川阁官方接入经浏览器确认、一次性兑换和模型发现�
     baseUrl = origin + '/v1'
     await open()
     await finish('confirm')
-    await expect(dialog.getByLabel('默认模型').locator('option')).toHaveText(['model-a', 'model-b'])
+    await expectOptions(combo(dialog, '默认模型'), ['model-a', 'model-b'])
     // Hiding the native window invalidates the grant even after discovery.
     await runtime.dispatch({ op: 'cancel_connect', connectionId })
     await page.evaluate(() => window.dispatchEvent(new Event('focus')))
@@ -274,7 +275,7 @@ test('百川阁官方接入经浏览器确认、一次性兑换和模型发现�
     await expect(dialog.getByRole('button', { name: '保存供应商' })).toHaveCount(0)
     await open()
     await finish('confirm')
-    await dialog.getByLabel('默认模型').selectOption('model-b')
+    await choose(combo(dialog, '默认模型'), 'model-b')
     await expect(dialog).toContainText(origin + '/v1')
     const newName = '百川阁（ai.water555.com）'
     await expect(dialog.getByLabel('供应商名称')).toHaveValue(newName)

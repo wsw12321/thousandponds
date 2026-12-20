@@ -102,10 +102,12 @@ until win=$(xdotool search --onlyvisible --limit 1 --name '^千潭阁$') &&
     fi
     sleep .25
 done
-# Wait for WebKit to paint the dashboard. Open the first assistant, then focus the composer.
-sleep 3
-xdotool mousemove --window "$win" 420 435 sleep .4 mousedown 1 sleep .15 mouseup 1 sleep .6 click 1 sleep .8
-xdotool mousemove --window "$win" 500 645 sleep .3 mousedown 1 sleep .15 mouseup 1 sleep .5
+# Use the first sidebar row, independent of the dashboard cards and recent tasks.
+# These coordinates are relative to the default 1280×820 window on the Xvfb display.
+# The native window can appear well before WebKit paints the first snapshot.
+sleep 8
+xdotool mousemove --window "$win" 90 383 sleep .4 mousedown 1 sleep .15 mouseup 1 sleep .6 click 1 sleep 2
+xdotool mousemove --window "$win" 500 660 sleep .3 mousedown 1 sleep .15 mouseup 1 sleep .5
 
 check_tasks() {
     python3 -IB - "$@" <<'PY'

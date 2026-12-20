@@ -26,7 +26,14 @@ jobs:
     uses: ./.github/workflows/preview-platform.yml
     with:
       platform: linux
-      version: 0.1.1-preview.11
+      version: 0.1.1-preview.12
+      stage: false
+
+  windows-installer:
+    uses: ./.github/workflows/preview-platform.yml
+    with:
+      platform: windows
+      version: 0.1.1-preview.12
       stage: false
 
   native:
@@ -73,20 +80,21 @@ jobs:
       - name: Stage the pinned local Codex distribution on disposable Windows
         if: runner.os == 'Windows'
         run: python -IB scripts/windows_cli_fixture.py --codex-only
-      - name: Verify project consent, edits and sandbox outcomes through desktop IPC
+      - name: Verify both sources, access modes, interaction and project edits through desktop IPC
         if: runner.os != 'Linux'
         env:
-          PONDS_CODEX_TEST_BINARY: ${{ github.workspace }}/desktop/src-tauri/codex-agent/codex${{ runner.os == 'Windows' && '.exe' || '' }}
+          # Exercise the actual resource copied beside the desktop executable.
+          PONDS_CODEX_TEST_BINARY: ${{ github.workspace }}/target/debug/codex-agent/codex${{ runner.os == 'Windows' && '.exe' || '' }}
           # Require actual successful and failing tests under Seatbelt. Server
           # 2022 has no MXC and must reject the command before starting it.
           PONDS_REQUIRE_PROJECT_COMMANDS: ${{ runner.os == 'macOS' && '1' || '0' }}
         run: cargo test --locked -p thousandponds-runtime --lib agent::tests::project -- --ignored --test-threads=1 --nocapture
       - name: Check native project picker IPC permissions
         run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml packaged_capability_allows_only_the_main_window_to_dispatch
-      - name: Verify both Codex sources with loopback providers
+      - name: Verify both Codex sources, multi-root access and interaction with loopback providers
         if: runner.os == 'Linux'
         env:
-          PONDS_CODEX_TEST_BINARY: ${{ github.workspace }}/desktop/src-tauri/codex-agent/codex
+          PONDS_CODEX_TEST_BINARY: ${{ github.workspace }}/target/debug/codex-agent/codex
           PONDS_TEST_CODEX: ${{ github.workspace }}/desktop/src-tauri/codex-agent/codex
         run: |
           # Never relax AppArmor for CI. On hosts that restrict unprivileged
@@ -103,7 +111,7 @@ jobs:
         working-directory: desktop
         run: |
           $env:CHROMIUM_PATH = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
-          npm run test:ui -- --grep '项目|审批'
+          npm run test:ui -- --grep '项目|审批|自动审核|交互|Full Access'
       - name: Test desktop UI against the isolated Rust fixture
         if: runner.os == 'Linux'
         working-directory: desktop
@@ -147,6 +155,6 @@ jobs:
         run: |
           rustup toolchain install 1.100.1 --profile minimal --target x86_64-pc-windows-msvc
           cargo test --locked --target x86_64-pc-windows-msvc -p thousandponds-runtime --lib --no-run
-      - name: Require host edits, real MXC Python build and tests through ordinary and nested desktop IPC
+      - name: Require multi-root access modes, interaction and real MXC Python build and tests
         run: |
           cargo test --locked --target x86_64-pc-windows-msvc -p thousandponds-runtime --lib agent::tests::project:: -- --ignored --test-threads=1 --nocapture

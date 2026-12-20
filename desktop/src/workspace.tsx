@@ -7,6 +7,8 @@ import {
   FolderOpen,
   GitBranch,
   MessagesSquare,
+  PanelRightClose,
+  PanelRightOpen,
   Plus,
   Settings2,
   SlidersHorizontal,
@@ -14,10 +16,15 @@ import {
   Waves,
   X,
 } from 'lucide-react'
-import { type Assistant, type ID, type Project, type Task, agentEngine, clients, codexNames, shortId, unfinished } from './ipc'
+import {
+  type Assistant, type CodexMode, type ID, type Project, type Task,
+  agentEngine, clients, codexModes, codexNames, shortId, unfinished,
+} from './ipc'
+import { Select } from './select'
 import { useApp } from './state'
 import { Avatar, Jump, PageTitle } from './shared'
 import { Conversation } from './conversation'
+import { projectPaths } from './project'
 
 export function Workspace({ assistant: a, selected }: { assistant: Assistant; selected?: ID | null }) {
   const { snapshot, active, go, show, who, serviceOf, busy, write, preferences, pickProject } = useApp()
@@ -27,12 +34,22 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
     selected === undefined ? (sessions.find((s) => s.serviceId === a.serviceId)?.id ?? null) : selected,
   )
   const [submitted, track] = useState<ID | null>(null)
+  // Keep the workspace mounted while resizing or toggling the inspector.
+  const [details, setDetails] = useState(() => matchMedia('(min-width: 1081px)').matches)
+  useEffect(() => {
+    const wide = matchMedia('(min-width: 1081px)')
+    const resize = () => setDetails(wide.matches)
+    wide.addEventListener('change', resize)
+    return () => wide.removeEventListener('change', resize)
+  }, [])
   const [prompt, edit] = useState('')
   const [draftService, setDraftService] = useState(a.serviceId)
   const [recursiveService, setRecursiveService] = useState<ID | null>(null)
   const [autonomousService, setAutonomousService] = useState<ID | null>(null)
-  const autonomous = !!service && service.id === autonomousService
-  const [project, selectProject] = useState<Project | null>(null)
+  const [assistantInteraction, setInteraction] = useState(true)
+  const [codexMode, setMode] = useState<CodexMode>('auto_review')
+  const autonomous = assistantInteraction && !!service && service.id === autonomousService
+  const [project, setProject] = useState<Project | null>(null)
   const [backend, choose] = useState<Task['backend']>('responses')
   const [model, setModel] = useState('')
   const [hasKey, setHasKey] = useState(false)
@@ -55,12 +72,20 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
   const memories = snapshot.memories.filter((m) => m.assistantId === a.id)
   const openService = () => show({ name: 'service', id: a.id })
 
+  function selectProject(next: Project | null) {
+    // Never carry Full Access to a different selection or the next task.
+    if (codexMode === 'full_access') setMode('auto_review')
+    setProject(next)
+  }
+
   function switchBackend(next: Task['backend']) {
     setHasKey(false)
     setModel('')
     setRecursiveService(null)
     setAutonomousService(null)
-    selectProject(null)
+    setProject(null)
+    setMode('auto_review')
+    setInteraction(true)
     choose(next)
   }
   function openSession(id: ID | null) {
@@ -80,9 +105,10 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
     if (!canSend) return
     const base = { assistantId: a.id, prompt: prompt.trim(), authorized: true } as const
     if (backend === 'responses') {
-      if (!service) return
+      if (!service || (!project && codexMode === 'full_access')) return
       const command = {
         op: 'submit', ...base, sessionId: session, serviceId: service.id,
+        codexMode, assistantInteraction,
         ...(recursive && { recursive }), ...(autonomous && { autonomous }),
       } as const
       const then = (id: ID | null) => {
@@ -154,43 +180,45 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
       <header className="page-header">
         <Avatar a={a} />
         <div className="grow">
-          <h1 className="cut">{a.name}</h1>
+          <h1 className="cut" title={a.name}>{a.name}</h1>
           <p className="cut">
             {a.parentId ? '支流 · 上级 ' + who(a.parentId) : '源泉'} · {shortId(a.id)}
           </p>
         </div>
-        <button className="outline" onClick={() => show({ name: 'profile', id: a.id })}>
+        <button className="text" onClick={() => show({ name: 'profile', id: a.id })}>
           <Settings2 size={16} />
           助手设置
         </button>
-        <button className="primary" onClick={() => show({ name: 'create', parent: a.id })}>
+        <button className="outline" onClick={() => show({ name: 'create', parent: a.id })}>
           <GitBranch size={16} />
           新建支流
         </button>
+        <button
+          className="icon details-toggle" aria-controls="assistant-details" aria-expanded={details}
+          aria-label={details ? '收起助手资料' : '展开助手资料'}
+          title={details ? '收起助手资料' : '展开助手资料'}
+          onClick={() => setDetails(!details)}
+        >
+          {details ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}
+        </button>
       </header>
-      <div className="desk">
-        <div className="panel chat">
+      <div className={details ? 'desk with-details' : 'desk'}>
+        <div className="chat">
           <div className="chat-controls row">
             <MessagesSquare size={17} />
-            <select
-              className="plain grow"
-              aria-label="选择会话"
-              disabled={busy}
-              value={session || ''}
-              onChange={(e) => openSession(e.target.value || null)}
-            >
-              <option value="">新会话</option>
-              {sessions.map((s) => {
-                const first = snapshot.tasks.find((t) => t.sessionId === s.id)
-                return (
-                  <option key={s.id} value={s.id}>
-                    {s.serviceId !== a.serviceId && '历史 · '}
-                    {first?.initiatorId && `来自助手 · ${who(first.initiatorId)} · `}
-                    {first?.prompt.slice(0, 32)} · {shortId(s.id)}
-                  </option>
-                )
-              })}
-            </select>
+            <Select
+              className="plain grow" label="选择会话" searchLabel="筛选会话" disabled={busy}
+              value={session || ''} onChange={(id) => openSession(id || null)}
+              options={[
+                { value: '', label: '新会话' },
+                ...sessions.map((s) => {
+                  const first = snapshot.tasks.find((t) => t.sessionId === s.id)
+                  const source = first?.initiatorId ? '来自助手 · ' + who(first.initiatorId) + ' · ' : ''
+                  const prefix = s.serviceId !== a.serviceId ? '历史 · ' : ''
+                  return { value: s.id, label: prefix + source + (first?.prompt.slice(0, 64) ?? '') + ' · ' + shortId(s.id) }
+                }),
+              ]}
+            />
             <button className="text" disabled={busy} onClick={() => openSession(null)}>
               <Plus size={15} />
               新会话
@@ -210,8 +238,8 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                     ? '只处理本次文本。需要操作自己的项目时，请在终端打开原版 CLI。'
                     : service
                       ? project
-                        ? '发送时核对项目和模型服务。写入、构建和测试默认逐项审批。'
-                        : '查看目录、读取文件或修改代码前，请点「选择项目」，选取本机 Git 项目根目录并确认授权。'
+                        ? '发送前请核对全部目录、写入权限和模型服务。'
+                        : '若需读写本机文件，请点「选择项目」并授权一个或多个文件夹，无需 Git 仓库。'
                       : snapshot.cliTextSupported
                         ? '配置模型服务，或在下方选择单次文本任务。'
                         : '配置模型服务后可发送任务，也可为本次任务选择项目。'}
@@ -254,6 +282,35 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
             )}
             {!cli && !old && service?.configured && (
               <div className="autonomous-mode">
+                <Select
+                  label="Codex 审批模式"
+                  title="自动审核和手动审批使用工作区写入沙箱。Full Access 需先选择项目并单独确认。"
+                  disabled={busy} value={codexMode}
+                  onChange={(value) => setMode(value as CodexMode)}
+                  options={Object.entries(codexModes).map(([value, label]) => ({
+                    value, label, disabled: value === 'full_access' && !project,
+                  }))}
+                />
+                <label className="check">
+                  <input
+                    type="checkbox" checked={assistantInteraction} disabled={busy}
+                    aria-describedby="interaction-note"
+                    onChange={(e) => {
+                      setInteraction(e.target.checked)
+                      setAutonomousService(null)
+                    }}
+                  />
+                  允许助手进行交互
+                </label>
+                <small id="interaction-note">
+                  {codexMode === 'full_access'
+                    ? '将取消 Codex 文件和网络沙箱。'
+                    : assistantInteraction ? '助手可答技术问题。Codex 原生询问和授权由你处理。' : '问题直接交给你，不改变审批模式。'}
+                </small>
+              </div>
+            )}
+            {!cli && !old && service?.configured && assistantInteraction && (
+              <div className="autonomous-mode">
                 <label className="check">
                   <input
                     type="checkbox"
@@ -265,9 +322,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                   完全自主模式
                 </label>
                 <small id="autonomous-note">
-                  {autonomous
-                    ? '本次任务及下级自行判断技术问题，无法安全决定时停止。操作仍按授权审批。'
-                    : '仅本次任务自行处理技术问题，不扩大操作权限。'}
+                  仅本次任务可让下级额外核对一次现有资料，仍有疑问时交给你。
                 </small>
               </div>
             )}
@@ -301,9 +356,17 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
             {!cli && !old && project && (
               <div className="project-path">
                 <FolderOpen size={15} />
-                <bdi className="grow">{project.path}</bdi>
+                {project.paths.length > 1 && <strong>{project.paths.length} 个目录</strong>}
+                <bdi className="grow" tabIndex={0}>{projectPaths(project)}</bdi>
                 <button
-                  className="icon" aria-label="移除项目" title="改为无项目聊天"
+                  className="text project-pick" disabled={busy || project.paths.length >= 16}
+                  title="向本次项目添加其他目录，最多 16 个，不能重复或相互包含"
+                  onClick={() => void pickProject(selectProject, project.id)}
+                >
+                  <Plus size={15} />添加目录
+                </button>
+                <button
+                  className="icon" aria-label="移除项目" title="清空全部目录，改为无项目聊天"
                   disabled={busy} onClick={() => selectProject(null)}
                 >
                   <X size={15} />
@@ -332,25 +395,18 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                 ref={draft}
               />
             )}
-            <div className="row">
-              <select
-                aria-label="执行方式"
-                title="下次发送的执行方式。历史任务以各自的进程记录为准。"
-                value={backend}
-                disabled={busy}
-                onChange={(e) => switchBackend(e.target.value as Task['backend'])}
-              >
-                <option value="responses">{agentEngine(snapshot.codexSource)}</option>
-                {snapshot.cliTextSupported && (
-                  <optgroup label="单次文本工具">
-                    {Object.entries(clients).map(([key, client]) => (
-                      <option key={key} value={key}>
-                        {key === 'codex' ? codexNames[snapshot.codexSource] : client.name} · 单次文本
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-              </select>
+            <div className="row compose-actions">
+              <Select
+                label="执行方式" title="下次发送的执行方式。历史任务以各自的进程记录为准。"
+                value={backend} disabled={busy} onChange={(value) => switchBackend(value as Task['backend'])}
+                options={[
+                  { value: 'responses', label: agentEngine(snapshot.codexSource) },
+                  ...(snapshot.cliTextSupported ? Object.entries(clients).map(([value, client]) => ({
+                    value, group: '单次文本工具',
+                    label: (value === 'codex' ? codexNames[snapshot.codexSource] : client.name) + ' · 单次文本',
+                  })) : []),
+                ]}
+              />
               {backend !== 'responses' ? (
                 <button
                   className="text open-terminal"
@@ -361,7 +417,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                   在终端打开
                 </button>
               ) : (
-                <button className="text shrink" aria-label="模型服务" onClick={openService}>
+                <button className="text shrink" aria-label="模型服务" title={service?.model ?? '配置模型服务'} onClick={openService}>
                   <SlidersHorizontal size={15} />
                   <span className="cut">{service?.model ?? '配置服务'}</span>
                 </button>
@@ -369,7 +425,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
               {!cli && !old && service?.configured && (
                 <button
                   className="text project-pick" disabled={busy}
-                  title={project ? '为本次任务重新选择 Git 项目根目录' : '选择本机 Git 项目根目录，发送前确认授权。未选择时只聊天。'}
+                  title={project ? '重新选择全部目录' : '选择一个或多个本机文件夹，发送前确认授权。未选择时只聊天。'}
                   onClick={() => void pickProject(selectProject)}
                 >
                   <FolderOpen size={15} />
@@ -388,17 +444,20 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
               : cli ? '在空目录运行，不附带历史或记忆。API 可能收费，文本和结果将保留在本机。'
               : old ? '历史会话仅供查看，当前设置只影响后续任务。'
               : <>
-                {project ? '仅新任务使用此项目，发送前需授权'
-                  : service?.configured && '下次发送未授权项目。查看目录前请点「选择项目」并授权新任务。'}
-                {!project && (preferences.ctrlToSend ? ' Ctrl + Enter 发送，Enter 或 Shift + Enter 换行' : ' Enter 发送，Ctrl + Enter 或 Shift + Enter 换行')}
-                {service && (recursive
-                  ? ' · 递归委派可能多次计费'
-                  : ' · ' + (service.allowDelegation ? '已授权管理下级' : '未授权管理下级') + '，可能多次计费')}
+                {service?.configured && (
+                  <span>{project ? '仅新任务使用此项目，发送前需授权' : '未授权项目。查看目录前请点「选择项目」并授权新任务。'}</span>
+                )}
+                {service && <span>{recursive
+                  ? '递归委派可能多次计费'
+                  : (service.allowDelegation ? '已授权管理下级' : '未授权管理下级') + '，可能多次计费'}</span>}
+                {!project && <span className="shortcut">{preferences.ctrlToSend
+                  ? 'Ctrl + Enter 发送，Enter 或 Shift + Enter 换行'
+                  : 'Enter 发送，Ctrl + Enter 或 Shift + Enter 换行'}</span>}
               </>}
           </small>
         </div>
-        <aside className="details">
-          <section className="panel">
+        <aside className="details" id="assistant-details" aria-label="助手资料" hidden={!details}>
+          <section>
             <div className="row">
               <h3>助手资料</h3>
               <Jump onClick={() => go({ name: 'tasks', owner: a.id })}>任务记录</Jump>
@@ -417,7 +476,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
               <ChevronRight size={15} />
             </button>
           </section>
-          <section className="panel">
+          <section>
             <div className="row">
               <h3>记忆库</h3>
               <button
@@ -438,7 +497,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
               <ChevronRight size={15} />
             </button>
           </section>
-          <section className="panel">
+          <section>
             <h3>直属支流 · {children.length}</h3>
             {children.length === 0 && <p>可创建支流，分工处理任务。</p>}
             {children.map((c) => (

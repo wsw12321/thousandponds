@@ -108,14 +108,28 @@ fn pick<R: Runtime>(app: &AppHandle<R>, title: &str) -> Result<Option<FilePath>,
         .blocking_pick_folder())
 }
 
-pub(super) fn pick_project<R: Runtime>(app: &AppHandle<R>) -> Result<Option<PathBuf>, String> {
+pub(super) fn pick_project<R: Runtime>(app: &AppHandle<R>) -> Result<Option<Vec<PathBuf>>, String> {
     let _guard = PICKING.try_lock().map_err(|_| "请先完成上一次目录选择。")?;
-    // Preserve the original path so runtime checks can reject symlinks and junctions.
-    match pick(app, "为本次助手任务选择本机 Git 项目根目录")? {
-        None => Ok(None),
-        Some(FilePath::Path(path)) if path.is_absolute() => Ok(Some(path)),
-        _ => Err(DIRECTORY.into()),
-    }
+    // Preserve each original path so runtime checks can reject links and
+    // junctions. Never silently drop an invalid entry from a selection.
+    let window = app.get_webview_window("main").ok_or(DIRECTORY)?;
+    let picked = app
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("为本次助手任务选择本机项目目录（可多选）")
+        .blocking_pick_folders();
+    picked
+        .map(|items| {
+            items
+                .into_iter()
+                .map(|item| match item {
+                    FilePath::Path(path) if path.is_absolute() => Ok(path),
+                    _ => Err(DIRECTORY.to_owned()),
+                })
+                .collect()
+        })
+        .transpose()
 }
 
 pub(super) fn open<R: Runtime>(app: &AppHandle<R>, request: Value) -> Result<(), String> {

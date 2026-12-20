@@ -149,17 +149,20 @@ function usePonds(data: Snapshot | null) {
     }
     navigate(next)
   }
-  async function pickProject(select: (project: Project) => void) {
+  async function pickProject(select: (project: Project) => void, previousProjectId?: ID) {
     if (lock.current || offline) return
     lock.current = true
     setBusy(true)
     setError('')
     try {
-      const reply = await invoke<Reply>('dispatch', { request: { op: 'pick_project' } })
+      const request = { op: 'pick_project', ...(previousProjectId && { previousProjectId }) }
+      const reply = await invoke<Reply>('dispatch', { request })
       if (!reply.ok) setError(reply.error)
       else if (!('project' in reply)) throw Error()
       else if (reply.project !== null) {
-        if (!reply.project.id || !reply.project.path) throw Error()
+        const { id, path, paths } = reply.project
+        if (!id || !path || !Array.isArray(paths) || paths[0] !== path ||
+          paths.some((p) => typeof p !== 'string' || !p)) throw Error()
         select(reply.project)
       }
     } catch {

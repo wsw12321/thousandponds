@@ -30,7 +30,7 @@ type Request =
   | { op: 'set_update_channel', channel: UpdateChannel }
   | { op: 'install_update', channel: UpdateChannel, version: string, authorized: true }
   | { op: 'snapshot' }
-  | { op: 'pick_project' }
+  | { op: 'pick_project', previousProjectId?: ID }
   | { op: 'review_project', id: ID, approved: boolean }
   | { op: 'answer_question', id: ID, answer: string }
   | { op: 'revoke_preapproval', treeId: ID }
@@ -47,7 +47,7 @@ type Request =
   | { op: 'delete_assistant', id: ID }
   | { op: 'configure', assistantId: ID, url: string, model: string, apiKey: string, allowDelegation: boolean }
   | { op: 'bind_service', assistantId: ID, serviceId: ID|null }
-  | { op: 'submit', assistantId: ID, sessionId: ID|null, prompt: string, serviceId: ID, recursive?: boolean, autonomous?: boolean, authorized: true, projectId?: ID, projectAuthorized?: true, preapproval?: Preapproval }
+  | { op: 'submit', assistantId: ID, sessionId: ID|null, prompt: string, serviceId: ID, recursive?: boolean, autonomous?: boolean, codexMode: 'auto_review'|'manual'|'full_access', assistantInteraction: boolean, fullAccessConfirmed?: true, authorized: true, projectId?: ID, projectAuthorized?: true, preapproval?: Preapproval }
   | { op: 'submit_cli', assistantId: ID, backend: Cli, model: string, prompt: string, apiKey: string, authorized: true }
   | { op: 'cancel', taskId: ID }
   | { op: 'retry', taskId: ID }
@@ -57,7 +57,7 @@ type Request =
   | { op: 'set_autostart', enabled: boolean }
 
 type Reply =
-  | { ok: true, project: {id: ID, path: string} | null }
+  | { ok: true, project: {id: ID, path: string, paths: string[]} | null }
   | { ok: true, connectionId: ID, redirectOrigin: string } // start_connect
   | { ok: true, connectModels: string[] | null } // connect_status，null 表示等待中
   | { ok: true, models: string[] } // 仅 fetch_models
@@ -82,7 +82,7 @@ type Snapshot = {
                               detail: string, before?: string|null, after?: string})[]
   reviewHistory: (Review & {outcome: string})[]
   preapprovals: {treeId: ID, path: string, writePaths: string[], commands: string[], expiresAt: number}[]
-  tasks: {id: ID, project: boolean, autonomous: boolean, rootId: ID, assistantId: ID, initiatorId: ID|null, parentId: ID|null, sessionId: ID|null, serviceId: ID|null, backend: 'responses'|Cli, phase: 'standard'|'planning'|'leaf'|'summarizing', prompt: string, status: 'queued'|'running'|'waiting'|'succeeded'|'failed'|'cancelled'|'interrupted', result: string|null, createdAt: number, updatedAt: number}[]
+  tasks: {id: ID, project: boolean, autonomous: boolean, codexMode: 'legacy'|'auto_review'|'manual'|'full_access', assistantInteraction: boolean, rootId: ID, assistantId: ID, initiatorId: ID|null, parentId: ID|null, sessionId: ID|null, serviceId: ID|null, backend: 'responses'|Cli, phase: 'standard'|'planning'|'leaf'|'summarizing', prompt: string, status: 'queued'|'running'|'waiting'|'succeeded'|'failed'|'cancelled'|'interrupted', result: string|null, createdAt: number, updatedAt: number}[]
   memories: {id: ID, assistantId: ID, taskId: ID|null, body: string, state: 'pending'|'retained'|'retired', createdAt: number, confirmedAt: number|null}[]
   events: {seq: number, taskId: ID, assistantId: ID, kind: string, detail: string, createdAt: number}[]
   live?: Record<ID, string> // 按任务 ID 返回当前执行中的文本预览
@@ -106,10 +106,11 @@ type Snapshot = {
 - `fetch_models` 仅在用户点击时发起 GET 请求，成功返回去重后的模型 ID。新建时 `id: null`，编辑时传已有供应商 ID。仅当协议和标准化后的端点都不变时，才可传空密钥复用该供应商的凭证。保存前由后端检查默认模型在列表中、所有在用模型仍可选。快照不含密钥和凭证引用。
 - `save_provider` 返回供应商 ID。创建助手省略供应商或模型时使用相应默认值。创建或首次绑定模型时，界面按全局偏好预选管理授权并显式传入 `allowDelegation`，用户可取消。兼容旧调用方，`create_assistant` 缺少此字段时宿主仍按 `false` 处理。未配置供应商可先创建未绑定助手。更改全局默认值不影响已有绑定。`bind_provider` 在同水系内按供应商、模型和授权复用活动版本。更换地址、协议或密钥时轮换受影响的服务版本。
 - `create_assistant` 返回助手 ID，兼容旧版的 `configure` 返回服务 ID，`submit` 和 `submit_cli` 返回任务 ID，`add_memory` 返回记忆 ID。普通聊天点击「发送」或使用发送快捷键即提交 `authorized: true`，不再逐条弹窗。宿主拒绝缺少标记或标记为假的提交。
-- `pick_project` 仅接受操作名，由原生目录选择器返回一次性标识与展示路径，取消返回空值。项目提交需同时提供匹配的 `projectId` 和 `projectAuthorized: true`，另需原有的服务授权。缺字段、空值或不匹配直接拒绝。两字段均省略时只允许原有受限聊天。请求不能直接指定项目根目录、任意命令或自定义启动参数。
+- `pick_project` 通过原生多选返回一次性标识、首个展示路径和有序的全部路径，取消返回空值。指定 `previousProjectId` 时仅可追加新一轮原生选择，成功后原标识作废。项目提交需同时提供匹配的 `projectId` 和 `projectAuthorized: true`，另需原有的服务授权。缺字段、空值或不匹配直接拒绝。两字段均省略时只允许原有受限聊天。请求不能直接指定项目根目录、任意命令或自定义启动参数。
 - `review_project` 仅由主窗口提交一次性审批标识和决定。待处理记录包含执行任务、根目录和操作，写入分别展示原内容与待写内容。取消、应用退出或审批失效后不会执行。实际执行结果见 `kind='project'` 的操作摘要，逐级审阅事件为 `kind='review'`。详见[项目开发](内置Codex助手.md#项目开发)。
-- `submit.preapproval` 仅同本次项目共享授权一起接受。限定真实项目内的相对写入路径、预设离线命令 ID 和 1 到 60 分钟的期限。缺省逐次人工审批。`revoke_preapproval` 仅撤销指定提交任务树的额外预授权。
-- `submit.autonomous` 默认关闭，每次独立选择。本树开启时不产生技术待办，操作授权不变。技术问题只经 `answer_question` 回答，空字符串拒绝，其他答复去除首尾空白后为 1 到 2000 字。问题的 `path` 为空字符串，`detail` 为问题正文。
+- 当前界面显式提交 `codexMode` 和 `assistantInteraction`，默认值为 `auto_review` 和 `true`。Full Access 要求本次选择项目、共享授权和独立的 `fullAccessConfirmed: true`。其他模式不接受该确认字段。旧客户端全部省略三个字段时保留旧行为，不能提交多目录。缺少部分字段、空值、未知模式和显式 `legacy` 均拒绝。
+- `submit.preapproval` 仅同本次项目共享授权一起接受。新任务限自动审核、允许助手交互且只选择一个目录。限定真实项目内的相对写入路径、预设离线命令 ID 和 1 到 60 分钟的期限。提供时替代直接写入，过期或撤销后逐项人工审批。`revoke_preapproval` 仅撤销指定提交任务树的额外预授权。
+- `submit.autonomous` 默认关闭，每次独立选择。新任务开启时可对已有材料多做一次授权内核对，无法判断仍交给用户。关闭助手交互时跳过代答和协调审阅，操作授权不变。技术问题只经 `answer_question` 回答，空字符串拒绝，其他答复去除首尾空白后为 1 到 2000 字。问题的 `path` 为空字符串，`detail` 为问题正文。
 - `projectApprovals` 同时承载两种待办。`rootId` 是水系源泉助手 ID，`treeId` 是原始提交任务 ID，`taskId` 和 `sessionId` 指向实际执行任务及会话。答复只能使用当前单项的完整 `id`。不可用短编号、模型调用编号或任务 ID 代替。过期和重复答复均拒绝。`reviewHistory` 最多保留 64 条内存摘要，不用于恢复或重新批准。
 - `submit` 一并发送当前的 `serviceId` 和 `sessionId`，入队事务复核助手、服务版本和会话归属。传 `sessionId: null` 创建新会话，再按返回的任务 ID 查询实际会话 ID。已有任务时可向同一会话追加消息，须等前序任务结束再执行。中断任务阻塞后续消息，用户可重试或取消。已删除助手保留历史身份，历史会话不可跨助手或版本继续。
 - 新会话的 `recursive: true` 需要当前服务已授权管理下级。普通任务为 `standard`，递归任务从 `planning` 开始，之后为 `leaf` 或 `summarizing`。已有会话省略 `recursive` 时继承模式。所有分派都有独立 `sessionId`，`initiatorId` 对应分派者，`parentId` 对应上级任务。用户在此会话中提交的后续消息另有任务 ID，发件人为用户且上级为空，入队成功回执不表示正在执行的模型已收到消息。

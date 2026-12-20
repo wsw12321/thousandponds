@@ -3,6 +3,7 @@ import { AlertCircle, ChevronRight, Server, SlidersHorizontal, Trash2, X } from 
 import {
   agentEngine, dateTime, describe, protocols, shortId, unfinished, type Assistant, type CodexSource, type Service,
 } from './ipc'
+import { Select } from './select'
 import { useApp, type Modal } from './state'
 import { Connect } from './connect'
 import { ProviderForm, ProviderChoice, useBinding } from './providers'
@@ -45,21 +46,20 @@ function Create({ parent }: { parent: string | null }) {
         )
       }}
     >
-      <h2>{selected ? '新建支流' : '新建源泉'}</h2>
+      <h2 id="dialog-title">{selected ? '新建支流' : '新建源泉'}</h2>
       <label>
         助手名称
         <input required value={name} onChange={(e) => setName(e.target.value)} placeholder="例如，阅读助手" />
       </label>
       <label>
         上级助手
-        <select value={selected} onChange={(e) => select(e.target.value)}>
-          <option value="">无上级，作为独立源泉</option>
-          {active.map((a) => (
-            <option value={a.id} key={a.id}>
-              {describe(a)}
-            </option>
-          ))}
-        </select>
+        <Select
+          label="上级助手" value={selected} onChange={select}
+          options={[
+            { value: '', label: '无上级，作为独立源泉' },
+            ...active.map((a) => ({ value: a.id, label: describe(a) })),
+          ]}
+        />
       </label>
       <small>创建后无法移动助手。供应商和模型可随时调整。</small>
       <ProviderChoice {...choice} />
@@ -82,7 +82,7 @@ function Profile({ a }: { a: Assistant }) {
   const locked = snapshot.tasks.some((t) => t.assistantId === a.id && unfinished(t))
   return (
     <>
-      <h2>助手设置</h2>
+      <h2 id="dialog-title">助手设置</h2>
       <dl>
         <dt>名称</dt>
         <dd>{a.name}</dd>
@@ -196,7 +196,7 @@ function ServiceForm({ a }: { a: Assistant }) {
   }
   return (
     <form onSubmit={save}>
-      <h2>模型服务</h2>
+      <h2 id="dialog-title">模型服务</h2>
       <p>{describe(a)}</p>
       {current && (
         <details className="current-service">
@@ -207,11 +207,14 @@ function ServiceForm({ a }: { a: Assistant }) {
       {(current || options.length > 0) && (
         <label>
           服务操作
-          <select value={mode} onChange={(e) => setMode(e.target.value)}>
-            <option value="provider">选择供应商和模型</option>
-            {options.length > 0 && <option value="share">共用同水系服务</option>}
-            {current && <option value="unbind">解除当前绑定</option>}
-          </select>
+          <Select
+            label="服务操作" value={mode} onChange={setMode}
+            options={[
+              { value: 'provider', label: '选择供应商和模型' },
+              ...(options.length ? [{ value: 'share', label: '共用同水系服务' }] : []),
+              ...(current ? [{ value: 'unbind', label: '解除当前绑定' }] : []),
+            ]}
+          />
         </label>
       )}
       {mode === 'provider' && <ProviderChoice {...choice} />}
@@ -219,17 +222,14 @@ function ServiceForm({ a }: { a: Assistant }) {
         <>
           <label>
             选择服务版本
-            <select value={id} onChange={(e) => setId(e.target.value)}>
-              {options.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {active
-                    .filter((b) => b.serviceId === s.id)
-                    .map((b) => b.name)
-                    .join('、')}{' '}
-                  · {s.model} · {shortId(s.id)}
-                </option>
-              ))}
-            </select>
+            <Select
+              label="选择服务版本" searchLabel="筛选服务版本" value={id} onChange={setId}
+              options={options.map((s) => ({
+                value: s.id,
+                label: active.filter((b) => b.serviceId === s.id).map((b) => b.name).join('、') +
+                  ' · ' + s.model + ' · ' + shortId(s.id),
+              }))}
+            />
           </label>
           {next && <ServiceInfo service={next} />}
           <small>将共用此版本的凭证、计费和管理授权。只有同一版本的上下级才能协作。</small>
@@ -261,16 +261,13 @@ function RecordMemory({ owner }: { owner?: string }) {
         )
       }}
     >
-      <h2>新增记忆</h2>
+      <h2 id="dialog-title">新增记忆</h2>
       <label>
         所属助手
-        <select value={id} onChange={(e) => setId(e.target.value)}>
-          {active.map((a) => (
-            <option key={a.id} value={a.id}>
-              {describe(a)}
-            </option>
-          ))}
-        </select>
+        <Select
+          label="所属助手" value={id} onChange={setId}
+          options={active.map((a) => ({ value: a.id, label: describe(a) }))}
+        />
       </label>
       <label>
         记忆内容
@@ -294,71 +291,77 @@ function Settings() {
   return (
     <>
       <h2 id="settings-title">全局设置</h2>
-      <section className="preferences">
-        <label>
-          发送快捷键
-          <select
-            value={preferences.ctrlToSend ? 'ctrl' : 'enter'}
-            onChange={(e) => changePreferences({ ctrlToSend: e.target.value === 'ctrl' })}
-          >
-            <option value="enter">Enter 发送，Ctrl + Enter 或 Shift + Enter 换行</option>
-            <option value="ctrl">Ctrl + Enter 发送，Enter 或 Shift + Enter 换行</option>
-          </select>
-        </label>
-        <label>
-          助手 Codex 来源
-          <select
-            value={snapshot.codexSource}
-            disabled={busy}
-            onChange={(e) => void write(
-              { op: 'set_codex_source', source: e.target.value as CodexSource },
-              '助手 Codex 来源已更新',
-            )}
-          >
-            <option value="bundled">{agentEngine('bundled')}（默认）</option>
-            <option value="local">{agentEngine('local')}（需自行安装）</option>
-          </select>
-        </label>
-        <small>
-          助手模型服务在启动进程时选用此来源。{snapshot.cliTextSupported && 'Codex 单次文本任务在提交时固定来源。'}
-          校验失败时停止，授权和计费方式不变。交互式 CLI 仍需本机安装。
-        </small>
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={preferences.defaultDelegation}
-            onChange={(e) => changePreferences({ defaultDelegation: e.target.checked })}
-          />
-          新建助手时默认授权管理下级并分派任务
-        </label>
-        <small>可在创建或绑定模型时单独调整，已绑定的助手不受影响。</small>
-        <button className="rail-action" aria-label="供应商设置" onClick={() => go({ name: 'providers' })}>
-          <Server size={16} />
-          供应商设置
-          <small className="cut">{provider ? provider.name + ' · ' + provider.defaultModel : '添加供应商'}</small>
-          <ChevronRight size={16} />
-        </button>
-      </section>
-      <h3>运行设置</h3>
-      <dl>
-        <dt>本机后台</dt>
-        <dd>{offline ? '连接已断开' : snapshot.workerRunning ? '运行中' : '已停止'}</dd>
-        <dt>系统凭证库</dt>
-        <dd><CredentialSettings /></dd>
-        <dt>登录时启动</dt>
-        <dd>{snapshot.autostart === null ? '状态不可用' : snapshot.autostart ? '已开启' : '已关闭'}</dd>
-      </dl>
-      <p>关闭窗口后，后台会继续运行。可从托盘或再次打开应用恢复窗口。退出应用、关机或休眠会暂停待命。</p>
-      {snapshot.autostart !== null && (
-        <button
-          className="outline"
-          disabled={busy}
-          onClick={() => void write({ op: 'set_autostart', enabled: !snapshot.autostart }, '启动设置已更新')}
-        >
-          {snapshot.autostart ? '关闭' : '开启'}登录时启动
-        </button>
-      )}
-      <UpdateSettings updater={updater} blocked={busy} />
+      <div className="settings-grid">
+        <section className="preferences" aria-labelledby="preferences-title">
+          <h3 id="preferences-title">对话与模型</h3>
+          <label>
+            发送快捷键
+            <Select
+              label="发送快捷键" value={preferences.ctrlToSend ? 'ctrl' : 'enter'}
+              onChange={(value) => changePreferences({ ctrlToSend: value === 'ctrl' })}
+              options={[
+                { value: 'enter', label: 'Enter 发送，Ctrl + Enter 或 Shift + Enter 换行' },
+                { value: 'ctrl', label: 'Ctrl + Enter 发送，Enter 或 Shift + Enter 换行' },
+              ]}
+            />
+          </label>
+          <label>
+            助手 Codex 来源
+            <Select
+              label="助手 Codex 来源" value={snapshot.codexSource} disabled={busy}
+              onChange={(source) => void write(
+                { op: 'set_codex_source', source: source as CodexSource },
+                '助手 Codex 来源已更新',
+              )}
+              options={[
+                { value: 'bundled', label: agentEngine('bundled') + '（默认）' },
+                { value: 'local', label: agentEngine('local') + '（需自行安装）' },
+              ]}
+            />
+          </label>
+          <small>
+            助手模型服务在启动进程时选用此来源。{snapshot.cliTextSupported && 'Codex 单次文本任务在提交时固定来源。'}
+            校验失败时停止，授权和计费方式不变。交互式 CLI 仍需本机安装。
+          </small>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={preferences.defaultDelegation}
+              onChange={(e) => changePreferences({ defaultDelegation: e.target.checked })}
+            />
+            新建助手时默认授权管理下级并分派任务
+          </label>
+          <small>可在创建或绑定模型时单独调整，已绑定的助手不受影响。</small>
+          <button className="rail-action" aria-label="供应商设置" onClick={() => go({ name: 'providers' })}>
+            <Server size={16} />
+            供应商设置
+            <small className="cut">{provider ? provider.name + ' · ' + provider.defaultModel : '添加供应商'}</small>
+            <ChevronRight size={16} />
+          </button>
+        </section>
+        <div className="runtime-settings">
+          <h3>运行设置</h3>
+          <dl>
+            <dt>本机后台</dt>
+            <dd>{offline ? '连接已断开' : snapshot.workerRunning ? '运行中' : '已停止'}</dd>
+            <dt>系统凭证库</dt>
+            <dd><CredentialSettings /></dd>
+            <dt>登录时启动</dt>
+            <dd>{snapshot.autostart === null ? '状态不可用' : snapshot.autostart ? '已开启' : '已关闭'}</dd>
+          </dl>
+          <p>关闭窗口后，后台会继续运行。可从托盘或再次打开应用恢复窗口。退出应用、关机或休眠会暂停待命。</p>
+          {snapshot.autostart !== null && (
+            <button
+              className="outline"
+              disabled={busy}
+              onClick={() => void write({ op: 'set_autostart', enabled: !snapshot.autostart }, '启动设置已更新')}
+            >
+              {snapshot.autostart ? '关闭' : '开启'}登录时启动
+            </button>
+          )}
+          <UpdateSettings updater={updater} blocked={busy} />
+        </div>
+      </div>
     </>
   )
 }
@@ -370,7 +373,7 @@ function Body({ modal }: { modal: Modal }) {
       return <Connect />
     case 'provider': {
       const provider = snapshot.providers.find((p) => p.id === modal.id)
-      if (modal.id && !provider) return <p>此供应商已删除。</p>
+      if (modal.id && !provider) return <p id="provider-title">此供应商已删除。</p>
       return <ProviderForm provider={provider} />
     }
     case 'create':
@@ -392,7 +395,7 @@ function Body({ modal }: { modal: Modal }) {
     case 'profile':
     case 'service': {
       const a = byId.get(modal.id)
-      if (!a || a.deletedAt !== null) return <p>此助手已删除。</p>
+      if (!a || a.deletedAt !== null) return <p id="dialog-title">此助手已删除。</p>
       return modal.name === 'profile' ? <Profile a={a} /> : <ServiceForm a={a} />
     }
     case 'confirm':
@@ -403,7 +406,7 @@ function Body({ modal }: { modal: Modal }) {
             void write(modal.command, '操作已完成', modal.then)
           }}
         >
-          <h2>{modal.title}</h2>
+          <h2 id="dialog-title">{modal.title}</h2>
           <p className="copy">{modal.detail}</p>
           <Submit label={modal.label} danger={modal.danger} />
         </form>
@@ -421,7 +424,8 @@ export function Dialogs({ modal }: { modal: Modal }) {
     // Consent and review dialogs should open at their identity summary.
     if (node.getAttribute('aria-labelledby') !== 'project-title') {
       node.querySelector<HTMLElement>(
-        'input[type=radio]:checked,input:not([type=checkbox]):not([type=radio]),textarea,select',
+        'input[type=radio]:checked, input:not([type=checkbox],[type=radio],[type=hidden],[aria-hidden=true],:disabled), ' +
+        'textarea:enabled, [role=combobox]:enabled',
       )?.focus()
     }
     return () => node.close()
@@ -441,7 +445,7 @@ export function Dialogs({ modal }: { modal: Modal }) {
           : modal.name === 'processes' ? 'processes-title'
             : modal.name === 'settings' ? 'settings-title'
               : modal.name === 'provider' || modal.name === 'connect' ? 'provider-title'
-                : ['project', 'review', 'preapproval'].includes(modal.name) ? 'project-title' : undefined
+                : ['project', 'review', 'preapproval'].includes(modal.name) ? 'project-title' : 'dialog-title'
       }
       ref={dialog}
       onCancel={(e) => {

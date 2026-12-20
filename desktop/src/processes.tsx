@@ -1,5 +1,5 @@
 import { Activity, ChevronRight } from 'lucide-react'
-import { codexNames, shortId, states, tools, type CodexProcess, type ID, type Snapshot, type Task } from './ipc'
+import { codexModes, codexNames, shortId, states, tools, type CodexProcess, type ID, type Snapshot, type Task } from './ipc'
 import { Empty, Jump } from './shared'
 import { useApp, type View } from './state'
 
@@ -53,8 +53,8 @@ export function ProcessLink({ p }: { p: CodexProcess }) {
         onClick={() => go({ name: 'process', id: p.id, taskId: p.taskId, startedAt: p.startedAt })}
       >
         <Activity size={15} />
-        <span>
-          <span>Codex 进程 #{p.id}</span>
+        <span className="grow">
+          <span className="cut">Codex 进程 #{p.id}</span>
           <small>{p.source === 'bundled' ? '内置' : '本机'} <ProcessBadge p={p} /></small>
         </span>
       </button>
@@ -84,10 +84,17 @@ export function taskScope(task: Task, compact = true) {
     : !compact && task.status === 'succeeded' ? '未授权项目，未读取本地文件' : '未授权项目'
 }
 
+function codexPolicy(task: Task) {
+  if (task.backend !== 'responses' || !task.codexMode) return null
+  if (task.codexMode === 'legacy') return '沿用旧版授权'
+  return `${codexModes[task.codexMode]} · ${task.assistantInteraction ? '允许助手进行交互' : '交互直接交给我'}`
+}
+
 export function TaskExecution({ task, compact = false }: { task: Task; compact?: boolean }) {
   const { snapshot } = useApp()
   const execution = runner(task, snapshot.codexProcesses)
-  return <small className="task-execution">{execution} · {taskScope(task, compact)}</small>
+  const policy = !compact && codexPolicy(task)
+  return <small className="task-execution">{execution} · {taskScope(task, compact)}{policy && ' · ' + policy}</small>
 }
 
 export function ProcessFacts({ p, task, showTask }: { p: CodexProcess; task?: Task; showTask: boolean }) {
@@ -96,6 +103,7 @@ export function ProcessFacts({ p, task, showTask }: { p: CodexProcess; task?: Ta
     <dl>
       <dt>进程号 PID</dt>
       <dd>{p.pid ?? '未取得'}</dd>
+      {task && codexPolicy(task) && <><dt>提交设置</dt><dd>{codexPolicy(task)}</dd></>}
       <dt>开始时间</dt>
       <dd>{preciseTime(p.startedAt)}</dd>
       <dt>结束时间</dt>
@@ -116,7 +124,7 @@ export function ProcessFacts({ p, task, showTask }: { p: CodexProcess; task?: Ta
 }
 
 export function CodexProcesses({ taskId }: { taskId?: ID }) {
-  const { snapshot, who } = useApp()
+  const { snapshot, who, go } = useApp()
   const rows = snapshot.codexProcesses.filter((p) => !taskId || p.taskId === taskId)
   if (taskId && !rows.length) return null
   const tasks = new Map(snapshot.tasks.map((t) => [t.id, t]))
@@ -130,7 +138,11 @@ export function CodexProcesses({ taskId }: { taskId?: ID }) {
           <p>仅显示助手的 Codex 进程。{retention}</p>
         </>
       )}
-      {!rows.length ? <Empty text="暂无进程。发送助手任务后，可在这里查看进度。" /> : (
+      {!rows.length ? (
+        <Empty text="暂无进程。发送助手任务后，可在这里查看进度。">
+          <Jump onClick={() => go({ name: 'tasks' })}>查看任务记录</Jump>
+        </Empty>
+      ) : (
         <div className="process-list">
           {rows.map((p) => {
             const task = tasks.get(p.taskId)

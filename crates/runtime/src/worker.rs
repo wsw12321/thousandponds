@@ -40,6 +40,15 @@ pub trait Runtime: Send + Sync {
     ) -> Result<String, TurnError> {
         Err(TurnError::Failed("此执行器不支持递归委派".into()))
     }
+    /// A text-only question within the active task, with no delegation or tools.
+    fn task_guidance(
+        &self,
+        service: &Service,
+        key: &ApiKey,
+        input: &str,
+    ) -> Result<String, TurnError> {
+        self.coordinate(service, key, crate::review::GUIDANCE, input)
+    }
     fn agent(&self, job: &Job<'_>) -> Result<Option<String>, TurnError>;
     fn cli(&self, store: &Store, lease: &Lease) -> Result<String, TurnError>;
     fn shutdown(&self) {}
@@ -56,6 +65,15 @@ impl Runtime for Installed {
         input: &str,
     ) -> Result<String, TurnError> {
         crate::responses::coordinate(service, key, instructions, input)
+    }
+
+    fn task_guidance(
+        &self,
+        service: &Service,
+        key: &ApiKey,
+        input: &str,
+    ) -> Result<String, TurnError> {
+        crate::responses::task_guidance(service, key, input)
     }
 
     fn agent(&self, job: &Job<'_>) -> Result<Option<String>, TurnError> {

@@ -11,7 +11,6 @@ pub(super) async fn launch(
     mut cmd: Command,
     job: &Job<'_>,
     target: Destination,
-    profile: &Path,
 ) -> Result<Option<String>> {
     let service = &job.bound.service;
     if !service.configured {
@@ -34,7 +33,6 @@ pub(super) async fn launch(
             format!("http://{addr}{}", url.path().trim_end_matches('/'))
         }
     };
-    configure_model(&mut cmd, profile, &service.model, job.lease.task.project)?;
     // Only the name of this private environment variable is passed through -c.
     cmd.env("PONDS_TOKEN", job.key.expose());
     super::launch(cmd, job, &base, None).await
@@ -43,7 +41,12 @@ pub(super) async fn launch(
 // Pin tool capabilities independently of the model name. Otherwise the
 // built-in catalog can re-enable execution or collaboration namespaces
 // for some slugs, even when the corresponding features are disabled.
-fn configure_model(cmd: &mut Command, profile: &Path, model: &str, project: bool) -> Result<()> {
+pub(super) fn configure_model(
+    cmd: &mut Command,
+    profile: &Path,
+    model: &str,
+    project: bool,
+) -> Result<()> {
     let catalog = profile.join("models.json");
     let capabilities = json!({"models":[{
         "slug":model, "display_name":model, "supported_reasoning_levels":[],
@@ -152,6 +155,27 @@ pub(super) async fn drive(job: &Job<'_>, rpc: &mut rpc::Session) -> Result<Optio
                     return Err(invalid());
                 }
                 return Ok(Some(text));
+            }
+            rpc::Event::OwnerInput { item, questions } => {
+                let mut answers = serde_json::Map::new();
+                for (index, (id, question)) in questions.into_iter().enumerate() {
+                    let call = if index == 0 {
+                        item.clone()
+                    } else {
+                        format!("{item}:{index}")
+                    };
+                    let answer = job.owner_input_call(&call, &question)?;
+                    answers.insert(id, json!({"answers":[answer]}));
+                }
+                // An owner reply is transient. Recheck the lease, credentials
+                // and retained context before giving it to the live server.
+                let mut updated = input(job)?;
+                transient.merge(&mut updated, None)?;
+                if updated != history {
+                    return Err(stopped());
+                }
+                job.check()?;
+                rpc.answer_owner(&item, Value::Object(answers)).await?;
             }
             rpc::Event::Call { params } => {
                 let turn = responses::native_call(
