@@ -305,7 +305,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                 <small id="interaction-note">
                   {codexMode === 'full_access'
                     ? '将取消 Codex 文件和网络沙箱。'
-                    : assistantInteraction ? '助手可答技术问题，不代你授权。' : '问题直接交给你，不改变审批模式。'}
+                    : assistantInteraction ? '助手可答技术问题。Codex 原生询问和授权由你处理。' : '问题直接交给你，不改变审批模式。'}
                 </small>
               </div>
             )}

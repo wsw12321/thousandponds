@@ -1009,6 +1009,7 @@ test('窄窗开合资料栏保留多目录，Full Access 绑定本次目录和�
   const grant = dialog.getByRole('button', { name: '授权并发送' })
   await expect(mode).toHaveText('自动审核')
   await expect(interact).toBeChecked()
+  await expect(interact).toHaveAccessibleDescription(/Codex 原生询问和授权由你处理/)
   await expect(panel).toBeHidden()
   await draft.fill('整理项目')
   await page.getByRole('button', { name: '选择项目' }).click()

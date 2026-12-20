@@ -1,5 +1,6 @@
 //! Owner replies are addressed to a fresh host ID. The model's tool ID
 //! never indexes this map. Only a live waiter can receive a decision.
+use super::Request;
 use crate::{agent::ServerProcess, responses::TurnError, worker::Job};
 use serde_json::{Value, json};
 use std::{
@@ -19,19 +20,17 @@ pub(crate) enum Reply {
 }
 
 impl Reply {
-    fn validate(&mut self, view: &Value) -> Result<&'static str, String> {
-        let kind = &view["kind"];
-        match self {
-            Self::Project(approved) if kind == "project" => Ok(if *approved {
+    fn validate(&mut self, request: Request) -> Result<&'static str, String> {
+        match (self, request) {
+            (Self::Project(approved), Request::Project { .. }) => Ok(if *approved {
                 "用户仅批准本次项目操作"
             } else {
                 "用户拒绝本次项目操作"
             }),
-            Self::Answer(answer) if kind == "question" => {
-                let native = view["action"] == super::OWNER_QUESTION;
+            (Self::Answer(answer), Request::Guidance | Request::OwnerInput) => {
                 if answer.is_empty() {
-                    return Ok(if native {
-                        "用户拒绝回答 Codex 询问"
+                    return Ok(if request == Request::OwnerInput {
+                        "用户拒绝回答 Codex 原生询问"
                     } else {
                         "用户拒绝回答技术询问"
                     });
@@ -41,8 +40,8 @@ impl Reply {
                     return Err("答复需为 1 到 2000 个字符。".into());
                 }
                 *answer = trimmed.to_owned();
-                Ok(if native {
-                    "用户已答复 Codex 询问"
+                Ok(if request == Request::OwnerInput {
+                    "用户已答复 Codex 原生询问"
                 } else {
                     "用户已答复技术询问"
                 })
@@ -53,6 +52,7 @@ impl Reply {
 }
 
 struct Pending {
+    request: Request,
     view: Value,
     server: ServerProcess,
     lease: Lease,
@@ -135,7 +135,7 @@ impl Inbox {
     pub(crate) fn reply(&self, store: &Store, id: &str, mut reply: Reply) -> Result<(), String> {
         let mut requests = self.requests.lock().map_err(|_| EXPIRED)?;
         let item = requests.get(id).ok_or(EXPIRED)?;
-        let outcome = reply.validate(&item.view)?;
+        let outcome = reply.validate(item.request)?;
         // Validation errors above leave the right request available. From
         // here there is just one consumer, even for concurrent IPC requests.
         let item = requests.remove(id).ok_or(EXPIRED)?;
@@ -158,12 +158,15 @@ impl Inbox {
         &self,
         lease: &Lease,
         view: &Value,
+        request: Request,
         server: ServerProcess,
     ) -> Result<mpsc::Receiver<Reply>, TurnError> {
         let invalid = || TurnError::Failed(EXPIRED.into());
         let id = view["id"].as_str().ok_or_else(invalid)?;
         let task = &lease.task;
-        if view["taskId"] != task.id
+        if request == Request::External
+            || view["kind"] != request.kind()
+            || view["taskId"] != task.id
             || view["treeId"] != lease.tree_id()
             || view["rootId"] != task.root_id
             || view["sessionId"].as_str() != task.session_id.as_deref()
@@ -187,6 +190,7 @@ impl Inbox {
                 .as_millis()
         );
         slot.insert(Pending {
+            request,
             view,
             server,
             lease: lease.clone(),
@@ -197,12 +201,17 @@ impl Inbox {
         Ok(rx)
     }
 
-    pub(crate) fn wait(&self, job: &Job<'_>, view: &Value) -> Result<Reply, TurnError> {
+    pub(super) fn wait(
+        &self,
+        job: &Job<'_>,
+        view: &Value,
+        request: Request,
+    ) -> Result<Reply, TurnError> {
         let id = view["id"]
             .as_str()
             .ok_or_else(|| TurnError::Failed(EXPIRED.into()))?;
         job.check()?;
-        let rx = self.register(job.lease, view, job.server.clone())?;
+        let rx = self.register(job.lease, view, request, job.server.clone())?;
         let result = loop {
             if let Err(e) = job.check() {
                 break Err(e);
@@ -280,7 +289,14 @@ mod tests {
     fn expired_approval_is_never_delivered_or_replayed() {
         let (_dir, store, lease, view) = request("project");
         let inbox = Inbox::default();
-        let rx = inbox.register(&lease, &view, Default::default()).unwrap();
+        let rx = inbox
+            .register(
+                &lease,
+                &view,
+                Request::Project { eligible: false },
+                Default::default(),
+            )
+            .unwrap();
         assert!(inbox.pending(&store)[0]["expiresAt"].is_u64());
         inbox
             .requests
@@ -313,40 +329,28 @@ mod tests {
     }
 
     #[test]
-    fn refusal_identifies_the_question_without_storing_its_contents() {
-        for action in ["Codex 询问", "技术询问"] {
-            let (_dir, store, lease, mut view) = request("question");
-            view["action"] = json!(action);
-            view["detail"] = json!("私有问题");
-            let inbox = Inbox::default();
-            let rx = inbox.register(&lease, &view, Default::default()).unwrap();
-            inbox
-                .reply(&store, "request", Reply::Answer(String::new()))
-                .unwrap();
-            assert!(matches!(rx.recv(), Ok(Reply::Answer(text)) if text.is_empty()));
-            let log = json!(store.snapshot().unwrap()).to_string();
-            assert!(log.contains("用户拒绝回答") && log.contains(action));
-            assert!(!log.contains("私有问题"));
-        }
-    }
-
-    #[test]
     fn owner_reply_is_typed_scoped_and_single_use() {
         let (_dir, store, lease, view) = request("question");
         let inbox = Inbox::default();
         for field in ["taskId", "sessionId", "treeId", "rootId"] {
             let mut forged = view.clone();
             forged[field] = json!("other");
-            assert!(inbox.register(&lease, &forged, Default::default()).is_err());
+            assert!(
+                inbox
+                    .register(&lease, &forged, Request::Guidance, Default::default())
+                    .is_err()
+            );
         }
         let mut automatic = lease.clone();
         automatic.task.autonomous = true;
         assert!(
             inbox
-                .register(&automatic, &view, Default::default())
+                .register(&automatic, &view, Request::Guidance, Default::default())
                 .is_err()
         );
-        let rx = inbox.register(&lease, &view, Default::default()).unwrap();
+        let rx = inbox
+            .register(&lease, &view, Request::Guidance, Default::default())
+            .unwrap();
         assert!(
             inbox
                 .reply(&store, "request", Reply::Project(true))
@@ -374,10 +378,31 @@ mod tests {
     }
 
     #[test]
+    fn native_refusal_uses_the_host_request_type_and_never_becomes_advice() {
+        let (_dir, store, lease, mut view) = request("codex_input");
+        view["kind"] = json!("question");
+        view["detail"] = json!("技术询问 · 私有选项");
+        let inbox = Inbox::default();
+        let rx = inbox
+            .register(&lease, &view, Request::OwnerInput, Default::default())
+            .unwrap();
+        inbox
+            .reply(&store, "request", Reply::Answer(String::new()))
+            .unwrap();
+        assert!(matches!(rx.recv(), Ok(Reply::Answer(answer)) if answer.is_empty()));
+        let log = json!(store.snapshot().unwrap().events).to_string();
+        assert!(log.contains("收到 Codex 原生询问"));
+        assert!(log.contains("用户拒绝回答 Codex 原生询问"));
+        assert!(!log.contains("技术询问") && !log.contains("私有选项"));
+    }
+
+    #[test]
     fn cancellation_invalidates_even_an_already_displayed_owner_request() {
         let (_dir, store, lease, view) = request("question");
         let inbox = Inbox::default();
-        let rx = inbox.register(&lease, &view, Default::default()).unwrap();
+        let rx = inbox
+            .register(&lease, &view, Request::Guidance, Default::default())
+            .unwrap();
         store.cancel(lease.tree_id()).unwrap();
         assert!(
             inbox
