@@ -4,9 +4,15 @@
 param([switch] $ConfirmDisposable, [switch] $Child)
 
 $ErrorActionPreference = 'Stop'
+if (!$ConfirmDisposable -or !$IsWindows -or
+    (!$Child -and ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted'))) {
+    throw 'Only on a fresh, disposable GitHub-hosted Windows runner'
+}
 if ($Child) {
     $me = [Security.Principal.WindowsIdentity]::GetCurrent()
-    if ([Security.Principal.WindowsPrincipal]::new($me).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    if ($me.Name.Split('\')[-1] -ne (Split-Path $PSScriptRoot -Leaf) -or
+        $PSScriptRoot -notmatch '^[A-Z]:\\Ponds[0-9a-f]{10}$' -or
+        [Security.Principal.WindowsPrincipal]::new($me).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         throw 'Expected a standard user'
     }
     Write-Output 'PASS standard user, no Administrators membership'
@@ -21,6 +27,7 @@ if ($Child) {
     $env:PONDS_TEST_FOREIGN = Join-Path $PSScriptRoot 'foreign'
     if (Test-Path $env:PONDS_TEST_PROFILE) { throw 'Profile not empty' }
     $null = New-Item -Type Directory $env:PONDS_TEST_PROJECTS
+    if (Get-Acl -LiteralPath $env:PONDS_TEST_PARENT -ErrorAction SilentlyContinue) { throw 'Expected limited parent ACL' }
     foreach ($base in $env:PONDS_TEST_PROJECTS, $env:PONDS_TEST_PARENT) {
         foreach ($name in 'plain','git-project') {
             $dir = New-Item -Type Directory (Join-Path $base $name)
@@ -40,13 +47,12 @@ if ($Child) {
     exit $LASTEXITCODE
 }
 
-if (!$ConfirmDisposable -or !$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
-    throw 'Only on a fresh, disposable GitHub-hosted Windows runner'
-}
 $tests = @(Get-ChildItem target/debug/deps/windows_projects-*.exe)
 if ($tests.Count -ne 1) { throw 'Expected exactly one test executable' }
 $name = 'Ponds' + [guid]::NewGuid().ToString('N').Substring(0,10)
-$work = New-Item -Type Directory (Join-Path $env:ProgramData $name)
+$work = New-Item -Type Directory (Join-Path "$env:SystemDrive\" $name)
+icacls $work.FullName /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+if ($LASTEXITCODE) { throw 'Failed to configure fixture root' }
 Copy-Item $tests[0].FullName "$work/test.exe"
 Copy-Item $PSCommandPath "$work/run.ps1"
 $null = New-Item -Type Directory "$work/foreign"
@@ -62,7 +68,7 @@ try {
     icacls "$work/limited" /grant "*$($user.SID):(OI)(CI)(IO)F" | Out-Null
     if ($LASTEXITCODE) { throw 'Failed to configure inheritance' }
     $cred = [PSCredential]::new(".\$name", $password)
-    $p = Start-Process "$PSHOME/pwsh.exe" -Credential $cred -LoadUserProfile -Wait -PassThru -WorkingDirectory $work -ArgumentList '-NoProfile','-File',"$work/run.ps1",'-Child' -RedirectStandardOutput "$work/out" -RedirectStandardError "$work/err"
+    $p = Start-Process "$PSHOME/pwsh.exe" -Credential $cred -LoadUserProfile -Wait -PassThru -WorkingDirectory $work -ArgumentList '-NoProfile','-File',"$work/run.ps1",'-Child','-ConfirmDisposable' -RedirectStandardOutput "$work/out" -RedirectStandardError "$work/err"
     Get-Content "$work/out", "$work/err"
     if ($p.ExitCode) { throw 'Standard user project selection failed' }
 } finally {

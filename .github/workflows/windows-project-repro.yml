@@ -18,3 +18,25 @@ jobs:
       - run: rustup toolchain install 1.100.1 --profile minimal
       - run: cargo test --locked -p thousandponds-runtime --test windows_projects --no-run
       - run: ./scripts/windows_projects.ps1 -ConfirmDisposable
+  picker:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUSTUP_TOOLCHAIN: '1.100.1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: desktop
+      - run: npm run build:desktop
+        working-directory: desktop
+      - run: cargo build --locked --manifest-path desktop/src-tauri/Cargo.toml
+      - run: node desktop/tests/windows-picker.mjs
