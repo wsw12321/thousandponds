@@ -283,6 +283,7 @@ function ReviewChain({ item }: { item: ProjectApproval | ReviewHistory }) {
 }
 
 const questionLabel = (action: string) => action === 'Codex 询问' ? 'Codex 询问' : '技术询问'
+const answerLabel = (action: string) => action === 'Codex 询问' ? '答复 Codex 询问' : '答复技术询问'
 
 export function ReviewRecords({ taskId, summary = false }: { taskId: ID; summary?: boolean }) {
   const { snapshot, who } = useApp()
@@ -331,7 +332,7 @@ export function TaskQuestion({ task }: { task: Task }) {
   if (!approval) return null
   return (
     <button className="text" aria-haspopup="dialog" onClick={() => show({ name: 'review', approval })}>
-      等待答复{questionLabel(approval.action)} · 查看问题
+      等待{answerLabel(approval.action)} · 查看问题
     </button>
   )
 }
@@ -354,14 +355,14 @@ export function ReviewProject({ approval }: { approval: ProjectApproval }) {
   function review(approved: boolean) {
     if (question) {
       void write({ op: 'answer_question', id, answer: approved ? answer.trim() : '' },
-        approved ? `已答复本次${questionLabel(action)}` : '已拒绝回答')
+        approved ? `已${answerLabel(action)}` : '已拒绝回答')
     } else {
       void write({ op: 'review_project', id, approved }, approved ? '已批准本次操作' : '已拒绝本次操作')
     }
   }
   return (
     <>
-      <h2 id="project-title">{question ? `答复${questionLabel(action)}` : '审批项目操作'}</h2>
+      <h2 id="project-title">{question ? answerLabel(action) : '审批项目操作'}</h2>
       <dl>
         <dt>汇总源泉</dt>
         <dd>{visible(who(task.rootId))}</dd>
