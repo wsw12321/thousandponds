@@ -182,6 +182,46 @@ enum Request {
     },
 }
 
+/// Local v1 is closed by default. Both peers apply this policy before
+/// forwarding or executing. The existing owner parser rejects extra fields,
+/// and Desktop still verifies all service, project and approval bindings.
+#[cfg(feature = "local-ipc")]
+pub fn browser_command_allowed(value: &Value) -> bool {
+    use Request::*;
+    if !value.is_object() {
+        return false;
+    }
+    if value["op"] == "pick_project" {
+        return value == &json!({"op":"pick_project"});
+    }
+    matches!(
+        Request::deserialize(value),
+        Ok(Snapshot {}
+            | CreateAssistant { .. }
+            | SetDeletable { .. }
+            | DeleteAssistant { .. }
+            | BindProvider { .. }
+            | BindService { .. }
+            | SetDefaultProvider { .. }
+            | SetCodexSource { .. }
+            | Submit {
+                codex_mode: Some(CodexMode::Manual | CodexMode::AutoReview),
+                assistant_interaction: Some(_),
+                full_access_confirmed: None,
+                authorized: true,
+                ..
+            }
+            | Cancel { .. }
+            | Retry { .. }
+            | AnswerQuestion { .. }
+            | ReviewProject { .. }
+            | RevokePreapproval { .. }
+            | AddMemory { .. }
+            | ReviewMemory { .. }
+            | DeleteMemory { .. })
+    )
+}
+
 pub trait Autostart: Send + Sync {
     fn enabled(&self) -> Option<bool>;
     fn set_enabled(&self, enabled: bool) -> Result<(), String>;
@@ -724,6 +764,40 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "local-ipc")]
+    #[test]
+    fn browser_scope_is_narrower_than_the_desktop_owner() {
+        assert!(browser_command_allowed(&json!({"op":"snapshot"})));
+        assert!(browser_command_allowed(&json!({"op":"pick_project"})));
+        assert!(browser_command_allowed(
+            &json!({"op":"review_project","id":"q","approved":false})
+        ));
+        let mut send = json!({"op":"submit","assistantId":"a","serviceId":"s","sessionId":null,
+            "prompt":"p","authorized":true,"codexMode":"manual","assistantInteraction":false});
+        assert!(browser_command_allowed(&send));
+        send["codexMode"] = json!("full_access");
+        send["fullAccessConfirmed"] = json!(true);
+        for denied in [
+            send,
+            json!(["review_project", "q", true]),
+            json!({"op":"snapshot","extra":null}),
+            json!({"op":"pick_project","previousProjectId":"x"}),
+            json!({"op":"pick_project","path":"/"}),
+            json!({"op":"submit","assistantId":"a","serviceId":"s","sessionId":null,
+                "prompt":"p","authorized":true}),
+            json!({"op":"submit_cli","assistantId":"a","backend":"codex","model":"m",
+                "prompt":"p","authorized":true,"apiKey":"test"}),
+            json!({"op":"configure","assistantId":"a","url":"u","model":"m",
+                "apiKey":"test","allowDelegation":false}),
+            json!({"op":"delete_provider","id":"p"}),
+            json!({"op":"fetch_models","url":"u","protocol":"openai","apiKey":"test"}),
+            json!({"op":"set_autostart","enabled":true}),
+            json!({"op":"answer_question","id":"q","answer":"a","approved":true}),
+        ] {
+            assert!(!browser_command_allowed(&denied));
+        }
+    }
 
     #[test]
     fn requests_require_explicit_nullable_fields_and_reject_extra_authority() {

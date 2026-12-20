@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [features]
+local-ipc = []
 # Only the isolated desktop_fixture example calls the loopback test transport.
 connect-fixture = []
 

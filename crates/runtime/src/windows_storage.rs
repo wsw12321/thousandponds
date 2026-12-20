@@ -423,6 +423,24 @@ pub(crate) fn ensure_private(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// A web client may inspect an existing endpoint, but must never create
+// storage, open SQLite, or take the executor's lock during discovery.
+#[cfg(feature = "local-ipc")]
+pub(crate) fn private_directory(dir: &Path) -> bool {
+    checked_path(dir)
+        .and_then(|path| open_metadata(&path).ok())
+        .is_some_and(|file| {
+            inspect(&file, true).is_some()
+                && User::current().is_ok_and(|u| u.check_access(&file, true).is_ok())
+        })
+}
+
+#[cfg(feature = "local-ipc")]
+pub(crate) fn private_file(file: &File) -> bool {
+    inspect(file, false).is_some()
+        && User::current().is_ok_and(|u| u.check_access(file, true).is_ok())
+}
+
 pub(crate) fn check_files(dir: &Path, lock: &File) -> Result<(), String> {
     let user = User::current()?;
     let valid =

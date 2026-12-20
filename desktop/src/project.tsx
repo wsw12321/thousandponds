@@ -147,7 +147,7 @@ export function ProjectGrant({ modal }: { modal: Extract<Modal, { name: 'project
       )}
       <small>
         {delegated && '仅所列操作可由上级按授权放行。其他操作、到期或撤销后的操作均由你逐项审批。'}
-        追问需重新选择项目，退出应用后授权失效。
+        追问需重新选择项目，停止本机后台后授权失效。
       </small>
       {navigator.userAgent.includes('Windows') && (
         <small className="caution">Windows 上的构建和测试仅支持具备 MXC 的 Windows 11。缺少该沙箱时不会执行命令。</small>

@@ -12,6 +12,7 @@ import {
   Droplets,
   House,
   ListTree,
+  LogOut,
   Plus,
   RefreshCw,
   Settings2,
@@ -20,8 +21,9 @@ import {
   X,
 } from 'lucide-react'
 import { dateTime, describe, unfinished, type Assistant } from './ipc'
-import { AppState, useApp, useDesktop } from './state'
+import { AppState, useApp, usePonds } from './state'
 import { Avatar, Empty, Jump, Landscape, Status } from './shared'
+import { browser, logout, startSession } from './transport'
 import { ProviderPage } from './providers'
 import { Workspace } from './workspace'
 import { MemoryPage, ProcessPage, TaskPage } from './records'
@@ -116,11 +118,13 @@ function Sidebar() {
           Codex 进程
           {running > 0 && <b>{running}</b>}
         </button>
-        <button aria-haspopup="dialog" onClick={() => show({ name: 'interactive' })}>
-          <SquareTerminal size={18} />
-          交互式 CLI
-          <ArrowUpRight size={15} className="push" />
-        </button>
+        {!browser && (
+          <button aria-haspopup="dialog" onClick={() => show({ name: 'interactive' })}>
+            <SquareTerminal size={18} />
+            交互式 CLI
+            <ArrowUpRight size={15} className="push" />
+          </button>
+        )}
       </nav>
       <div className="tree-title">
         我的水系
@@ -152,7 +156,16 @@ function Sidebar() {
           {offline ? '已断开' : snapshot.workerRunning ? '运行中' : '已停止'}
         </small>
       </button>
+      {browser && <Logout />}
     </aside>
+  )
+}
+
+function Logout() {
+  return (
+    <button className="settings sign-out" title="退出当前网页会话，本地执行端继续运行" onClick={() => void logout()}>
+      <LogOut size={17} />退出网页会话
+    </button>
   )
 }
 
@@ -239,7 +252,9 @@ function Home() {
           <div>
             <ListTree />
             <h2>追踪任务</h2>
-            <p>在助手中跟进任务。想亲自操作本地项目，可从侧栏打开交互式 CLI。</p>
+            <p>在助手中跟进任务。{browser
+              ? '网页关闭后执行端仍会运行。请及时回来处理审批和询问。'
+              : '想亲自操作本地项目，可从侧栏打开交互式 CLI。'}</p>
           </div>
           <div>
             <BookOpen />
@@ -253,7 +268,7 @@ function Home() {
 }
 
 function App() {
-  const state = useDesktop()
+  const state = usePonds()
   const { snapshot, view, byId, offline, refresh, notice, error, setError, modal } = state
   if (!snapshot)
     return (
@@ -266,6 +281,7 @@ function App() {
             重新连接
           </button>
         )}
+        {browser && <Logout />}
       </main>
     )
   const current = view.name === 'assistant' && byId.get(view.id)
@@ -312,4 +328,18 @@ function App() {
   )
 }
 
-createRoot(document.getElementById('root')!).render(<App />)
+const root = createRoot(document.getElementById('root')!)
+function showStatus(message: string) {
+  root.render(
+    <main className="loading">
+      <Brand />
+      <p role="status">{message}</p>
+    </main>,
+  )
+}
+
+if (browser) {
+  void startSession(showStatus).then((ready) => {
+    if (ready) root.render(<App />)
+  })
+} else root.render(<App />)
