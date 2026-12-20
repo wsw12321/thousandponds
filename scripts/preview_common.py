@@ -24,6 +24,18 @@ PLATFORMS = {
     "linux": ("linux-x86_64", "appimage", "_amd64.AppImage", release.MAX_APPIMAGE),
 }
 
+# Only PLATFORMS participate in automatic updates. Manual downloads have
+# their own fixed formats and limits, but the same receipt and trust root.
+MAX_LOCAL = 192 * 1024 * 1024
+LOCAL_FORMATS = {"local-windows": ("zip", b"PK\x03\x04"), "local-linux": ("tar.gz", b"\x1f\x8b\x08")}
+PACKAGES = {name: values[3] for name, values in PLATFORMS.items()}
+PACKAGES.update(dict.fromkeys(LOCAL_FORMATS, MAX_LOCAL))
+
+
+def local_name(platform, version):
+    suffix, _ = LOCAL_FORMATS[platform]
+    return f"ThousandPonds-Local_{version}_{platform.removeprefix('local-')}-x86_64.{suffix}"
+
 
 def strict_json(data):
     def unique(pairs):
@@ -67,12 +79,14 @@ def metadata(version, source):
 
 
 def receipt(path, platform, version, source):
-    require(platform in PLATFORMS, "Unknown platform")
+    require(platform in PACKAGES, "Unknown platform")
     require(path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1 and
-            0 < path.stat().st_size <= PLATFORMS[platform][3], "Unexpected package")
+            0 < path.stat().st_size <= PACKAGES[platform], "Unexpected package")
     with path.open("rb") as stream:
         header = stream.read(64)
-        if platform == "windows":
+        if platform in LOCAL_FORMATS:
+            require(header.startswith(LOCAL_FORMATS[platform][1]), "Expected a local application archive")
+        elif platform == "windows":
             require(header.startswith(b"MZ"), "Expected a Windows installer")
         else:
             require(release.x86_64_elf(header) and header[8:11] == b"AI\x02", "Expected an AppImage")

@@ -19,6 +19,8 @@ SHA = "a" * 40
 OLD, NEW = "1.2.3-preview.9", "1.2.3-preview.10"
 TAG = "v" + NEW
 NOTES = f"# 千潭阁 {NEW}\n\n验证预览发布\n"
+LOCAL_FILES = [f"ThousandPonds-Local_{NEW}_{name}{suffix}"
+               for name in ("windows-x86_64.zip", "linux-x86_64.tar.gz") for suffix in ("", ".sig")]
 
 
 def asset(key, name, data):
@@ -108,14 +110,14 @@ class Publish(unittest.TestCase):
             if record is self.current:
                 self.assertTrue(record["draft"])
             else:
-                self.assertEqual(len({n for t, n in self.downloads if t == TAG}), 10)
+                self.assertEqual({n for t, n in self.downloads if t == TAG}, set(self.files))
             item = asset(self.next_id, name, upload.read_bytes())
             self.next_id += 1
             record["assets"].append(item)
             self.step("upload-" + name)
             return deepcopy(item)
         if path == "/2":
-            self.assertEqual(len(self.current["assets"]), 10)
+            self.assertCountEqual([a["name"] for a in self.current["assets"]], self.files)
             self.current.update(fields)
             self.refs = [{"ref": "refs/tags/" + TAG, "object": {"sha": SHA}}]
         elif path == "/1":
@@ -151,8 +153,11 @@ class Publish(unittest.TestCase):
         self.assertEqual(self.downloads[-2:], [(pub.CHANNEL, n) for n in pub.MANIFESTS])
 
     def test_release_order_and_idempotent_retry(self):
+        self.assertEqual(len(self.files), 14)
+        self.assertTrue(set(LOCAL_FILES) <= self.files.keys())
+        self.assertCountEqual(pub.MANIFESTS, ["windows-x86_64.json", "linux-x86_64.json"])
         self.check_published()
-        self.assertEqual(len(self.downloads), 12)
+        self.assertEqual(self.downloads[:-2], [(TAG, n) for n in sorted(self.files)])
         self.edits.clear()
         self.check_published()
         self.assertEqual(self.edits, [])
@@ -193,8 +198,19 @@ class Publish(unittest.TestCase):
         self.assertEqual(self.edits, [])
         self.verify.assert_called_once()
 
+    def test_no_desktop_only_fallback_for_incomplete_archives(self):
+        for missing in [LOCAL_FILES] + [[n] for n in LOCAL_FILES]:
+            self.pack({n: data for n, data in self.files.items() if n not in missing})
+            self.info["artifact_digest"] = os.environ["EXPECTED_DIGEST"] = "sha256:" + pub.sign.sha(self.archive)
+            with self.subTest(missing=missing), self.assertRaises(pub.gate.Refused):
+                pub.publish(self.root)
+        self.assertEqual(self.edits, [])
+        self.verify.assert_not_called()
+
     def test_bad_carrier_downgrade_or_tag_never_modified(self):
+        extra = asset(55, LOCAL_FILES[0], self.files[LOCAL_FILES[0]])
         for change in ({"immutable": True}, {"body": pub.description("1.2.3-preview.11")},
+                       {"assets": self.live["assets"] + [extra]},
                        {"body": "custom"}, {"tag_name": "update-stable"}, {"assets": []},
                        {"draft": True}, {"prerelease": False}):
             with self.subTest(change=change), patch.dict(self.live, change), self.assertRaises(pub.gate.Refused):
@@ -224,11 +240,30 @@ class Publish(unittest.TestCase):
         self.assertEqual(self.edits, [])
 
     def test_no_switch_before_all_public_files_match(self):
-        self.fault = "public-windows-x86_64.json"
-        with self.assertRaises(OSError):
-            pub.publish(self.root)
-        self.assertEqual(self.live, self.before)
-        self.check_published()
+        for name in self.files:
+            with self.subTest(name=name):
+                self.reset()
+                self.fault = "public-" + name
+                with self.assertRaises(OSError):
+                    pub.publish(self.root)
+                self.assertEqual(self.live, self.before)
+                self.check_published()
+
+    def test_resume_local_upload_only_when_identical(self):
+        for name in LOCAL_FILES:
+            with self.subTest(name=name):
+                self.reset()
+                self.fault = "upload-" + name
+                with self.assertRaises(OSError):
+                    pub.publish(self.root)
+                self.assertTrue(self.current["draft"])
+                self.edits.clear()
+                uploaded, = [a for a in self.current["assets"] if a["name"] == name]
+                with patch.dict(uploaded, digest="sha256:" + "0" * 64), self.assertRaises(pub.gate.Refused):
+                    pub.publish(self.root)
+                self.assertEqual(self.edits, [])
+                self.assertEqual(self.live, self.before)
+                self.check_published()
 
     def test_interruption_and_rollback_at_each_switch_step(self):
         for crash in (False, True):
