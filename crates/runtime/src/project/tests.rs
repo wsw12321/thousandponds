@@ -216,3 +216,27 @@ fn reject_sensitive_roots_and_invalid_git_markers() {
     fs::write(other.join(".git"), "gitdir: ../safe").unwrap();
     assert!(projects.select_many(&[safe, other]).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_private_agent_profile_cannot_be_selected_or_appended() {
+    let dir = tempfile::tempdir().unwrap();
+    let safe = directory(dir.path(), "ordinary");
+    let projects = Projects::default();
+    let selected = projects.select(&safe).unwrap();
+    let id = selected["id"].as_str().unwrap();
+    let profile = crate::interactive::profile().unwrap();
+    let private = profile.path().canonicalize().unwrap();
+    for path in [
+        private.clone(),
+        private.join("config"),
+        private.join("work"),
+    ] {
+        fs::create_dir_all(&path).unwrap();
+        assert!(projects.select_many(&[safe.clone(), path.clone()]).is_err());
+        assert!(projects.append(id, &[path]).is_err());
+    }
+    let second = directory(dir.path(), "thousandponds-tui-example");
+    let appended = projects.append(id, &[second]).unwrap();
+    assert_eq!(appended["paths"].as_array().unwrap().len(), 2);
+}

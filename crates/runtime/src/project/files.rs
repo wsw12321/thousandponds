@@ -334,10 +334,14 @@ impl Root {
 
     fn acquire(path: &Path, locked: bool) -> Result<Self> {
         let path = os::project(path)?;
+        let home = std::env::home_dir().ok_or(SCOPE)?;
+        #[cfg(unix)]
+        os::check_private_paths(&path, &home)?;
+
         if path.parent().is_none()
             || path.ancestors().count() > 64
             || !path.to_str().is_some_and(printable)
-            || std::env::home_dir().is_some_and(|home| home.starts_with(&path))
+            || home.starts_with(&path)
             || path.iter().any(|c| {
                 [
                     "com.water555.thousandponds",
@@ -673,6 +677,25 @@ mod os {
             unix::fs::MetadataExt,
         },
     };
+
+    // Project roots are already canonical. HOME may itself be a symlink,
+    // and /tmp normally resolves to /private/tmp on macOS. Never expose
+    // another live agent's private configuration as a non-Git project.
+    pub(super) fn check_private_paths(path: &Path, home: &Path) -> Result<()> {
+        if home.canonicalize().map_err(|_| SCOPE)?.starts_with(path) {
+            return Err(SCOPE.into());
+        }
+        let temp = Path::new("/tmp").canonicalize().map_err(|_| SCOPE)?;
+        if let Ok(relative) = path.strip_prefix(temp)
+            && relative.iter().next().is_none_or(|name| {
+                name.as_encoded_bytes()
+                    .starts_with(crate::interactive::PROFILE_PREFIX.as_bytes())
+            })
+        {
+            return Err(SCOPE.into());
+        }
+        Ok(())
+    }
 
     pub(super) fn project(path: &Path) -> Result<PathBuf> {
         if !path.is_absolute()
@@ -1036,6 +1059,21 @@ mod tests {
         fs::write(path.join("src/main.js"), "const answer = 41;").unwrap();
         let root = Root::open(&path).unwrap();
         (temp, path, root)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_home_alias_still_protects_the_actual_home_and_its_parents() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let home = base.join("actual");
+        let alias = base.join("alias");
+        let project = home.join("project");
+        fs::create_dir_all(&project).unwrap();
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        assert!(os::check_private_paths(&home, &alias).is_err());
+        assert!(os::check_private_paths(&base, &alias).is_err());
+        os::check_private_paths(&project, &alias).unwrap();
     }
 
     #[test]
