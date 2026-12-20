@@ -636,6 +636,7 @@ test('默认自动审核直接写入第二个非 Git 目录，下一次任务不
   await btn(p, '发送').click()
   const dialog = modal(p)
   await expect(dialog).toContainText('自动审核')
+  await expect(dialog).toContainText('Codex 原生询问可能涉及授权，始终由我答复')
   await expect(dialog).toContainText(/@1.*demo\s+@2.*second/)
   await expect(dialog.getByLabel('写入与离线执行')).toHaveCount(0)
   await dialog.getByLabel(/我有权共享项目代码/).check()

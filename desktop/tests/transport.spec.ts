@@ -865,6 +865,7 @@ test('Full Access 绑定本次目录和独立确认，交互开关不影响模�
   const grant = dialog.getByRole('button', { name: '授权并发送' })
   await expect(mode).toHaveValue('auto_review')
   await expect(interact).toBeChecked()
+  await expect(interact).toHaveAccessibleDescription(/Codex 原生询问和授权由你处理/)
   await expect(mode.locator('option[value=full_access]')).toBeDisabled()
   await page.getByRole('button', { name: '选择项目' }).click()
   await mode.selectOption('full_access')

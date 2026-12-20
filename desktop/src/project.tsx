@@ -80,7 +80,9 @@ export function ProjectGrant({ modal }: { modal: Extract<Modal, { name: 'project
         <dd>{codexModes[command.codexMode]}{!full && ' · 工作区写入沙箱'}</dd>
         <dt>技术询问</dt>
         <dd>{!command.assistantInteraction ? '直接交给我' : command.autonomous
-          ? '完全自主模式 · 无法判断时交给我' : '允许助手进行交互，无法判断时交给我'}</dd>
+          ? '完全自主模式 · 无法判断时交给我' : '允许助手进行交互，无法判断时交给我'}
+          {command.assistantInteraction && '。Codex 原生询问可能涉及授权，始终由我答复。'}
+        </dd>
       </dl>
       <p className="copy box project-prompt">{visible(command.prompt)}</p>
       <p>
