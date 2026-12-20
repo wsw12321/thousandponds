@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { ExternalLink, LockKeyhole } from 'lucide-react'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { codexNames, protocols, type ConnectRequest, type Reply } from './ipc'
+import { Select } from './select'
 import { useApp } from './state'
 
 const origin = 'https://ai.water555.com'
@@ -144,9 +145,10 @@ export function Connect() {
             </label>
             <label>
               默认模型
-              <select required value={model} disabled={busy} onChange={(e) => select(e.target.value)}>
-                {models.map((id) => <option key={id} value={id}>{id}</option>)}
-              </select>
+              <Select
+                label="默认模型" searchable required value={model} disabled={busy} onChange={select}
+                options={models.map((value) => ({ value, label: value }))}
+              />
             </label>
           </div>
           <p>
