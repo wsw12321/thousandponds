@@ -12,6 +12,8 @@ on:
       - desktop/**
       - scripts/prepare_codex.py
       - scripts/windows_cli_fixture.py
+      - scripts/windows_picker.ps1
+      - scripts/windows_projects.ps1
       - scripts/codex.json
 
 permissions:
@@ -75,8 +77,14 @@ jobs:
         run: npm run build:desktop
       - name: Test workspace
         run: cargo test --locked --workspace
+      - name: Verify project selection as a standard Windows user with inherited permissions
+        if: runner.os == 'Windows'
+        run: ./scripts/windows_projects.ps1 -ConfirmDisposable
       - name: Build desktop executable
         run: cargo build --locked --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Select and append projects through WebView2 and the native Windows folder picker
+        if: runner.os == 'Windows'
+        run: node desktop/tests/windows-picker.mjs
       - name: Stage the pinned local Codex distribution on disposable Windows
         if: runner.os == 'Windows'
         run: python -IB scripts/windows_cli_fixture.py --codex-only
