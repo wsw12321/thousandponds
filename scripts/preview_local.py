@@ -77,7 +77,8 @@ def check_program(data, platform, role, version, source):
                 and int.from_bytes(data[pe+22:pe+24], "little") & 0x2002 == 2,
                 "Expected a native x86-64 PE32+ executable")
     marker = f"ThousandPonds-Local/{version}/{source}/{role}".encode("ascii")
-    require(marker in data, "Local executable version, source or role mismatch")
+    require(marker in data and data.count(b"ThousandPonds-Local/") == data.count(marker),
+            "Local executable version, source or role mismatch")
 
 
 def manifest(directory, files, platform, version, source, *, unpacked=False):
@@ -95,7 +96,8 @@ def manifest(directory, files, platform, version, source, *, unpacked=False):
         info = regular(path)
         require(0 < info.st_size <= limit, "Invalid local resource size")
         if os.name != "nt":
-            require(not info.st_mode & 0o7022 and bool(info.st_mode & 0o100) == (mode == 0o755),
+            valid_mode = info.st_mode & 0o100 if mode == 0o755 else not info.st_mode & 0o111
+            require(not info.st_mode & 0o7022 and valid_mode,
                     "Unexpected local resource permissions")
         with path.open("rb") as stream:
             if pin:
@@ -181,7 +183,10 @@ def unpack_zip(raw, size, root, files):
     central = sum(46 + len(root.name) + 1 + len(name) for name in files)
     offset = size - 22 - central
     require(offset > 0, "Missing ZIP directory")
-    raw.seek(-22, io.SEEK_END)
+    # ZipFile also probes for a ZIP64 locator immediately before the trailer.
+    last_name = f"{root.name}/{MANIFEST}".encode("ascii")
+    raw.seek(-22 - len(last_name), io.SEEK_END)
+    require(raw.read(len(last_name)) == last_name, "Unexpected ZIP trailer")
     require(raw.read() == struct.pack("<4s4H2IH", b"PK\x05\x06", 0, 0, count, count,
                                      central, offset, 0), "Unexpected ZIP directory")
     with zipfile.ZipFile(raw) as package:

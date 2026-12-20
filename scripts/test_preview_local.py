@@ -120,7 +120,7 @@ class LocalPackage(unittest.TestCase):
     def test_wrong_role_architecture_origin_and_extra_files(self):
         self.build("linux")
         original = self.web.read_bytes()
-        for fake in (binary("linux", "executor"), binary("windows", "web"),
+        for fake in (binary("linux", "executor"), binary("windows", "web"), original + binary("linux", "executor"),
                      original.replace(b"\x3e\0", b"\xb7\0"), original.replace(b"preview.13", b"preview.11")):
             self.web.write_bytes(fake)
             self.invalid_source()
