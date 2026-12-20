@@ -733,6 +733,12 @@ test('关闭交互时直接由用户回答，助手不会提供建议，手动�
   await expect(p.getByLabel('允许助手进行交互')).not.toBeChecked()
   await p.getByLabel('允许助手进行交互').check()
   await expect(p.getByLabel('完全自主模式')).not.toBeChecked()
+  await choose(mode, '自动审核')
+  await expect(mode).toHaveText('自动审核')
+  await expect(p.locator('.answer')).toContainText('手动审批 · 交互直接交给我')
+  await p.reload()
+  await p.getByRole('button', { name: '询问助手', exact: true }).click()
+  await expect(p.locator('.answer')).toContainText('手动审批 · 交互直接交给我')
 })
 
 test('多层递归项目沿用已选来源，其他页面也能审批叶子操作，协调节点没有进程', async ({ app: p }) => {

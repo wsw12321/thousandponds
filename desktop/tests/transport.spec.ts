@@ -864,7 +864,7 @@ test('Codex 进程被最近 64 条结束记录淘汰后不跳到别的尝试，�
   await expect(links).toHaveCount(0)
 })
 
-test('未选项目时键盘跳过 Full Access，不提交草稿，未授权分派时不提供预授权', async ({ page }) => {
+test('未选项目时无法用键盘启用 Full Access，不提交草稿，未授权分派时不提供预授权', async ({ page }) => {
   const writes: Command[] = []
   await connect(page, async (request) => {
     if (request.op === 'snapshot') return { ok: true, snapshot: sample() }
@@ -882,7 +882,14 @@ test('未选项目时键盘跳过 Full Access，不提交草稿，未授权分�
   await mode.press('Enter')
   await expect(page.getByRole('option', { name: 'Full Access' })).toBeDisabled()
   await expect(page.getByRole('option', { selected: true })).toBeFocused()
+  // Base UI lets keyboard users discover disabled options, but never activate them.
   await page.keyboard.press('End')
+  const blocked = page.getByRole('option', { name: 'Full Access' })
+  await expect(blocked).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(blocked).toBeFocused()
+  await expect(mode).toHaveText('自动审核')
+  await page.keyboard.press('ArrowUp')
   await expect(page.getByRole('option', { name: '手动审批' })).toBeFocused()
   await page.keyboard.press('Enter')
   await expect(mode).toBeFocused()
