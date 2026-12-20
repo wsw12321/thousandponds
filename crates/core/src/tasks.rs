@@ -129,7 +129,7 @@ pub(crate) fn enqueue(
     let label = match mode {
         CodexMode::AutoReview => Some("自动审核"),
         CodexMode::Manual => Some("手动审批"),
-        CodexMode::FullAccess => Some("Full Access（取消 Codex 文件沙箱）"),
+        CodexMode::FullAccess => Some("Full Access（取消 Codex 文件和网络沙箱）"),
         CodexMode::Legacy => None,
     };
     if let Some(label) = label {

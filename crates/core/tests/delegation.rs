@@ -518,7 +518,7 @@ fn codex_options_are_fixed_for_the_tree_and_expire_with_the_project() {
         assert_eq!(task.codex_mode, CodexMode::FullAccess);
         assert!(snapshot.events.iter().any(|e| e.task_id == task.id
             && e.kind == "review"
-            && e.detail.contains("取消 Codex 文件沙箱")));
+            && e.detail.contains("取消 Codex 文件和网络沙箱")));
     }
     assert!(!json!(snapshot).to_string().contains(GRANT));
     assert_eq!(db.project_grant(&leaf).unwrap().as_deref(), Some(GRANT));

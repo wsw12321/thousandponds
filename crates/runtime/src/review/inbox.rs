@@ -19,7 +19,8 @@ pub(crate) enum Reply {
 }
 
 impl Reply {
-    fn validate(&mut self, kind: &Value) -> Result<&'static str, String> {
+    fn validate(&mut self, view: &Value) -> Result<&'static str, String> {
+        let kind = &view["kind"];
         match self {
             Self::Project(approved) if kind == "project" => Ok(if *approved {
                 "用户仅批准本次项目操作"
@@ -27,15 +28,24 @@ impl Reply {
                 "用户拒绝本次项目操作"
             }),
             Self::Answer(answer) if kind == "question" => {
+                let native = view["action"] == super::OWNER_QUESTION;
                 if answer.is_empty() {
-                    return Ok("用户拒绝回答技术询问");
+                    return Ok(if native {
+                        "用户拒绝回答 Codex 询问"
+                    } else {
+                        "用户拒绝回答技术询问"
+                    });
                 }
                 let trimmed = answer.trim();
                 if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().count() > 2000 {
                     return Err("答复需为 1 到 2000 个字符。".into());
                 }
                 *answer = trimmed.to_owned();
-                Ok("用户已答复技术询问")
+                Ok(if native {
+                    "用户已答复 Codex 询问"
+                } else {
+                    "用户已答复技术询问"
+                })
             }
             _ => Err("答复类型与待办不匹配。".into()),
         }
@@ -125,7 +135,7 @@ impl Inbox {
     pub(crate) fn reply(&self, store: &Store, id: &str, mut reply: Reply) -> Result<(), String> {
         let mut requests = self.requests.lock().map_err(|_| EXPIRED)?;
         let item = requests.get(id).ok_or(EXPIRED)?;
-        let outcome = reply.validate(&item.view["kind"])?;
+        let outcome = reply.validate(&item.view)?;
         // Validation errors above leave the right request available. From
         // here there is just one consumer, even for concurrent IPC requests.
         let item = requests.remove(id).ok_or(EXPIRED)?;
@@ -300,6 +310,24 @@ mod tests {
                 .iter()
                 .any(|e| e.detail.contains(TIMEOUT))
         );
+    }
+
+    #[test]
+    fn refusal_identifies_the_question_without_storing_its_contents() {
+        for action in ["Codex 询问", "技术询问"] {
+            let (_dir, store, lease, mut view) = request("question");
+            view["action"] = json!(action);
+            view["detail"] = json!("私有问题");
+            let inbox = Inbox::default();
+            let rx = inbox.register(&lease, &view, Default::default()).unwrap();
+            inbox
+                .reply(&store, "request", Reply::Answer(String::new()))
+                .unwrap();
+            assert!(matches!(rx.recv(), Ok(Reply::Answer(text)) if text.is_empty()));
+            let log = json!(store.snapshot().unwrap()).to_string();
+            assert!(log.contains("用户拒绝回答") && log.contains(action));
+            assert!(!log.contains("私有问题"));
+        }
     }
 
     #[test]
