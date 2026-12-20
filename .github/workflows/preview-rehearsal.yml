@@ -9,9 +9,11 @@ on:
       - scripts/preview_common.py
       - scripts/preview_keys.json
       - scripts/prepare_release.py
+      - scripts/preview_local.py
+      - scripts/package_local.py
       - scripts/prepare_codex.py
       - scripts/codex.json
-      - release-notes/0.1.1-preview.1.md
+      - release-notes/0.1.1-preview.13.md
       - desktop/**
       - crates/**
       - Cargo.*
@@ -28,6 +30,6 @@ jobs:
         platform: [windows, linux]
     uses: ./.github/workflows/preview-platform.yml
     with:
-      version: 0.1.1-preview.1
+      version: 0.1.1-preview.13
       platform: ${{ matrix.platform }}
       stage: false

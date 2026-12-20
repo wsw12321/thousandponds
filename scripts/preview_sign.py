@@ -1,4 +1,4 @@
-"""Bind two independently inspected packages to one preview, without running either package."""
+"""Bind four independently inspected packages to one preview without executing or unpacking them."""
 import argparse
 import hashlib
 import importlib.util
@@ -33,13 +33,13 @@ def exact(directory, names):
 
 
 def checked_inputs(root, version, source):
-    exact(root, common.PLATFORMS)
+    exact(root, common.PACKAGES)
     receipts = {}
-    for platform in common.PLATFORMS:
+    for platform in common.PACKAGES:
         name = platform + ".bin"
         exact(root / platform, [name])
         item = common.receipt(root / platform / name, platform, version, source)
-        approved = common.strict_json(os.environ[platform.upper() + "_RECEIPT"])
+        approved = common.strict_json(os.environ[platform.upper().replace("-", "_") + "_RECEIPT"])
         require(approved == item, "Source, notes, keys or package differ from the native inspection")
         receipts[platform] = item
     return receipts
@@ -48,6 +48,9 @@ def checked_inputs(root, version, source):
 def assets(version):
     for platform, (target, kind, suffix, limit) in common.PLATFORMS.items():
         yield platform, target, kind, f"ThousandPonds_{version}{suffix}", limit
+    for platform in common.LOCAL_FORMATS:
+        # A manual archive has its own detached signature, never an update manifest.
+        yield platform, None, None, common.local_name(platform, version), common.PACKAGES[platform]
 
 
 def limits(version):
@@ -57,7 +60,8 @@ def limits(version):
     for _, target, _, filename, limit in assets(version):
         sizes[filename] = limit
         sizes[filename + ".sig"] = 4096
-        sizes[target + ".json"] = 64 * 1024
+        if target:
+            sizes[target + ".json"] = 64 * 1024
     return sizes
 
 
@@ -67,6 +71,7 @@ def checksums(folder, names):
 
 def verify(folder, version, source, receipts):
     """Reconstruct and check all externally visible files from trusted input, never execute them."""
+    require(list(receipts) == list(common.PACKAGES), "Expected four ordered package receipts")
     sizes = limits(version)
     exact(folder, sizes)
     require(all(not p.is_symlink() and p.is_file() and p.stat().st_nlink == 1
@@ -83,6 +88,8 @@ def verify(folder, version, source, receipts):
         require(receipt == receipts[platform], "Package changed after inspection")
         sig = release.read_file(folder / (filename + ".sig"), 4096).decode("ascii").strip()
         release.verify_signature(package, version, pub, sig)
+        if platform in common.LOCAL_FORMATS:
+            continue
         asset = {
             "url": f"{release.DOWNLOAD}/v{version}/{filename}",
             "size": receipt["size"], "sha256": receipt["sha256"], "signature": sig,
@@ -123,6 +130,9 @@ def stage(root, output, version, source, receipts, cli_dir):
             package.write_bytes(release.read_file(root / platform / (platform + ".bin"), limit))
             require(common.receipt(package, platform, version, source) == receipts[platform],
                     "Input changed before signing")
+            if platform in common.LOCAL_FORMATS:
+                release.sign(package, version, pub)
+                continue
             # build_files creates payload.json and its detached signature in the
             # parent folder. Never reuse a previous signature or export either.
             release.build_files(folder, package, version, "preview", notes, pub, appimage=platform == "linux")
@@ -174,7 +184,7 @@ def main():
         # Never forward errors, input data, CLI output or subprocess diagnostics.
         print("Preview preparation refused. Check the source, approval, receipts, keys and files.", file=sys.stderr)
         return 1
-    print("Both preview packages, signed manifests, notes and checksums verified. Nothing published.")
+    print("All four preview packages, signed manifests, notes and checksums verified. Nothing published.")
     return 0
 
 

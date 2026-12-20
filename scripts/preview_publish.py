@@ -315,7 +315,7 @@ def publish(work):
         folder = Path(temp) / "ready"
         unpack(archive, folder, info)
         sign.verify(folder, version, sha, info["receipts"])
-        print("Verified both packages, signed manifests, notes, source and checksums.", flush=True)
+        print("Verified four packages, both signed desktop manifests, notes, source and checksums.", flush=True)
         expected = {p.name: (p.stat().st_size, "sha256:" + sign.sha(p)) for p in folder.iterdir()}
         channel = Channel(version, expected)
         publish_version(folder, version, sha, expected)

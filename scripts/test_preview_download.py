@@ -11,8 +11,10 @@ spec = importlib.util.spec_from_file_location("sign", Path(__file__).with_name("
 sign = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sign)
 download = sign.load("preview_download")
-TAG = "v0.1.1-preview.2"
+TAG = "v0.1.1-preview.13"
 CHANNEL = "update-preview"
+LOCAL = (f"ThousandPonds-Local_{TAG[1:]}_windows-x86_64.zip",
+         f"ThousandPonds-Local_{TAG[1:]}_linux-x86_64.tar.gz")
 TARGET = "/github-production-release-asset/1500988729/1234-ab?sig=synthetic%2Bsecret&x=2"
 LINK = "https://release-assets.githubusercontent.com" + TARGET
 
@@ -49,9 +51,14 @@ class PublicDownload(unittest.TestCase):
         self.assertEqual(self.conn.close.call_count, 4)
 
     def test_every_verified_asset_and_multiple_chunks(self):
-        for name in sign.limits(TAG[1:]):
+        limits = sign.limits(TAG[1:])
+        self.assertEqual(len(limits), 14)
+        for name in LOCAL:
+            self.assertEqual(limits[name], 192 * 1024 * 1024)
+            self.assertEqual(limits[name + ".sig"], 4096)
+        for name in limits:
             path = self.root / name
-            body = b"x" * 65537 if name.endswith(".AppImage") else b"verified"
+            body = b"x" * 65537 if name.endswith((".AppImage", ".exe", ".tar.gz", ".zip")) else b"verified"
             path.write_bytes(body)
             response = reply(200, body)
             response.headers["Content-Length"] = str(len(body))
@@ -59,6 +66,26 @@ class PublicDownload(unittest.TestCase):
             download.verify_public(TAG, path, sign)
             self.assertEqual(self.conn.request.call_args.args[1],
                              f"/wsw12321/thousandponds/releases/download/{TAG}/{name}")
+
+    def test_local_packages_and_signatures_are_versioned_downloads_only(self):
+        for archive in LOCAL:
+            for name in (archive, archive + ".sig"):
+                path = self.root / name
+                path.write_bytes(b"verified")
+                for tag in (CHANNEL, "v0.1.1-preview.12"):
+                    with self.subTest(tag=tag, name=name), self.assertRaises(ValueError):
+                        download.verify_public(tag, path, sign)
+        self.connect.assert_not_called()
+
+    def test_reject_changed_public_local_archives_and_signatures(self):
+        for archive in LOCAL:
+            for name in (archive, archive + ".sig"):
+                path = self.root / name
+                body = b"x" * (8 if name.endswith(".sig") else 65537)
+                path.write_bytes(body)
+                self.conn.getresponse.side_effect = [reply(200, body[:-1] + b"y") for _ in download.RETRY]
+                with self.subTest(name=name), self.assertRaises(RuntimeError):
+                    download.verify_public(TAG, path, sign)
 
     def test_invalid_inputs_never_connect(self):
         for tag in ("v0.1.1", "../" + TAG, "update-stable", TAG + "/../", "v0.0.0-preview.0"):

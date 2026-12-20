@@ -47,14 +47,15 @@ class Preview(unittest.TestCase):
         header = bytearray(80)
         header[:11] = b"\x7fELF\x02\x01\x01\x00AI\x02"
         header[16:20] = b"\x03\x00\x3e\x00"
-        for platform, data in {"linux": header, "windows": b"MZ synthetic package"}.items():
+        for platform, data in {"linux": header, "windows": b"MZ synthetic package",
+                               "local-linux": b"\x1f\x8b\x08mock", "local-windows": b"PK\x03\x04mock"}.items():
             (self.inputs / platform).mkdir(parents=True)
             (self.inputs / platform / (platform + ".bin")).write_bytes(data)
 
     def receipts(self):
-        for p in c.PLATFORMS:
+        for p in c.PACKAGES:
             item = c.receipt(self.inputs / p / (p + ".bin"), p, VERSION, self.source)
-            os.environ[p.upper() + "_RECEIPT"] = release.encode(item).decode()
+            os.environ[p.upper().replace("-", "_") + "_RECEIPT"] = release.encode(item).decode()
         return sign.checked_inputs(self.inputs, VERSION, self.source)
 
     def test_verified_inputs_are_exact(self):
@@ -66,9 +67,27 @@ class Preview(unittest.TestCase):
                 with patch.dict(os.environ, {"LINUX_RECEIPT": release.encode(entry).decode()}):
                     with self.assertRaises(ValueError):
                         sign.checked_inputs(self.inputs, VERSION, self.source)
+            path = self.inputs / "local-windows/local-windows.bin"
+            old = path.read_bytes()
+            for invalid in (old + b"changed", b"MZ desktop", b""):
+                path.write_bytes(invalid)
+                with self.assertRaises(ValueError):
+                    sign.checked_inputs(self.inputs, VERSION, self.source)
+            path.write_bytes(old)
             (self.inputs / "linux" / "preload.js").write_bytes(b"")
             with self.assertRaises(ValueError):
                 sign.checked_inputs(self.inputs, VERSION, self.source)
+
+    def test_four_packages_but_only_two_updater_manifests(self):
+        self.assertEqual(list(c.PACKAGES), ["windows", "linux", "local-windows", "local-linux"])
+        files = sign.limits(VERSION)
+        self.assertEqual(len(files), 14)
+        self.assertEqual({n for n in files if n.endswith(".json")},
+                         {"SOURCE.json", "windows-x86_64.json", "linux-x86_64.json"})
+        for suffix in ("linux-x86_64.tar.gz", "windows-x86_64.zip"):
+            name = f"ThousandPonds-Local_{VERSION}_{suffix}"
+            self.assertEqual(files[name], 192 * 1024 * 1024)
+            self.assertEqual(files[name + ".sig"], 4096)
 
     def test_entry_point_fails_without_secrets(self):
         with patch.dict(os.environ, release.tool_env(), clear=True):
@@ -119,12 +138,12 @@ class Preview(unittest.TestCase):
                    GITHUB_RUN_ATTEMPT="1", GITHUB_SHA=sha, PREVIEW_APPROVED="true")
         creds = {release.KEY: secret, release.PASSWORD: "local-fixture-only"}
         for version in (VERSION, second):
-            for target in policy.PLATFORMS:
+            for target in policy.PACKAGES:
                 package = self.inputs / target / (target + ".bin")
                 with package.open("ab") as f:
                     f.write(version.encode())
                 receipt = policy.receipt(package, target, version, sha)
-                env[target.upper() + "_RECEIPT"] = release.encode(receipt).decode()
+                env[target.upper().replace("-", "_") + "_RECEIPT"] = release.encode(receipt).decode()
             for op, extra, expected in [
                     ("sign", {**creds, "GITHUB_REF": "refs/heads/other"}, 1),
                     ("sign", creds, 0), ("verify", creds, 1), ("verify", {}, 0)]:
@@ -136,7 +155,7 @@ class Preview(unittest.TestCase):
                 self.assertEqual(result.returncode, expected, op)
         first = c.strict_json((self.root / VERSION / "SOURCE.json").read_bytes())
         last = c.strict_json((self.root / second / "SOURCE.json").read_bytes())
-        for target in c.PLATFORMS:
+        for target in c.PACKAGES:
             self.assertEqual(first[target]["keys_sha256"], last[target]["keys_sha256"])
             self.assertNotEqual(first[target]["notes_sha256"], last[target]["notes_sha256"])
             self.assertNotEqual(first[target]["sha256"], last[target]["sha256"])
@@ -161,7 +180,19 @@ class Preview(unittest.TestCase):
                 self.assertNotIn(release.KEY, os.environ)
                 verify = lambda: sign.verify(self.output, VERSION, self.source, receipts)
                 verify()
-                self.assertEqual(len(list(self.output.iterdir())), 10)
+                self.assertEqual(len(list(self.output.iterdir())), 14)
+                client = sign.load("preview_verify_local")
+                with patch.object(client.common, "keys", return_value=c.keys()):
+                    for platform in c.PLATFORMS:
+                        self.assertEqual(client.verify(self.output, platform, VERSION), self.source)
+                    local = self.output / c.local_name("local-linux", VERSION)
+                    old = local.read_bytes()
+                    try:
+                        local.write_bytes(old + b"changed")
+                        with self.assertRaises(ValueError):
+                            client.verify(self.output, "linux", VERSION)
+                    finally:
+                        local.write_bytes(old)
                 for p in self.output.iterdir():
                     data = p.read_bytes()
                     self.assertNotIn(secret.encode(), data)

@@ -16,7 +16,10 @@ def load(name):
 sign = load("preview_sign")
 gate = load("preview_gate")
 require = gate.require
-MAX_ARCHIVE = 400 * 1024 * 1024  # Both native limits plus metadata and ZIP overhead.
+RAW_NAMES = {platform + ".bin" for platform in sign.common.PACKAGES}
+# The signed artifact uses compression-level 0. Bound the ZIP overhead, two
+# desktop manifests, signatures, notes, checksums and receipts separately.
+MAX_ARCHIVE = sum(sign.common.PACKAGES.values()) + 1024 * 1024
 OUTPUTS = ("version", "source", "run_id", "artifact_id", "artifact_name", "artifact_digest")
 
 
@@ -60,9 +63,10 @@ def check_signing_run(source, run_id):
 def artifacts(source, run_id):
     page = gate.get(f"/actions/runs/{run_id}/artifacts")
     items = page["artifacts"]
-    require(type(page["total_count"]) is int and page["total_count"] == 3
-            and isinstance(items, list) and len(items) == 3,
-            "Expected the two native artifacts and one signed archive.")
+    count = len(RAW_NAMES) + 1
+    require(type(page["total_count"]) is int and page["total_count"] == count
+            and isinstance(items, list) and len(items) == count,
+            "Expected all four native artifacts and one signed archive.")
     files = {}
     for item in items:
         run = item["workflow_run"]
@@ -75,7 +79,7 @@ def artifacts(source, run_id):
                 and isinstance(item["digest"], str) and re.fullmatch("sha256:[0-9a-f]{64}", item["digest"]),
                 "Expired artifact or invalid ID, size or SHA-256 digest.")
         files[item["name"]] = item
-    require(len(files) == len({a["id"] for a in items}) == 3 and {"windows.bin", "linux.bin"} <= files.keys(),
+    require(len(files) == len({a["id"] for a in items}) == count and RAW_NAMES <= files.keys(),
             "Missing or ambiguous preview artifacts.")
     return files
 
@@ -84,7 +88,7 @@ def resolve():
     source, run_id = context()
     check_signing_run(source, run_id)
     files = artifacts(source, run_id)
-    (name,) = files.keys() - {"windows.bin", "linux.bin"}
+    (name,) = files.keys() - RAW_NAMES
     prefix, suffix = "verified-preview-", "-" + source
     version = name.removeprefix(prefix).removesuffix(suffix)
     require(name == prefix + version + suffix, "Signed archive name or commit differs from this run.")
@@ -92,7 +96,7 @@ def resolve():
     metadata = sign.common.metadata(version, source)
     receipts = {}
     # SOURCE.json uses this exact order. Native artifacts were uploaded with archive: false.
-    for platform, (_, _, _, limit) in sign.common.PLATFORMS.items():
+    for platform, limit in sign.common.PACKAGES.items():
         raw = files[platform + ".bin"]
         require(raw["size_in_bytes"] <= limit, "Native preview package exceeds its platform limit.")
         receipts[platform] = dict(metadata, platform=platform, sha256=raw["digest"][7:], size=raw["size_in_bytes"])

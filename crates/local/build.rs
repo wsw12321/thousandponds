@@ -38,6 +38,17 @@ fn reference<'a>(document: &'a str, name: &str, ext: &str) -> &'a str {
 }
 
 fn main() -> io::Result<()> {
+    println!("cargo:rerun-if-env-changed=THOUSANDPONDS_LOCAL_BUILD");
+    let build = env::var("THOUSANDPONDS_LOCAL_BUILD").unwrap_or_else(|_| "development".into());
+    assert!(
+        !build.is_empty()
+            && build.len() <= 96
+            && build
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-/".contains(&b))
+    );
+    println!("cargo:rustc-env=PONDS_BUILD_ID={build}");
+
     let desktop = Path::new("../../desktop");
     let dist = desktop.join("dist");
     println!("cargo:rerun-if-changed={}", dist.display());

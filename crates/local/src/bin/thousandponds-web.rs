@@ -30,7 +30,7 @@ use thousandponds_local::{console, data_dir, run, signals};
 use thousandponds_runtime::{app::browser_command_allowed, local_ipc};
 use tokio::{net::TcpListener, task::JoinSet, time::timeout};
 
-const HELP: &str = "thousandponds-web [--data-dir 执行端数据目录绝对路径] [--port 端口]
+const HELP: &str = "thousandponds-web [--version] [--data-dir 执行端数据目录绝对路径] [--port 端口]
 只监听 127.0.0.1，默认随机端口。用本机浏览器打开终端显示的一次性链接。
 输入 open 获取新链接，输入 quit 或按 Ctrl+C 退出网页服务。执行端单独停止。";
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'";
@@ -276,6 +276,14 @@ fn start() -> Result<(), String> {
                         .parse()
                         .map_err(|_| HELP)?,
                 );
+            }
+            Some("--version") => {
+                println!(concat!(
+                    "ThousandPonds-Local/",
+                    env!("PONDS_BUILD_ID"),
+                    "/web"
+                ));
+                return Ok(());
             }
             Some("--help" | "-h") => {
                 println!("{HELP}");

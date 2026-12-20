@@ -6,7 +6,9 @@
 
 本地版由两个可独立启停的程序组成。**执行端**负责助手、任务、项目授权和本机数据，无需桌面会话或 WebView。**网页服务**将同一套 React 界面提供给本机浏览器。两个进程都只监听 `127.0.0.1`。Linux 上使用供应商密钥仍需解锁用户会话的 Secret Service。
 
-从仓库根目录构建，需 Node.js 24、Python 3.11+、Rust 和本机 C/C++ 编译工具。Windows 将 `python3` 换成 `python`。
+**安装预览版**。在[预发布列表](https://github.com/wsw12321/thousandponds/releases)选择对应版本。使用浏览器请选 `ThousandPonds-Local` 的 Windows x64 ZIP 或 Linux x86_64 tar.gz，先[验签](docs/v1/预览签名.md#手动验证双进程包)，再按[启动和备份说明](docs/v1/本地执行端与网页服务.md#本机启动升级和停止)操作。原 NSIS 和 AppImage 只更新桌面版。请先停止旧后台，勿让两套程序同时占用原数据。
+
+**从源码构建**。在仓库根目录运行，需 Node.js 24、Python 3.11+、Rust 和本机 C/C++ 编译工具。Windows 将 `python3` 换成 `python`。
 
 ```sh
 npm ci --prefix desktop --ignore-scripts --no-audit --no-fund

@@ -5,11 +5,15 @@ on:
     paths:
       - .github/workflows/desktop-checks.yml
       - .github/workflows/preview-platform.yml
+      - scripts/preview_build.py
+      - scripts/preview_common.py
       - scripts/prepare_appimage.py
       - scripts/test_appimage_ime.sh
       - Cargo.*
       - crates/**
       - desktop/**
+      - scripts/preview_local.py
+      - scripts/package_local.py
       - scripts/prepare_codex.py
       - scripts/windows_cli_fixture.py
       - scripts/windows_picker.ps1
@@ -28,14 +32,14 @@ jobs:
     uses: ./.github/workflows/preview-platform.yml
     with:
       platform: linux
-      version: 0.1.1-preview.12
+      version: 0.1.1-preview.13
       stage: false
 
   windows-installer:
     uses: ./.github/workflows/preview-platform.yml
     with:
       platform: windows
-      version: 0.1.1-preview.12
+      version: 0.1.1-preview.13
       stage: false
 
   native:

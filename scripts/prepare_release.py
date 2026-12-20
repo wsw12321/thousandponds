@@ -106,13 +106,18 @@ def tool_env():
 
 
 def node():
+    require(CLI.is_file(), "Install the pinned desktop dependencies first")
+    return node_runtime()
+
+
+def node_runtime():
     # Avoid the implicit current-directory search on Windows.
     if os.name == "nt":
         binary = next((p for folder in os.get_exec_path() if Path(folder).is_absolute()
                        and (p := Path(folder) / "node.exe").is_file()), None)
     else:
         binary = shutil.which("node")
-    require(binary and CLI.is_file(), "Install the pinned desktop dependencies and Node first")
+    require(binary, "Install Node first")
     return binary
 
 
@@ -289,6 +294,12 @@ if (!crypto.verify(null, digest, key, sig) ||
 
 
 def verify_signature(path, version, pub, signature):
+    require(CLI.is_file(), "Install the pinned desktop dependencies first")
+    verify_detached(path, version, pub, signature)
+
+
+def verify_detached(path, version, pub, signature):
+    """Offline verification uses only the system Node runtime and its crypto module."""
     lines = decode(signature).decode("ascii").splitlines()
     require(len(lines) == 4 and lines[0].startswith("untrusted comment: ")
             and lines[2].startswith("trusted comment: "), "Malformed Tauri signature")
@@ -302,7 +313,7 @@ def verify_signature(path, version, pub, signature):
     with path.open("rb") as data:
         digest = hashlib.file_digest(data, "blake2b").digest()
     message = [b64(x) for x in (key[10:], digest, signed[10:], comment.encode(), global_sig)]
-    result = subprocess.run([node(), "-e", VERIFY], env=tool_env(), input=json.dumps(message).encode(),
+    result = subprocess.run([node_runtime(), "-e", VERIFY], env=tool_env(), input=json.dumps(message).encode(),
                             capture_output=True, timeout=30)
     require(result.returncode == 0, "Signature verification failed")
 

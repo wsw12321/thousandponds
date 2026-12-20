@@ -13,7 +13,7 @@ source = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(source)
 gate, sign = source.gate, source.sign
 SHA = "a" * 40
-VERSION = "0.1.1-preview.2"
+VERSION = "0.1.1-preview.13"
 NAME = f"verified-preview-{VERSION}-{SHA}"
 TOKEN = "synthetic-token-must-not-be-printed"
 RUN = "/actions/runs/50320031168"
@@ -43,7 +43,8 @@ class PreviewSource(unittest.TestCase):
         self.items = [
             dict(id=i, name=name, workflow_run=origin.copy(), expired=False, size_in_bytes=i * 100,
                  digest="sha256:" + str(i) * 64)
-            for i, name in enumerate(("linux.bin", "windows.bin", NAME), 1)
+            # GitHub's response order is unrelated to the signed SOURCE.json order.
+            for i, name in enumerate(("linux.bin", "windows.bin", NAME, "local-linux.bin", "local-windows.bin"), 1)
         ]
         self.data = {
             "": repo, MAIN: {"ref": "refs/heads/main", "object": {"type": "commit", "sha": SHA}},
@@ -51,7 +52,7 @@ class PreviewSource(unittest.TestCase):
                       path=".github/workflows/preview-sign.yml", run_attempt=1, status="completed", conclusion="success"),
             RUN + "/approvals": [{"environments": [{"id": 7, "name": gate.ENVIRONMENT}],
                                   "state": "approved", "user": {"id": 12}}],
-            RUN + "/artifacts": {"total_count": 3, "artifacts": self.items},
+            RUN + "/artifacts": {"total_count": 5, "artifacts": self.items},
         }
         self.get = self.enterContext(patch.object(gate, "get", side_effect=self.data.__getitem__))
         self.protection = self.enterContext(patch.object(gate, "protection", return_value=(7, {12})))
@@ -68,6 +69,8 @@ class PreviewSource(unittest.TestCase):
         expected = {
             "windows": dict(metadata, platform="windows", sha256="2" * 64, size=200),
             "linux": dict(metadata, platform="linux", sha256="1" * 64, size=100),
+            "local-windows": dict(metadata, platform="local-windows", sha256="5" * 64, size=500),
+            "local-linux": dict(metadata, platform="local-linux", sha256="4" * 64, size=400),
         }
         result = source.resolve()
         self.assertEqual(sign.release.encode(result["receipts"]), sign.release.encode(expected))
@@ -115,30 +118,45 @@ class PreviewSource(unittest.TestCase):
         self.refused()
 
     def test_artifact_set_name_and_scope(self):
-        for change in (dict(total_count=4), dict(artifacts=self.items[:2])):
+        for change in (dict(total_count=6), dict(artifacts=self.items[:-1]),
+                       dict(total_count=3, artifacts=self.items[:3])):
             with patch.dict(self.data[RUN + "/artifacts"], change):
                 self.refused()
-        for change in (dict(id=3), dict(name="windows.bin"), dict(name="unknown")):
-            with patch.dict(self.items[0], change):
-                self.refused()
-        for key, value in dict(id=5, head_branch="dev", head_sha="b" * 40, repository_id=8, head_repository_id=9).items():
-            with patch.dict(self.items[1]["workflow_run"], {key: value}):
-                self.refused()
+        for item in self.items:
+            if item["name"] != NAME:
+                for change in (dict(id=3), dict(name=NAME), dict(name="unknown")):
+                    with self.subTest(item=item["name"], change=change), patch.dict(item, change):
+                        self.refused()
+            for key, value in dict(id=5, head_branch="dev", head_sha="b" * 40,
+                                   repository_id=8, head_repository_id=9).items():
+                with self.subTest(item=item["name"], key=key), patch.dict(item["workflow_run"], {key: value}):
+                    self.refused()
         for name in (NAME + "\n", NAME[:-1], NAME.replace(SHA, "b" * 40), "windows.bin",
                      NAME.replace(VERSION, "0.1.1"), NAME.replace(VERSION, "0.1.1-preview.0"),
                      NAME.replace(VERSION, "65536.0.0-preview.1"), NAME.replace(VERSION, "../other")):
             with self.subTest(name=name), patch.dict(self.items[2], name=name):
                 self.refused()
 
+    def test_package_limits_are_independent_of_the_signed_container(self):
+        mib = 1024 * 1024
+        limits = {"windows.bin": 128 * mib, "linux.bin": 256 * mib,
+                  "local-windows.bin": 192 * mib, "local-linux.bin": 192 * mib}
+        limits[NAME] = sum(limits.values()) + mib
+        self.assertEqual(source.MAX_ARCHIVE, limits[NAME])
+        for item in self.items:
+            item["size_in_bytes"] = limits[item["name"]]
+        self.assertEqual(source.resolve()["artifact_name"], NAME)
+        for item in self.items:
+            with self.subTest(name=item["name"]), patch.dict(item, size_in_bytes=item["size_in_bytes"] + 1):
+                self.refused()
+
     def test_untrusted_metadata_and_redacted_errors(self):
         for item in self.items:
             for change in (dict(expired=True), dict(expired=0), dict(id=True), dict(digest=TOKEN),
                            dict(digest=item["digest"] + "\n"), dict(size_in_bytes=0),
-                           dict(size_in_bytes=401 * 1024 * 1024)):
+                           dict(size_in_bytes=True)):
                 with self.subTest(name=item["name"], change=change), patch.dict(item, change):
                     self.refused()
-        with patch.dict(self.items[1], size_in_bytes=sign.release.MAX_INSTALLER + 1):
-            self.refused()
         self.get.side_effect = OSError(TOKEN)
         self.refused()
 

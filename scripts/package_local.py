@@ -67,6 +67,13 @@ def package(destination):
             help_text = subprocess.check_output(
                 [stage / program.name, "--help"], cwd=work, stdin=subprocess.DEVNULL, timeout=20,
             )
+            build_id = os.environ.get("THOUSANDPONDS_LOCAL_BUILD", "development")
+            role = program.stem.removeprefix("thousandponds-")
+            version_text = subprocess.check_output(
+                [stage / program.name, "--version"], cwd=work, stdin=subprocess.DEVNULL, timeout=20,
+            )
+            if version_text.strip() != f"ThousandPonds-Local/{build_id}/{role}".encode("ascii"):
+                raise ValueError(f"Unexpected build identity for {program.name}")
             if b"--data-dir" not in help_text:
                 raise ValueError(f"Missing local startup instructions for {program.name}")
         stage.rename(destination)

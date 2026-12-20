@@ -7,6 +7,7 @@ on:
       - .github/workflows/preview-*.yml
       - release-notes/**
       - scripts/preview_*
+      - scripts/package_local.py
       - scripts/test_preview_*
       - scripts/windows_cli_fixture.py
       - scripts/prepare_release.py
@@ -79,7 +80,7 @@ jobs:
         run: |
           python3 -IB scripts/test_prepare_codex.py -v
           python3 -IB scripts/test_prepare_release.py Preflight
-          for suite in common build gate tool source download publish; do
+          for suite in common build local gate tool source download publish; do
             python3 -IB "scripts/test_preview_${suite}.py" -v
           done
       - name: Exercise signing and verification only with disposable keys and dummy data
