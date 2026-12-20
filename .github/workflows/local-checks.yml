@@ -8,6 +8,11 @@ on:
       - crates/**
       - desktop/**
       - scripts/package_local.py
+      - scripts/preview_local.py
+      - scripts/preview_build.py
+      - scripts/preview_common.py
+      - scripts/prepare_release.py
+      - release-notes/**
       - scripts/prepare_codex.py
       - scripts/codex.json
 
@@ -30,6 +35,8 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: '1.100.1'
       CARGO_PROFILE_DEV_DEBUG: '0'
+      VERSION: 0.1.1-preview.13
+      PLATFORM: ${{ matrix.os == 'windows-2022' && 'windows' || 'linux' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -44,16 +51,26 @@ jobs:
       - run: rustup toolchain install 1.100.1 --profile minimal
       - working-directory: desktop
         run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Build and smoke-test both release binaries with the verified Codex distribution
-        run: python -IB scripts/package_local.py
+      - name: Build and unpack the exact preview archive format
+        shell: pwsh
+        run: |
+          $staging = Join-Path $env:RUNNER_TEMP "local-staging"
+          python -IB scripts/preview_build.py build --local --platform $env:PLATFORM --source $env:GITHUB_SHA --version $env:VERSION --output $staging
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $file = Join-Path $staging "local-$env:PLATFORM.bin"
+          $bin = python -IB scripts/preview_local.py --platform $env:PLATFORM --source $env:GITHUB_SHA --version $env:VERSION --input $file --output "$env:RUNNER_TEMP/unpacked"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($role in @('executor', 'web')) {
+            $program = Join-Path $bin "thousandponds-$role$(if ($IsWindows) { '.exe' })"
+            $identity = & $program --version
+            if ($LASTEXITCODE -or $identity -cne "ThousandPonds-Local/$env:VERSION/$env:GITHUB_SHA/$role") { throw 'Wrong program identity' }
+            "PONDS_$($role.ToUpperInvariant())_BIN=$program" >> $env:GITHUB_ENV
+          }
       - name: Build the offline task fixture separately
         run: cargo build --locked -p thousandponds-local --example web_fixture
       - name: Open the packaged application in Chrome
         working-directory: desktop
         shell: pwsh
-        env:
-          PONDS_WEB_BIN: ${{ github.workspace }}/target/local/thousandponds-web${{ runner.os == 'Windows' && '.exe' || '' }}
-          PONDS_EXECUTOR_BIN: ${{ github.workspace }}/target/local/thousandponds-executor${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
           $env:CHROMIUM_PATH = if ($IsWindows) {
             Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'

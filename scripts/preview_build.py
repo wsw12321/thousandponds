@@ -130,13 +130,43 @@ def validate(package, target, version, source, work):
     return receipt
 
 
+def local_package(args, work):
+    # Local archives are manual downloads. Their programs never receive updater
+    # keys or replace the desktop installers in the feed.
+    spec = importlib.util.spec_from_file_location("preview_local", common.HERE / "preview_local.py")
+    local = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(local)
+    target, version, source = args.platform, args.version, args.source
+    label = "local-" + target
+    if args.command == "build":
+        output = args.output
+        require(output.is_absolute() and not os.path.lexists(output) and output.parent.is_dir(),
+                "Use a new absolute output directory under an existing parent")
+        directory = work / "local"
+        env = dict(build_env(), THOUSANDPONDS_LOCAL_BUILD=f"{version}/{source}")
+        subprocess.run([sys.executable, "-IB", common.HERE / "package_local.py", "--output", directory],
+                       cwd=common.ROOT, env=env, check=True)
+        output.mkdir(mode=0o700)
+        local.pack(directory, output / (label + ".bin"), target, version, source)
+    else:
+        output = args.input
+    archive = single_input(output, label)
+    receipt = common.receipt(archive, label, version, source)
+    local.inspect(archive, target, version, source)
+    require(common.receipt(single_input(output, label), label, version, source) == receipt,
+            "Local archive changed during inspection")
+    return receipt
+
+
 def run(args):
     target, version, source = args.platform, args.version, args.source
     check_host(target)
     common.metadata(version, source)
     with tempfile.TemporaryDirectory(prefix="preview-check-") as tmp:
         work = Path(tmp)
-        if args.command == "inspect":
+        if args.local:
+            result = local_package(args, work)
+        elif args.command == "inspect":
             package = single_input(args.input, target)
             result = validate(package, target, version, source, work)
             require(common.receipt(single_input(args.input, target), target, version, source) == result,
@@ -152,7 +182,7 @@ def run(args):
             require(common.receipt(single_input(output, target), target, version, source) == result,
                     "Staged bytes do not match the inspected package")
     record = json.dumps(result, separators=(",", ":"), sort_keys=True, ensure_ascii=True, allow_nan=False)
-    print(f"Inspected {target} {version} from {source}, {result['size']} bytes, SHA-256 {result['sha256']}")
+    print(f"Inspected {result['platform']} {version} from {source}, {result['size']} bytes, SHA-256 {result['sha256']}")
     if "GITHUB_OUTPUT" in os.environ:
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8", newline="\n") as outputs:
             outputs.write(f"receipt={record}\n")
@@ -167,6 +197,7 @@ def main():
     for command, folder in (("build", "--output"), ("inspect", "--input")):
         p = commands.add_parser(command, allow_abbrev=False)
         p.add_argument("--platform", required=True, choices=("windows", "linux"))
+        p.add_argument("--local", action="store_true", help="Use the separate executor and web archive")
         p.add_argument("--version", required=True)
         p.add_argument("--source", required=True)
         p.add_argument(folder, type=Path, required=True)

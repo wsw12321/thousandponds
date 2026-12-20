@@ -15,6 +15,9 @@ on:
       receipt:
         description: Independent native inspection of the exact staged bytes
         value: ${{ jobs.inspect.outputs.receipt }}
+      local_receipt:
+        description: Independent inspection of the manual executor and browser archive
+        value: ${{ jobs.inspect.outputs.local_receipt }}
 
 permissions:
   contents: read
@@ -34,6 +37,7 @@ jobs:
     timeout-minutes: 45
     outputs:
       receipt: ${{ steps.build.outputs.receipt }}
+      local_receipt: ${{ steps.local.outputs.receipt }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -68,6 +72,14 @@ jobs:
           XDG_CACHE_HOME: ${{ runner.temp }}/preview-cache
         run: |
           python -IB scripts/preview_build.py build --source $env:GITHUB_SHA --version $env:VERSION --platform $env:PLATFORM --output "$env:RUNNER_TEMP/staging"
+      - name: Build and verify the manual executor and browser archive
+        id: local
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/native-target
+          XDG_CACHE_HOME: ${{ runner.temp }}/preview-cache
+        run: |
+          python -IB scripts/preview_build.py build --local --source $env:GITHUB_SHA --version $env:VERSION --platform $env:PLATFORM --output "$env:RUNNER_TEMP/staging-local"
       - name: Type pinyin in the packaged desktop on an isolated X server
         if: inputs.platform == 'linux' && !inputs.stage
         run: |
@@ -105,11 +117,21 @@ jobs:
         shell: pwsh
         run: |
           python -IB scripts/preview_build.py inspect --source $env:GITHUB_SHA --version $env:VERSION --platform $env:PLATFORM --input "$env:RUNNER_TEMP/staging"
-      - name: Transfer one opaque file only for an authorized future manual run
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -IB scripts/preview_build.py inspect --local --source $env:GITHUB_SHA --version $env:VERSION --platform $env:PLATFORM --input "$env:RUNNER_TEMP/staging-local"
+      - name: Transfer the opaque desktop installer only with staging consent
         if: inputs.stage && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: ${{ runner.temp }}/staging/${{ inputs.platform }}.bin
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
+      - name: Transfer the opaque local archive only with staging consent
+        if: inputs.stage && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/staging-local/local-${{ inputs.platform }}.bin
           archive: false
           if-no-files-found: error
           retention-days: 1
@@ -121,6 +143,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       receipt: ${{ steps.inspect.outputs.receipt }}
+      local_receipt: ${{ steps.local.outputs.receipt }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -137,6 +160,17 @@ jobs:
           skip-decompress: true
           digest-mismatch: error
           path: ${{ runner.temp }}/inspection
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: local-${{ inputs.platform }}.bin
+          skip-decompress: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/inspection-local
+      - name: Validate both programs and the pinned Codex without executing staged code
+        id: local
+        shell: pwsh
+        run: |
+          python -IB scripts/preview_build.py inspect --local --source $env:GITHUB_SHA --version $env:VERSION --platform $env:PLATFORM --input "$env:RUNNER_TEMP/inspection-local"
       - name: Validate packages on a separate clean runner
         id: inspect
         shell: pwsh
@@ -147,7 +181,11 @@ jobs:
         env:
           ORIGINAL: ${{ needs.build.outputs.receipt }}
           INSPECTED: ${{ steps.inspect.outputs.receipt }}
+          LOCAL_ORIGINAL: ${{ needs.build.outputs.local_receipt }}
+          LOCAL_INSPECTED: ${{ steps.local.outputs.receipt }}
         run: |
           if (!$env:INSPECTED -or $env:ORIGINAL -cne $env:INSPECTED) { throw 'Package identity mismatch' }
-          "Checked $env:PLATFORM package from $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
+          if (!$env:LOCAL_INSPECTED -or $env:LOCAL_ORIGINAL -cne $env:LOCAL_INSPECTED) { throw 'Local archive identity mismatch' }
+          "Checked $env:PLATFORM desktop and local packages from $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
           $env:INSPECTED >> $env:GITHUB_STEP_SUMMARY
+          $env:LOCAL_INSPECTED >> $env:GITHUB_STEP_SUMMARY
