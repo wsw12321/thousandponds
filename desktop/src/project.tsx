@@ -282,6 +282,8 @@ function ReviewChain({ item }: { item: ProjectApproval | ReviewHistory }) {
   )
 }
 
+const questionLabel = (action: string) => action === 'Codex 询问' ? 'Codex 询问' : '技术询问'
+
 export function ReviewRecords({ taskId, summary = false }: { taskId: ID; summary?: boolean }) {
   const { snapshot, who } = useApp()
   const items = snapshot.reviewHistory?.filter((item) => item.taskId === taskId)
@@ -290,7 +292,7 @@ export function ReviewRecords({ taskId, summary = false }: { taskId: ID; summary
     <section className="review-records">
       <h3>近期审阅</h3>
       {items.map((item) => summary ? (
-        <p key={item.id}>{reviewId(item.id)} · {item.kind === 'question' ? '技术询问' : '项目授权'} · {visible(item.outcome)}</p>
+        <p key={item.id}>{reviewId(item.id)} · {item.kind === 'question' ? questionLabel(item.action) : '项目授权'} · {visible(item.outcome)}</p>
       ) : (
         <details key={item.id} className="box">
           <summary>{visible(item.action)} · {visible(item.outcome)}</summary>
@@ -320,7 +322,6 @@ function currentReview(approval: ProjectApproval, task: Task, tasks: Task[]) {
 }
 
 const acceptsQuestions = (task: Task) => !task.autonomous || (!!task.codexMode && task.codexMode !== 'legacy')
-const answerLabel = (action: string) => action === 'Codex 询问' ? '答复 Codex 询问' : '答复技术询问'
 
 export function TaskQuestion({ task }: { task: Task }) {
   const { snapshot, show } = useApp()
@@ -330,7 +331,7 @@ export function TaskQuestion({ task }: { task: Task }) {
   if (!approval) return null
   return (
     <button className="text" aria-haspopup="dialog" onClick={() => show({ name: 'review', approval })}>
-      等待{answerLabel(approval.action)} · 查看问题
+      等待答复{questionLabel(approval.action)} · 查看问题
     </button>
   )
 }
@@ -340,6 +341,7 @@ export function ReviewProject({ approval }: { approval: ProjectApproval }) {
   const [answer, setAnswer] = useState('')
   const { id, taskId, path, action, detail, before, after, expiresAt, treeId, sessionId } = approval
   const question = approval.kind === 'question'
+  const nativeQuestion = question && action === 'Codex 询问'
   const task = snapshot.tasks.find((t) => t.id === taskId)
   const request = snapshot.projectApprovals?.find((a) => a.id === id)
   const process = snapshot.codexProcesses.find((p) => p.taskId === taskId && p.endedAt === null)
@@ -352,14 +354,14 @@ export function ReviewProject({ approval }: { approval: ProjectApproval }) {
   function review(approved: boolean) {
     if (question) {
       void write({ op: 'answer_question', id, answer: approved ? answer.trim() : '' },
-        approved ? '已答复本次技术询问' : '已拒绝回答')
+        approved ? `已答复本次${questionLabel(action)}` : '已拒绝回答')
     } else {
       void write({ op: 'review_project', id, approved }, approved ? '已批准本次操作' : '已拒绝本次操作')
     }
   }
   return (
     <>
-      <h2 id="project-title">{question ? answerLabel(action) : '审批项目操作'}</h2>
+      <h2 id="project-title">{question ? `答复${questionLabel(action)}` : '审批项目操作'}</h2>
       <dl>
         <dt>汇总源泉</dt>
         <dd>{visible(who(task.rootId))}</dd>
@@ -389,12 +391,19 @@ export function ReviewProject({ approval }: { approval: ProjectApproval }) {
       {grant ? <Scope grant={grant} /> : !question && <small>当前无有效预授权，批准只对本次操作生效。</small>}
       {question ? (
         <>
+          {nativeQuestion && (
+            <p className="caution" id="codex-answer-note">
+              请先核对问题和选项。Codex 可能将你的答复视为对相关操作的授权。答复不会扩大千潭阁的操作权限。
+            </p>
+          )}
           <label>
             我的答复
             <textarea rows={3} maxLength={2000} value={answer} onChange={(e) => setAnswer(e.target.value)}
-              disabled={busy} placeholder="只提供技术指导，不填写凭据或私人信息" />
+              aria-describedby={nativeQuestion ? 'codex-answer-note' : undefined}
+              disabled={busy} placeholder={nativeQuestion ? '请本人答复，不填写凭据或私人信息' : '只提供技术指导，不填写凭据或私人信息'} />
           </label>
-          <p>答复将发给当前模型{service && <bdi> {visible(service.model)}（{visible(service.url)}）</bdi>}，不会授予任何操作权限。</p>
+          <p>答复将发给当前模型{service && <bdi> {visible(service.model)}（{visible(service.url)}）</bdi>}
+            {nativeQuestion ? '。' : '，仅作技术指导，不会授予任何操作权限。'}</p>
         </>
       ) : (
         <p>请核对代码变更和命令。构建与测试可能执行项目中的脚本，仅批准你信任的操作。</p>

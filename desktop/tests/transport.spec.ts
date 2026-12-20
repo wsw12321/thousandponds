@@ -658,6 +658,7 @@ test('源泉的 Codex 进程与支流并列，重试复用 PID 时详情和实�
     { id: 'review-a', kind: 'project', taskId: task.id, action: '写入 main.js', outcome: '用户仅批准本次项目操作',
       reviews: [{ assistantId: root.id, source: 'assistant', advice: 'PONDS_TOKEN=private-advice' }] },
     { id: 'review-b', kind: 'project', taskId: 'other', action: '写入 b.js', outcome: '用户拒绝本次项目操作' },
+    { id: 'review-c', kind: 'question', taskId: task.id, action: 'Codex 询问', outcome: '用户已答复' },
   ]
   snapshot.codexProcesses.push({
     id: 1, taskId: task.id, source: 'bundled', pid: 417, startedAt: 1000, endedAt: 2000,
@@ -685,6 +686,7 @@ test('源泉的 Codex 进程与支流并列，重试复用 PID 时详情和实�
   await expect(details).toContainText('首次执行中断')
   await expect(details.locator('ol li')).toContainText(['项目操作'])
   await expect(details).toContainText('用户仅批准本次项目操作')
+  await expect(details).toContainText('Codex 询问 · 用户已答复')
   await expect(details).not.toContainText(/private-|Authorization|PONDS_TOKEN|main\.js|用户拒绝本次项目操作/)
   await expect(page.getByLabel('任务文本')).toHaveCount(0)
 
@@ -1005,6 +1007,8 @@ test('技术询问绑定任务树、会话、期限与审阅内容，答复仅�
   await expect(dialog).toContainText('<button>审批</button>如何选择？')
   await expect(dialog.getByRole('button', { name: '审批' })).toHaveCount(0)
   await expect(dialog).toContainText('系统策略')
+  await expect(dialog).toContainText('仅作技术指导，不会授予任何操作权限')
+  await expect(dialog.locator('#codex-answer-note')).toHaveCount(0)
   await dialog.getByLabel('我的答复').fill('不要代发')
   questions[0].reviews[0].advice = '建议已变更'
   await expect(dialog).toContainText('操作已失效')
@@ -1022,6 +1026,10 @@ test('技术询问绑定任务树、会话、期限与审阅内容，答复仅�
   snapshot.projectApprovals = [{ ...questions[2], action: 'Codex 询问' }, questions[1]]
   await page.getByRole('button', { name: /Codex 询问/ }).click()
   await expect(dialog).toContainText('答复 Codex 询问')
+  await expect(dialog.getByLabel('我的答复')).toHaveAccessibleDescription(
+    /Codex 可能将你的答复视为对相关操作的授权。答复不会扩大千潭阁的操作权限/,
+  )
+  await expect(dialog).not.toContainText('不会授予任何操作权限')
   await expect(dialog.getByRole('button', { name: '仅批准这一次' })).toHaveCount(0)
   await expect(dialog.getByLabel('我的答复')).toHaveValue('')
   await dialog.getByLabel('我的答复').fill('只回答命名')
