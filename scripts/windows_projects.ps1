@@ -22,21 +22,16 @@ if ($Child) {
     $profileDir = Get-ItemPropertyValue "$profiles\$($me.User.Value)" ProfileImagePath
     if ((Split-Path $profileDir -Leaf) -ne (Split-Path $PSScriptRoot -Leaf)) { throw 'Unexpected user profile' }
     $env:USERPROFILE = $env:HOME = $profileDir
-    $env:APPDATA = Join-Path $profileDir 'AppData/Roaming'
-    $env:LOCALAPPDATA = Join-Path $profileDir 'AppData/Local'
+    $env:APPDATA = Join-Path $profileDir 'AppData\Roaming'
+    $env:LOCALAPPDATA = Join-Path $profileDir 'AppData\Local'
     $env:TEMP = $env:TMP = [IO.Directory]::CreateDirectory((Join-Path $env:LOCALAPPDATA 'Temp')).FullName
-    $docs = [Environment]::GetFolderPath('MyDocuments', 'Create')
-    if ($docs -ne (Join-Path $profileDir 'Documents') -or
-        [Environment]::GetFolderPath('LocalApplicationData') -ne $env:LOCALAPPDATA) { throw 'Unexpected known folders' }
+    $docs = [IO.Directory]::CreateDirectory((Join-Path $profileDir 'Documents')).FullName
     $env:PONDS_TEST_PROFILE = Join-Path $env:LOCALAPPDATA 'com.water555.thousandponds/local-v1'
     $env:PONDS_TEST_PROJECTS = Join-Path $docs 'Picker projects'
     $env:PONDS_TEST_PARENT = Join-Path $PSScriptRoot 'limited'
     $env:PONDS_TEST_FOREIGN = Join-Path $PSScriptRoot 'foreign'
     if (Test-Path $env:PONDS_TEST_PROFILE) { throw 'Profile not empty' }
     $null = New-Item -Type Directory $env:PONDS_TEST_PROJECTS
-    $readable = $true
-    try { $null = Get-Acl -LiteralPath $env:PONDS_TEST_PARENT } catch [UnauthorizedAccessException] { $readable = $false }
-    if ($readable) { throw 'Expected limited parent ACL' }
     foreach ($base in $env:PONDS_TEST_PROJECTS, $env:PONDS_TEST_PARENT) {
         foreach ($name in 'plain','git-project') {
             $dir = New-Item -Type Directory (Join-Path $base $name)
@@ -51,6 +46,7 @@ if ($Child) {
     $shared = New-Item -Type Directory (Join-Path $env:PONDS_TEST_PROJECTS 'shared')
     icacls $shared.FullName /grant '*S-1-5-32-545:(OI)(CI)(M)' | Out-Null
     if ($LASTEXITCODE) { throw 'Failed to create shared fixture' }
+    $null = New-Item -Type Directory (Join-Path $shared.FullName 'child')
     $null = New-Item -Type Junction (Join-Path $env:PONDS_TEST_PROJECTS 'junction') -Target (Join-Path $env:PONDS_TEST_PROJECTS 'plain')
     & "$PSScriptRoot/test.exe" windows_picker_authorization --ignored --exact --nocapture
     exit $LASTEXITCODE

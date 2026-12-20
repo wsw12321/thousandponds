@@ -18,15 +18,32 @@ impl Autostart for NoLogin {
 #[ignore = "requires a disposable standard-user profile"]
 fn windows_picker_authorization() {
     let folder = |key| PathBuf::from(env::var_os(key).unwrap());
+    use std::{fs::File, io::ErrorKind, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        READ_CONTROL,
+    };
     let projects = folder("PONDS_TEST_PROJECTS");
+    let limited = folder("PONDS_TEST_PARENT");
+    let open = |access| {
+        File::options()
+            .access_mode(access)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&limited)
+    };
+    open(FILE_READ_ATTRIBUTES).unwrap();
+    assert_eq!(
+        open(FILE_READ_ATTRIBUTES | READ_CONTROL)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::PermissionDenied
+    );
+    println!("PASS ancestor allows attributes, denies READ_CONTROL");
     let app = Desktop::open(&folder("PONDS_TEST_PROFILE"), NoLogin, &projects).unwrap();
     let mut failures = 0;
     for (label, parent) in [
         ("Documents", projects.clone()),
-        (
-            "traversable ancestor without READ_CONTROL",
-            folder("PONDS_TEST_PARENT"),
-        ),
+        ("traversable ancestor without READ_CONTROL", limited),
     ] {
         let plain = parent.join("plain");
         let git = parent.join("git-project");
