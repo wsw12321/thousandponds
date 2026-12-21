@@ -75,9 +75,17 @@ impl Choice {
         Ok(())
     }
 
-    fn trusted(&self, trust: &[TrustedProject]) -> bool {
+    fn trusted(&self, trust: &[TrustedProject], confirmed_now: &[PathBuf]) -> bool {
         trust.iter().any(|record| {
             let root = Path::new(&record.path);
+            // Some providers report neither a file number nor a birth time.
+            // A volume alone cannot identify a saved directory. Honor the
+            // current confirmation only, never reuse it for a later choice.
+            if record.identity.ends_with(":0:0") {
+                return self.target == root
+                    && self.identity == record.identity
+                    && confirmed_now.contains(&self.target);
+            }
             // Check components before any I/O. Don't touch unrelated (possibly
             // disconnected) shares, or follow a saved path to a new target.
             if self.target == root {
@@ -105,12 +113,12 @@ pub(super) struct Selection {
 }
 
 impl Selection {
-    fn missing(&self, db: &Store) -> Result<Vec<PathBuf>, String> {
+    fn missing(&self, db: &Store, confirmed_now: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         let trust = records(db)?;
         let mut missing = Vec::new();
         for choice in &self.choices {
             choice.check()?;
-            if !choice.trusted(&trust) {
+            if !choice.trusted(&trust, confirmed_now) {
                 missing.push(choice.target.clone());
             }
         }
@@ -118,7 +126,7 @@ impl Selection {
     }
 
     pub(super) fn bind(&self, db: &Store) -> Result<Roots, String> {
-        if !self.missing(db)?.is_empty() {
+        if !self.missing(db, &self.pending)?.is_empty() {
             return Err(UNTRUSTED.into());
         }
         // Pin execution handles only now, never while deciding whether the
@@ -172,7 +180,7 @@ impl PreparedProjects {
             choices: self.0,
             pending: Vec::new(),
         };
-        selection.pending = selection.missing(db)?;
+        selection.pending = selection.missing(db, &[])?;
         let paths: Vec<_> = selection.choices.iter().map(|c| &c.target).collect();
         let view = json!({"id":selection.id, "path":paths[0], "paths":paths, "pendingTrust":selection.pending});
         // Keep the existing draft usable if the owner cancels an append.
@@ -221,7 +229,7 @@ impl Projects {
             .filter(|s| s.id == id)
             .ok_or(EXPIRED)?;
         if confirm {
-            if pending.missing(db)? != pending.pending {
+            if pending.missing(db, &[])? != pending.pending {
                 return Err(CHANGED.into());
             }
             let entries: Vec<_> = pending
@@ -252,13 +260,13 @@ impl Projects {
         confirm: impl FnOnce(&Path) -> bool,
     ) -> Result<(PathBuf, String), String> {
         let choice = Choice::new(path)?;
-        let needs_confirmation = !choice.trusted(&records(db)?);
+        let needs_confirmation = !choice.trusted(&records(db)?, &[]);
         if needs_confirmation && !confirm(&choice.target) {
             return Err("已取消信任，未打开终端。".into());
         }
         let _registry = self.registry.lock().map_err(|_| EXPIRED)?;
         choice.check()?;
-        if !choice.trusted(&records(db)?) {
+        if !choice.trusted(&records(db)?, &[]) {
             if !needs_confirmation {
                 return Err(UNTRUSTED.into());
             }
@@ -267,4 +275,26 @@ impl Projects {
         }
         Ok((choice.target, choice.identity))
     }
+}
+
+#[test]
+fn a_volume_number_alone_cannot_transfer_trust() {
+    let root = std::env::current_dir().unwrap();
+    let choice = Choice {
+        original: root.clone(),
+        target: root.clone(),
+        identity: identity((1, 0, 0)),
+    };
+    let records = [TrustedProject {
+        path: root.to_str().unwrap().to_owned(),
+        id: "id".to_owned(),
+        identity: choice.identity.clone(),
+    }];
+    assert!(choice.trusted(&records, std::slice::from_ref(&root)));
+    assert!(!choice.trusted(&records, &[]));
+    let child = Choice {
+        target: root.join("child"),
+        ..choice
+    };
+    assert!(!child.trusted(&records, &[root]));
 }
