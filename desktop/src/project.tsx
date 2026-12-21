@@ -7,12 +7,67 @@ import { Select } from './select'
 import { useApp, type Modal } from './state'
 
 // Make invisible direction overrides in filenames and source visible before approval.
+const escapeChar = (ch: string) => '\\u' + ch.codePointAt(0)!.toString(16).padStart(4, '0')
 const visible = (text: string) => text.replace(
   /[\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/gu,
-  (ch) => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'),
+  escapeChar,
 )
+// A newline in a folder name must never look like another selected root.
+const visiblePath = (path: string) => path.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, escapeChar)
 export const projectPaths = ({ paths }: Project) => paths.map((path, i) =>
-  (paths.length > 1 ? `@${i + 1}  ` : '') + visible(path)).join('\n')
+  (paths.length > 1 ? `@${i + 1}  ` : '') + visiblePath(path)).join('\n')
+
+export function ProjectTrust({ modal }: { modal: Extract<Modal, { name: 'trust' }> }) {
+  const { busy, error, show, write } = useApp()
+  const { project, select } = modal
+  return (
+    <>
+      <h2 id="project-title">信任项目目录？</h2>
+      <p>请核对实际路径。如果其他人也能修改这些目录，请确认你信任他们提供的内容。</p>
+      <ul className="box trust-paths" aria-label="待信任的实际目录">
+        {project.pendingTrust.map((path) => <li key={path}><bdi dir="ltr">{visiblePath(path)}</bdi></li>)}
+      </ul>
+      <p>千潭阁会把以上目录保存在本机当前用户的配置中，并自动信任所有子目录。你可以在「全局设置」中撤销信任。</p>
+      <p>发送任务仍需单独授权。信任目录不会改变 Codex 沙箱、审批模式或系统权限。</p>
+      <footer>
+        <button className="outline" onClick={() => show(null)}>取消</button>
+        <button
+          className="primary" disabled={busy || !!error}
+          onClick={(event) => {
+            if (!event.isTrusted) return
+            void write({ op: 'confirm_project_trust', projectId: project.id }, '已信任项目目录',
+              () => select({ ...project, pendingTrust: [] }))
+          }}
+        >信任目录</button>
+      </footer>
+    </>
+  )
+}
+
+export function TrustedProjects() {
+  const { snapshot, busy, write } = useApp()
+  return (
+    <section className="trusted-projects" aria-labelledby="trusted-projects-title">
+      <h3 id="trusted-projects-title">已信任的项目目录</h3>
+      {snapshot.trustedProjects?.length ? (
+        <>
+          <small>子目录自动继承信任。撤销后，其他已信任的上级目录仍然有效。已提交的任务不受影响。</small>
+          <ul className="trust-paths">
+            {snapshot.trustedProjects.map(({ id, path }) => (
+              <li key={id} className="row">
+                <bdi className="grow" dir="ltr" id={'trust-' + id}>{visiblePath(path)}</bdi>
+                <button
+                  aria-describedby={'trust-' + id} className="text red" disabled={busy}
+                  onClick={() => void write({ op: 'revoke_project_trust', id }, '已撤销目录信任')}
+                >撤销信任</button>
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : <small>尚未信任任何项目目录。</small>}
+    </section>
+  )
+}
 
 // SQLite review events identify their host-generated request by its UUID prefix.
 const reviewId = (id: ID) => '#' + id.slice(0, 8)
@@ -70,7 +125,7 @@ export function ProjectGrant({ modal }: { modal: Extract<Modal, { name: 'project
       <h2 id="project-title">授权本次项目任务</h2>
       <dl>
         <dt>项目目录 · {project.paths.length}</dt>
-        <dd><bdi>{projectPaths(project)}</bdi></dd>
+        <dd><bdi dir="ltr">{projectPaths(project)}</bdi></dd>
         <dt>执行助手</dt>
         <dd>{visible(who(assistant.id))} · {command.recursive ? '递归委派' : '普通任务'}</dd>
         <dt>当前来源</dt>
@@ -205,7 +260,7 @@ export function GrantDetails({ treeId }: { treeId: ID }) {
       <h2 id="project-title">本次项目预授权</h2>
       <dl>
         <dt>所属源泉</dt><dd>{visible(who(task.rootId))}</dd>
-        <dt>项目目录</dt><dd><bdi>{visible(grant.path)}</bdi></dd>
+        <dt>项目目录</dt><dd><bdi dir="ltr">{visiblePath(grant.path)}</bdi></dd>
         <dt>任务</dt><dd className="project-prompt" tabIndex={0}>#{shortId(treeId)} · {visible(task.prompt)}</dd>
       </dl>
       <Scope grant={grant} />
@@ -373,7 +428,7 @@ export function ReviewProject({ approval }: { approval: ProjectApproval }) {
       <dl>
         <dt>汇总源泉</dt>
         <dd>{visible(who(task.rootId))}</dd>
-        {path && <><dt>项目目录</dt><dd><bdi>{visible(path)}</bdi></dd></>}
+        {path && <><dt>项目目录</dt><dd><bdi dir="ltr">{visiblePath(path)}</bdi></dd></>}
         <dt>申请助手</dt>
         <dd>{visible(who(task.assistantId))}{process && ' · ' + agentEngine(process.source)}</dd>
         <dt>任务</dt>

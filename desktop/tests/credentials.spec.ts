@@ -12,7 +12,7 @@ const install = { op: 'install_linux_credentials' } as const
 // Simulate native results only. These tests must never prompt for authorization or install packages.
 async function settings(page: Page, reply: (request: CredentialRequest) => Promise<Reply>, linux = true) {
   const snapshot: Snapshot = {
-    codexSource: 'bundled', codexProcesses: [],
+    codexSource: 'bundled', codexProcesses: [], trustedProjects: [],
     providers: [], assistants: [], services: [], tasks: [], sessions: [], memories: [], events: [],
     workerRunning: true, autostart: false, keychainSupported: !linux, cliTextSupported: false,
     linuxCredentials: linux,
