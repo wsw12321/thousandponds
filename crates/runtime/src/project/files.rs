@@ -1,5 +1,5 @@
 //! The model supplies relative names, never a working directory. Reopen and
-//! compare the complete directory chain and optional Git marker on each use.
+//! compare the complete directory chain on each use.
 use aws_lc_rs::digest::{Context, SHA256};
 use std::{
     fs::{self, File},
@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const SCOPE: &str = "请选择本人拥有的本机项目目录，不支持链接、系统目录、敏感目录或已失效的项目。";
+const SCOPE: &str = "项目目录已变更或无法访问，请重新选择。";
 const DENIED: &str = "项目路径或文件不受支持，请检查目录、权限、链接及敏感文件。";
 const TEXT: &str = "仅支持不含凭据的 UTF-8 源文件，每个文件最多 64 KiB。";
 const CHANGED: &str = "审批期间文件已变更，未写入。";
@@ -36,6 +36,15 @@ fn allowed(name: &str) -> bool {
         return false;
     }
     let name = name.to_ascii_lowercase();
+    // An owner can select a whole drive or home directory. Don't let
+    // model-supplied relative names traverse the application's profile.
+    if name == "com.water555.thousandponds" {
+        return false;
+    }
+    #[cfg(unix)]
+    if name.starts_with(crate::interactive::PROFILE_PREFIX) {
+        return false;
+    }
     let stem = name.split('.').next().unwrap().trim_end();
     ![
         "con",
@@ -60,8 +69,6 @@ fn allowed(name: &str) -> bool {
         && !sensitive_component(&name)
 }
 
-// A sensitive ancestor is still private when the picker starts inside it.
-// Do not rely solely on checks relative to the model's chosen root.
 fn sensitive_component(name: &str) -> bool {
     let name = name.trim_start_matches('.').to_ascii_lowercase();
     let stem = name.split('.').next().unwrap().trim_end();
@@ -200,10 +207,15 @@ pub(super) fn text_ok(text: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-type Identity = (u64, u64);
-#[cfg(windows)]
-type Identity = (u64, u64, u64);
+// Device or volume, file number, and creation time where available.
+// Unlike modification time, creation time survives changes to directory contents.
+pub(super) type Identity = (u64, u64, u64);
+
+/// Selection checks only the resolved directory. Pinning the execution
+/// handles and checking access to individual files happen separately.
+pub(super) fn directory_identity(path: &Path) -> Result<Identity> {
+    os::directory_identity(path).map_err(|e| format!("无法访问项目目录：{e}"))
+}
 
 struct Node {
     file: File,
@@ -346,8 +358,6 @@ impl Before {
 pub(super) struct Root {
     // Keeping the handles alive also prevents file-id reuse after removal.
     ancestors: Vec<Node>,
-    git: Option<Held>,
-    _locked_git: Option<Node>,
 }
 
 impl Root {
@@ -356,65 +366,25 @@ impl Root {
     }
 
     fn acquire(path: &Path, locked: bool) -> Result<Self> {
-        let path = os::project(path)?;
-        let home = std::env::home_dir().ok_or(SCOPE)?;
-        #[cfg(unix)]
-        os::check_private_paths(&path, &home)?;
-
-        if path.parent().is_none()
-            || path.ancestors().count() > 64
-            || !path.to_str().is_some_and(printable)
-            || home.starts_with(&path)
-            || path.iter().any(|c| {
-                [
-                    "com.water555.thousandponds",
-                    ".git",
-                    ".github",
-                    ".vscode",
-                    ".idea",
-                    ".cargo",
-                    ".codex",
-                    ".ssh",
-                    ".aws",
-                    ".azure",
-                    ".kube",
-                    ".gnupg",
-                    ".config",
-                    ".docker",
-                    ".npm",
-                    ".pki",
-                    ".password-store",
-                    ".secrets",
-                    ".env",
-                ]
-                .iter()
-                .any(|name| c.eq_ignore_ascii_case(name))
-                    || c.to_str().is_some_and(sensitive_component)
-            })
-        {
+        // The picker resolves links before confirmation. Never follow a new
+        // link in that resolved path when reopening the grant.
+        if !path.is_absolute() {
             return Err(SCOPE.into());
         }
         let mut ancestors = Vec::new();
         for parent in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
-            let node = os::open(ancestors.last(), parent, true, locked).map_err(|_| SCOPE)?;
+            let node = os::open(ancestors.last(), parent, true, locked)
+                .map_err(|e| format!("无法为任务打开项目目录：{e}"))?;
             if !node.directory {
                 return Err(SCOPE.into());
             }
             ancestors.push(node);
         }
-        let root = ancestors.last().ok_or(SCOPE)?;
-        // Only a confirmed absence is a non-Git root. Never reinterpret an
-        // inaccessible marker, symlink or junction as an ordinary directory.
-        let git = match os::open(Some(root), &path.join(".git"), true, locked) {
-            Ok(git) if git.directory && git.id.0 == root.id.0 => Some(git),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            _ => return Err(SCOPE.into()),
-        };
-        Ok(Self {
-            ancestors,
-            git: git.as_ref().map(Node::hold).transpose()?,
-            _locked_git: git.filter(|_| locked),
-        })
+        Ok(Self { ancestors })
+    }
+
+    pub(super) fn identity(&self) -> Identity {
+        self.ancestors.last().unwrap().id
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -425,7 +395,7 @@ impl Root {
     // case-insensitive spellings cannot defeat duplicate/ancestor checks.
     pub(super) fn overlaps(&self, other: &Self) -> bool {
         let contains = |a: &Self, b: &Self| {
-            let id = a.ancestors.last().unwrap().id;
+            let id = a.identity();
             b.ancestors.iter().any(|node| node.id == id)
         };
         contains(self, other) || contains(other, self)
@@ -444,12 +414,11 @@ impl Root {
 
     fn pin(&self) -> Result<Self> {
         let fresh = Self::acquire(self.path(), true)?;
-        if self.git.as_ref().map(|n| n.id) != fresh.git.as_ref().map(|n| n.id)
-            || !self
-                .ancestors
-                .iter()
-                .map(|n| n.id)
-                .eq(fresh.ancestors.iter().map(|n| n.id))
+        if !self
+            .ancestors
+            .iter()
+            .map(|n| n.id)
+            .eq(fresh.ancestors.iter().map(|n| n.id))
         {
             return Err(SCOPE.into());
         }
@@ -701,55 +670,32 @@ mod os {
         },
     };
 
-    // Project roots are already canonical. HOME may itself be a symlink,
-    // and /tmp normally resolves to /private/tmp on macOS. Never expose
-    // another live agent's private configuration as a non-Git project.
-    pub(super) fn check_private_paths(path: &Path, home: &Path) -> Result<()> {
-        if home.canonicalize().map_err(|_| SCOPE)?.starts_with(path) {
-            return Err(SCOPE.into());
-        }
-        let temp = Path::new("/tmp").canonicalize().map_err(|_| SCOPE)?;
-        if let Ok(relative) = path.strip_prefix(temp)
-            && relative.iter().next().is_none_or(|name| {
-                name.as_encoded_bytes()
-                    .starts_with(crate::interactive::PROFILE_PREFIX.as_bytes())
-            })
-        {
-            return Err(SCOPE.into());
-        }
-        Ok(())
+    fn identity(metadata: &fs::Metadata) -> Identity {
+        let birth = metadata
+            .created()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|time| u64::try_from(time.as_nanos()).ok())
+            .unwrap_or(0);
+        (metadata.dev(), metadata.ino(), birth)
     }
 
-    pub(super) fn project(path: &Path) -> Result<PathBuf> {
-        if !path.is_absolute()
-            || !path.to_str().is_some_and(printable)
-            || [
-                "/bin",
-                "/sbin",
-                "/boot",
-                "/etc",
-                "/usr",
-                "/sys",
-                "/dev",
-                "/proc",
-                "/private/etc",
-                "/System",
-                "/Library",
-                "/Applications",
-            ]
-            .iter()
-            .any(|p| path.starts_with(p))
-            || path.canonicalize().map_err(|_| SCOPE)?.as_os_str() != path.as_os_str()
-        {
-            return Err(SCOPE.into());
+    pub(super) fn directory_identity(path: &Path) -> io::Result<Identity> {
+        let meta = fs::metadata(path)?;
+        if !meta.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
         }
-        let meta = path.symlink_metadata().map_err(|_| SCOPE)?;
-        // SAFETY: geteuid has no arguments or caller obligations.
-        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o002 != 0 {
-            return Err(SCOPE.into());
-        }
-        Ok(path.to_owned())
+        Ok(identity(&meta))
     }
+
+    // Traversing an ancestor need not grant permission to list its contents.
+    // names() separately requests read access when a listing is needed.
+    #[cfg(target_os = "linux")]
+    const DIRECTORY: libc::c_int = libc::O_DIRECTORY | libc::O_PATH;
+    #[cfg(target_os = "macos")]
+    const DIRECTORY: libc::c_int = libc::O_SEARCH;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    const DIRECTORY: libc::c_int = libc::O_DIRECTORY | libc::O_RDONLY;
 
     pub(super) fn open(
         parent: Option<&Node>,
@@ -785,12 +731,12 @@ mod os {
                     return Err(io::ErrorKind::PermissionDenied.into());
                 }
             }
-            let flags = libc::O_RDONLY
-                | libc::O_CLOEXEC
-                | libc::O_NOFOLLOW
-                | libc::O_NONBLOCK
-                | libc::O_NOCTTY
-                | if dir { libc::O_DIRECTORY } else { 0 };
+            let access = if dir {
+                DIRECTORY
+            } else {
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY
+            };
+            let flags = access | libc::O_CLOEXEC | libc::O_NOFOLLOW;
             // SAFETY: a single NUL-terminated component relative to a live
             // directory handle. A non-negative fd is transferred to File once.
             unsafe {
@@ -801,7 +747,11 @@ mod os {
                 File::from_raw_fd(fd)
             }
         } else {
-            File::open("/")?
+            use std::os::unix::fs::OpenOptionsExt;
+            File::options()
+                .read(true)
+                .custom_flags(DIRECTORY)
+                .open("/")?
         };
         let meta = file.metadata()?;
         if !meta.is_dir() && (!meta.is_file() || meta.nlink() != 1) {
@@ -810,7 +760,7 @@ mod os {
         Ok(Node {
             path: path.to_owned(),
             file,
-            id: (meta.dev(), meta.ino()),
+            id: identity(&meta),
             directory: meta.is_dir(),
         })
     }
@@ -993,34 +943,35 @@ mod os {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::*;
 
-    pub(super) fn project(path: &Path) -> Result<PathBuf> {
-        use std::os::windows::fs::MetadataExt;
-        let (path, id) = crate::windows_storage::directory(path)?;
-        let attrs = path
-            .symlink_metadata()
-            .map_err(|_| SCOPE)?
-            .file_attributes();
-        if attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0 {
-            return Err(SCOPE.into());
+    fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: valid borrowed handle and a live, writable output buffer.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
         }
-        crate::windows_storage::check_project_scope(&path, id)?;
-        let canonical = path.canonicalize().map_err(|_| SCOPE)?;
-        let (path, canonical_id) = crate::windows_storage::directory(&canonical)?;
-        if id != canonical_id
-            || path.iter().nth(2).is_some_and(|part| {
-                [
-                    "Windows",
-                    "Program Files",
-                    "Program Files (x86)",
-                    "ProgramData",
-                ]
-                .iter()
-                .any(|p| part.eq_ignore_ascii_case(p))
-            })
-        {
-            return Err(SCOPE.into());
+        Ok(info)
+    }
+
+    fn identity(info: &BY_HANDLE_FILE_INFORMATION) -> Identity {
+        (
+            u64::from(info.dwVolumeSerialNumber),
+            u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+            u64::from(info.ftCreationTime.dwHighDateTime) << 32
+                | u64::from(info.ftCreationTime.dwLowDateTime),
+        )
+    }
+
+    pub(super) fn directory_identity(path: &Path) -> io::Result<Identity> {
+        // Follow the selected link or junction without requesting READ_CONTROL.
+        let file = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        let info = information(&file)?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(io::ErrorKind::NotADirectory.into());
         }
-        Ok(path)
+        Ok(identity(&info))
     }
 
     pub(super) type Security = String;
@@ -1061,14 +1012,10 @@ mod os {
             .share_mode(share)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: valid borrowed handle and a live, writable output buffer.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let info = information(&file)?;
         let directory = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-        let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
-        if index == 0
+        let id = identity(&info);
+        if id.1 == 0
             || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
             || !dir && info.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0
             || !directory && info.nNumberOfLinks != 1
@@ -1078,12 +1025,7 @@ mod os {
         Ok(Node {
             file,
             path: path.to_owned(),
-            id: (
-                u64::from(info.dwVolumeSerialNumber),
-                index,
-                u64::from(info.ftCreationTime.dwHighDateTime) << 32
-                    | u64::from(info.ftCreationTime.dwLowDateTime),
-            ),
+            id,
             directory,
         })
     }
@@ -1157,19 +1099,36 @@ mod tests {
         (temp, path, root)
     }
 
-    #[cfg(unix)]
     #[test]
-    fn a_home_alias_still_protects_the_actual_home_and_its_parents() {
+    fn selection_and_grant_identify_the_same_directory() {
+        let (_temp, path, root) = project();
+        let identity = directory_identity(&path).unwrap();
+        assert_eq!(identity, root.identity());
+        assert!(directory_identity(&path.join("missing")).is_err());
+        assert!(directory_identity(&path.join("src/main.js")).is_err());
+        fs::write(path.join("new.js"), "hello").unwrap();
+        assert_eq!(identity, directory_identity(&path).unwrap());
+        root.check().unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn shared_project_below_search_only_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
         let temp = tempfile::tempdir().unwrap();
-        let base = temp.path().canonicalize().unwrap();
-        let home = base.join("actual");
-        let alias = base.join("alias");
-        let project = home.join("project");
-        fs::create_dir_all(&project).unwrap();
-        std::os::unix::fs::symlink(&home, &alias).unwrap();
-        assert!(os::check_private_paths(&home, &alias).is_err());
-        assert!(os::check_private_paths(&base, &alias).is_err());
-        os::check_private_paths(&project, &alias).unwrap();
+        let parent = temp.path().canonicalize().unwrap().join("ancestor");
+        let path = parent.join("public");
+        fs::create_dir_all(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o777)).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o100)).unwrap();
+        let root = Root::open(&path).unwrap();
+        assert_eq!(directory_identity(&path).unwrap(), root.identity());
+        root.write("test.js", "test()", &root.previous("test.js").unwrap())
+            .unwrap();
+        assert_eq!(root.read("test.js").unwrap(), "test()");
+        assert_eq!(root.list(".").unwrap(), "test.js");
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
@@ -1278,7 +1237,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_hidden_or_system_root_invalidates_selection_and_pending_writes() {
+    fn hidden_or_system_attributes_do_not_change_the_project_identity() {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_SYSTEM, SetFileAttributesW,
@@ -1293,8 +1252,9 @@ mod tests {
         let before = root.previous(file).unwrap();
         for attribute in [FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM] {
             set(attribute);
-            assert!(Root::open(&path).is_err());
-            assert!(root.write(file, "stale", &before).is_err());
+            assert_eq!(Root::open(&path).unwrap().identity(), root.identity());
+            assert_eq!(directory_identity(&path).unwrap(), root.identity());
+            root.check().unwrap();
         }
         set(FILE_ATTRIBUTE_NORMAL);
         assert_eq!(root.read(file).unwrap(), before.text().unwrap());
@@ -1412,18 +1372,40 @@ mod tests {
     }
 
     #[test]
-    fn pin_both_project_and_git_marker_while_allowing_renames_between_calls() {
+    fn pin_project_identity_independently_of_git_structure() {
         let (temp, path, root) = project();
         fs::rename(path.join(".git"), path.join("old-git")).unwrap();
-        fs::create_dir(path.join(".git")).unwrap();
-        assert!(root.check().is_err());
-        let root = Root::open(&path).unwrap();
+        fs::write(path.join(".git"), "gitdir: ../worktree").unwrap();
+        root.check().unwrap();
+        assert!(root.read(".git").is_err());
+        assert!(!root.list(".").unwrap().contains(".git"));
         let new = root.previous("new.js").unwrap();
         fs::rename(&path, temp.path().join("old")).unwrap();
         fs::create_dir_all(path.join(".git")).unwrap();
         assert!(root.check().is_err());
         assert!(root.write("new.js", "x", &new).is_err());
         assert!(!path.join("new.js").exists());
+    }
+
+    #[test]
+    fn selecting_a_parent_does_not_expose_runtime_profiles_to_project_tools() {
+        let (_temp, path, root) = project();
+        for name in [
+            "com.water555.thousandponds",
+            #[cfg(unix)]
+            "thousandponds-tui-example",
+        ] {
+            let profile = path.join(name);
+            fs::create_dir(&profile).unwrap();
+            let file = format!("{name}/config.json");
+            fs::write(path.join(&file), "{}").unwrap();
+            assert!(!root.list(".").unwrap().contains(name));
+            assert!(root.previous(&file).is_err());
+            assert!(root.read(&file).is_err());
+            let dest = tempfile::tempdir().unwrap();
+            root.snapshot(dest.path()).unwrap();
+            assert!(!dest.path().join(name).exists());
+        }
     }
 
     #[test]
@@ -1475,11 +1457,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn reject_directory_and_leaf_symlinks_at_any_depth() {
+    fn selection_resolves_links_but_task_file_operations_never_follow_them() {
         use std::os::unix::fs::symlink;
         let (temp, path, root) = project();
         let alias = temp.path().join("alias");
         symlink(&path, &alias).unwrap();
+        // Only the owner selection resolves links. An alias appearing at
+        // the canonical path of a running task must never redirect it.
+        assert_eq!(directory_identity(&alias).unwrap(), root.identity());
+        let actual = Root::open(&alias.canonicalize().unwrap()).unwrap();
+        assert_eq!(actual.identity(), root.identity());
         assert!(Root::open(&alias).is_err());
         let outside = temp.path().join("outside.js");
         fs::write(&outside, "private").unwrap();
