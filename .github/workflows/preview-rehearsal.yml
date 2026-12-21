@@ -13,7 +13,7 @@ on:
       - scripts/package_local.py
       - scripts/prepare_codex.py
       - scripts/codex.json
-      - release-notes/0.1.1-preview.13.md
+      - release-notes/0.1.1-preview.14.md
       - desktop/**
       - crates/**
       - Cargo.*
@@ -30,6 +30,6 @@ jobs:
         platform: [windows, linux]
     uses: ./.github/workflows/preview-platform.yml
     with:
-      version: 0.1.1-preview.13
+      version: 0.1.1-preview.14
       platform: ${{ matrix.platform }}
       stage: false
