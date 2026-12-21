@@ -10,7 +10,7 @@ on:
         description: Reviewed X.Y.Z-preview.N with matching notes
         type: string
         required: true
-        default: 0.1.1-preview.13
+        default: 0.1.1-preview.14
       confirm_staging:
         description: Allow one-day Actions artifacts visible to repository readers, including four unsigned packages
         type: boolean
