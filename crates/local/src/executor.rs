@@ -4,7 +4,7 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
 };
 use thousandponds_runtime::{
-    app::{Autostart, Desktop, browser_command_allowed},
+    app::{Autostart, Desktop, PreparedProjects, browser_command_allowed},
     local_ipc,
 };
 
@@ -21,15 +21,17 @@ impl Autostart for NoLogin {
 
 struct Executor {
     host: Desktop,
-    // Native choices are held by the runtime. Hand out each opaque ID at most
-    // once. Replacing a choice invalidates the previous ID in the runtime.
-    selection: Mutex<Option<Value>>,
+    // Only the local console supplies paths. Resolve them now, revalidate
+    // the targets and check trust when the browser claims them once.
+    selection: Mutex<Option<PreparedProjects>>,
 }
 
 impl Executor {
     fn select(&self, paths: &[PathBuf]) -> Result<(), String> {
         let mut selected = self.selection.lock().map_err(|_| "无法选择项目。")?;
-        *selected = Some(self.host.select_projects(paths)?);
+        // A failed replacement must not leave the old offer waiting for pickup.
+        *selected = None;
+        *selected = Some(PreparedProjects::new(paths)?);
         Ok(())
     }
 
@@ -39,7 +41,10 @@ impl Executor {
         }
         if request["op"] == "pick_project" {
             return match self.selection.lock().ok().and_then(|mut s| s.take()) {
-                Some(project) => json!({"ok": true, "project": project}),
+                Some(paths) => match self.host.claim_projects(paths) {
+                    Ok(project) => json!({"ok": true, "project": project}),
+                    Err(error) => json!({"ok": false, "error": error}),
+                },
                 None => {
                     json!({"ok": false, "error": "请在本机执行端输入 project 加目录绝对路径，或用 --project 指定目录，再重新选择。"})
                 }
@@ -71,7 +76,9 @@ pub fn run_executor(host: Desktop, dir: &Path, projects: &[PathBuf]) -> Result<(
             && let Some(exec) = admin.upgrade()
         {
             match exec.select(&[PathBuf::from(path)]) {
-                Ok(()) => eprintln!("已选择目录，请在网页领取并核对本次授权。"),
+                Ok(()) => {
+                    eprintln!("已选择目录，请在网页核对实际路径和信任状态。发送任务时需另行授权。")
+                }
                 Err(message) => eprintln!("{message}"),
             }
         } else {

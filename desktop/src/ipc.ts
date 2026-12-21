@@ -3,7 +3,7 @@ export type Cli = 'codex' | 'claude' | 'opencode'
 export type CodexSource = 'bundled' | 'local'
 export const codexModes = { auto_review: '自动审核', manual: '手动审批', full_access: 'Full Access' }
 export type CodexMode = keyof typeof codexModes
-export type Project = { id: ID; path: string; paths: string[] }
+export type Project = { id: ID; path: string; paths: string[]; pendingTrust: string[] }
 export type Preapproval = { writePaths: string[]; commands: string[]; minutes: number }
 export type ActiveGrant = Omit<Preapproval, 'minutes'> & { treeId: ID; path: string; expiresAt: number }
 export type ProjectApproval = {
@@ -96,6 +96,8 @@ export type Command =
   | { op: 'save_connect'; connectionId: ID; name: string; defaultModel: string }
   | { op: 'snapshot' }
   | { op: 'pick_project'; previousProjectId?: ID }
+  | { op: 'confirm_project_trust' | 'cancel_project_trust'; projectId: ID }
+  | { op: 'revoke_project_trust'; id: ID }
   | { op: 'review_project'; id: ID; approved: boolean }
   | { op: 'answer_question'; id: ID; answer: string }
   | { op: 'revoke_preapproval'; treeId: ID }
@@ -156,6 +158,7 @@ export type Reply =
 export type Snapshot = {
   codexSource: CodexSource
   codexProcesses: CodexProcess[]
+  trustedProjects: { id: ID; path: string }[]
   projectApprovals?: ProjectApproval[]
   preapprovals?: ActiveGrant[]
   reviewHistory?: ReviewHistory[]

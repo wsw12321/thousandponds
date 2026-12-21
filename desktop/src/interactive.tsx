@@ -115,10 +115,10 @@ export function Interactive({ initial }: { initial?: Cli }) {
           checked={approved}
           onChange={(e) => approve(e.target.checked)}
         />
-        我仅选择可信、有权使用的非受管个人项目，同意本次打开 {client.name}。
+        我有权使用所选项目，同意本次打开 {client.name}。
       </label>
       <footer>
-        <small>选好目录后，请在终端再次确认。</small>
+        <small>首次选择需确认目录信任。启动后请在终端再次确认。</small>
         <button type="button" className="outline" disabled={busy} onClick={() => show(null)}>
           取消
         </button>

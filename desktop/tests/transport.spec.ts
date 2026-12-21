@@ -5,7 +5,7 @@ import { choose, combo, expectOptions } from './choices'
 
 function sample(): Snapshot {
   return {
-    codexSource: 'bundled', codexProcesses: [],
+    codexSource: 'bundled', codexProcesses: [], trustedProjects: [],
     providers: [],
     assistants: [
       {
@@ -627,7 +627,7 @@ test('分派聊天保留真实来源和未授权提示，选项目仅影响下�
   await connect(page, async (req) => {
     if (req.op === 'snapshot') return { ok: true, snapshot }
     changes.push(req)
-    return { ok: true, project: { id: 'new', path: '/test/repo', paths: ['/test/repo'] } }
+    return { ok: true, project: { id: 'new', path: '/test/repo', paths: ['/test/repo'], pendingTrust: [] } }
   })
   await page.getByRole('button', { name: '助理', exact: true }).click()
   const answer = page.locator('.answer')
@@ -868,7 +868,7 @@ test('未选项目时无法用键盘启用 Full Access，不提交草稿，未�
   const writes: Command[] = []
   await connect(page, async (request) => {
     if (request.op === 'snapshot') return { ok: true, snapshot: sample() }
-    if (request.op === 'pick_project') return { ok: true, project: { id: 'repo', path: '/demo', paths: ['/demo'] } }
+    if (request.op === 'pick_project') return { ok: true, project: { id: 'repo', path: '/demo', paths: ['/demo'], pendingTrust: [] } }
     writes.push(request)
     return { ok: true, id: null }
   })
@@ -908,12 +908,50 @@ test('未选项目时无法用键盘启用 Full Access，不提交草稿，未�
   expect(writes).toEqual([])
 })
 
+test('项目仅信任本人确认的选择，路径原样隔离，过期或错配的回执不能激活项目', async ({ page }) => {
+  const path = '/共享项目/\u202e\n文件夹'
+  const second = '/other/' + 'long-path'.repeat(28)
+  const calls: Command[] = []
+  let pick = 0
+  await connect(page, async (request) => {
+    if (request.op === 'snapshot') return { ok: true, snapshot: sample() }
+    calls.push(request)
+    if (request.op === 'pick_project') {
+      return { ok: true, project: { id: String(++pick), path, paths: [path, second], pendingTrust: [path, second] } }
+    }
+    if (request.op === 'confirm_project_trust') return { ok: true, id: 'stale' }
+    return { ok: true, id: null }
+  })
+  await page.setViewportSize({ width: 880, height: 620 })
+  await page.locator('.tree-link').click()
+  const dialog = page.getByRole('dialog', { name: '信任项目目录？' })
+  const trust = dialog.getByRole('button', { name: '信任目录', exact: true })
+  const choose = page.getByRole('button', { name: '选择项目', exact: true })
+  await choose.click()
+  await expect(dialog.locator('bdi')).toHaveText(['/共享项目/\\u202e\\u000a文件夹', second])
+  expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+  await trust.evaluate((button: HTMLButtonElement) => button.click())
+  await dialog.getByRole('button', { name: '关闭' }).click()
+  await choose.click()
+  await trust.click()
+  await expect(dialog.getByRole('alert')).toContainText('未收到操作回执')
+  await expect(trust).toBeDisabled()
+  await expect(page.locator('.project-path')).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(choose).toBeEnabled()
+  expect(calls).toEqual([
+    { op: 'pick_project' }, { op: 'cancel_project_trust', projectId: '1' },
+    { op: 'pick_project' }, { op: 'confirm_project_trust', projectId: '2' },
+    { op: 'cancel_project_trust', projectId: '2' },
+  ])
+})
+
 test('每次项目发送须单独确认，身份变化或回执丢失时不代发也不降级', async ({ page }) => {
   await page.addInitScript(() => Object.defineProperty(navigator, 'userAgent', { value: 'Windows NT 10.0' }))
   const snapshot = sample()
   snapshot.services[0].allowDelegation = true
   const requests: Command[] = []
-  const project = { id: 'selection-id', path: 'C:\\work\\合成项目', paths: ['C:\\work\\合成项目'] }
+  const project = { id: 'selection-id', path: 'C:\\work\\合成项目', paths: ['C:\\work\\合成项目'], pendingTrust: [] }
   await connect(page, async (request) => {
     if (request.op === 'snapshot') return { ok: true, snapshot }
     requests.push(request)
@@ -991,8 +1029,8 @@ test('窄窗开合资料栏保留多目录，Full Access 绑定本次目录和�
     requests.push(request)
     if (request.op === 'pick_project') {
       return { ok: true, project: request.previousProjectId
-        ? { id: 'both', path, paths: [path, other] }
-        : { id: 'first', path, paths: [path] } }
+        ? { id: 'both', path, paths: [path, other], pendingTrust: [] }
+        : { id: 'first', path, paths: [path], pendingTrust: [] } }
     }
     return { ok: true, id: null }
   })
@@ -1218,7 +1256,7 @@ test('项目范围快捷填入限于选择目录与离线命令，编辑后需�
   const requests: Command[] = []
   await connect(page, async (request) => {
     if (request.op === 'snapshot') return { ok: true, snapshot }
-    if (request.op === 'pick_project') return { ok: true, project: { id: 'repo', path: '/demo', paths: ['/demo'] } }
+    if (request.op === 'pick_project') return { ok: true, project: { id: 'repo', path: '/demo', paths: ['/demo'], pendingTrust: [] } }
     requests.push(request)
     return { ok: true, id: null }
   })

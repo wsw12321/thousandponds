@@ -23,6 +23,7 @@ fn folders(c: &Case) -> [PathBuf; 2] {
 
 fn request(c: &Case, roots: &[PathBuf], mode: &str, interaction: bool) -> Value {
     let selection = c.app.select_projects(roots).unwrap();
+    super::super::confirm_project(&c.app, &selection);
     let paths = selection["paths"].as_array().unwrap();
     assert_eq!(paths.len(), roots.len());
     for (path, root) in paths.iter().zip(roots) {

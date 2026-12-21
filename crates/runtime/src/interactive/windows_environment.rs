@@ -167,7 +167,11 @@ fn installed_cli_preflight() {
             model: "fixture",
         };
         let cmd = launch.command((mode == "api").then_some(&api)).unwrap();
-        assert_eq!(cmd.get_current_dir(), Some(project.as_path()));
+        assert_eq!(cmd.get_current_dir(), Some(launch.dir.as_path()));
+        assert_eq!(
+            launch.dir.canonicalize().unwrap(),
+            project.canonicalize().unwrap()
+        );
         assert_eq!(cmd.get_program(), launch.executable);
         assert!(cmd.get_program().to_str().unwrap().ends_with(".exe"));
         assert!(!cmd.get_args().any(|a| a == api.token));
@@ -177,10 +181,11 @@ fn installed_cli_preflight() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("例子 & 空格 (test) %PATH%");
     ensure_private(&project).unwrap();
+    let (project, identity) = crate::project::directory(&project).unwrap();
     let mut failed = vec![];
     for tool in ["codex", "claude", "opencode"] {
         for mode in ["login", "api"] {
-            check(tool, mode, &project).unwrap();
+            check(tool, mode, &project, &identity).unwrap();
             let mut child = Command::new(env::current_exe().unwrap());
             windows_helper_environment(&mut child, tool, mode).unwrap();
             let status = child
@@ -222,7 +227,8 @@ mod tests {
             });
             let root = profile.as_ref().map(|t| t.path());
             let mut cmd = Command::new("codex.exe");
-            cmd.env("OPENAI_API_KEY", "synthetic");
+            cmd.env("OPENAI_API_KEY", "synthetic")
+                .env(super::super::PROJECT_IDENTITY, "synthetic");
             environment(&mut cmd, root, |name| match name {
                 "CODEX_HOME" | "HOME" => Some(daily.path().into()),
                 "ANTHROPIC_API_KEY"

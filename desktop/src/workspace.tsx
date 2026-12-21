@@ -242,8 +242,8 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
                       ? project
                         ? '发送前请核对全部目录、写入权限和模型服务。'
                         : browser
-                          ? '请在执行端的终端输入 project 和目录绝对路径，再点「选择项目」。发送前请核对并授权。'
-                          : '若需读写本机文件，请点「选择项目」并授权一个或多个文件夹，无需 Git 仓库。'
+                          ? '请在执行端的终端输入 project 和目录绝对路径，再点「选择项目」核对目录。发送前需单独授权。'
+                          : '点「选择项目」可选择一个或多个目录，无需 Git 仓库。首次使用时请确认信任，发送前再授权本次任务。'
                       : cliText
                         ? '配置模型服务，或在下方选择单次文本任务。'
                         : '配置模型服务后可发送任务，也可为本次任务选择项目。'}
@@ -362,7 +362,7 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
               <div className="project-path">
                 <FolderOpen size={15} />
                 {project.paths.length > 1 && <strong>{project.paths.length} 个目录</strong>}
-                <bdi className="grow" tabIndex={0}>{projectPaths(project)}</bdi>
+                <bdi className="grow" dir="ltr" tabIndex={0}>{projectPaths(project)}</bdi>
                 {!browser && (
                   <button
                     className="text project-pick" disabled={busy || project.paths.length >= 16}
@@ -432,8 +432,8 @@ export function Workspace({ assistant: a, selected }: { assistant: Assistant; se
               {!cli && !old && service?.configured && !(browser && project) && (
                 <button
                   className="text project-pick" disabled={busy}
-                  title={browser ? '仅使用本机执行端预选的目录，选择一次后失效。未选择时只聊天。'
-                    : project ? '重新选择全部目录' : '选择一个或多个本机文件夹，发送前确认授权。未选择时只聊天。'}
+                  title={browser ? '领取本机执行端预选的目录，首次使用需确认信任。未选择时只聊天。'
+                    : project ? '重新选择全部目录' : '选择一个或多个文件夹，首次使用需确认信任。未选择时只聊天。'}
                   onClick={() => void pickProject(selectProject)}
                 >
                   <FolderOpen size={15} />

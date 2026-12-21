@@ -1,6 +1,6 @@
 //! Selection, binding and live checks use real temporary directories.
 use super::*;
-use std::fs;
+use std::{fs, path::Path};
 use thousandponds_core::ReviewOptions;
 
 fn directory(base: &Path, name: &str) -> PathBuf {
@@ -30,28 +30,51 @@ fn append_reissues_the_token_and_never_combines_consent() {
     let first = directory(dir.path(), "one");
     let second = directory(dir.path(), "other/two");
     let nested = directory(&first, "child");
-    let old = projects.select(&first).unwrap();
+    let old = projects
+        .pick(&db, None, std::slice::from_ref(&first))
+        .unwrap();
     let id = old["id"].as_str().unwrap();
-    assert!(projects.select_many(&[]).is_err());
+    assert_eq!(old["pendingTrust"], old["paths"]);
     assert!(
         projects
-            .append(id, &[first.clone(), second.clone()])
+            .pick(&db, Some(id), std::slice::from_ref(&second))
             .is_err()
     );
-    assert!(projects.append(id, std::slice::from_ref(&nested)).is_err());
-    assert!(projects.select_many(&[nested, first.clone()]).is_err());
+    projects.decide_trust(&db, id, true).unwrap();
+    assert!(projects.pick(&db, None, &[]).is_err());
     assert!(
         projects
-            .select_many(&[first.clone(), second.join("missing")])
+            .pick(&db, Some(id), &[first.clone(), second.clone()])
             .is_err()
     );
-    let selection = projects.append(id, std::slice::from_ref(&second)).unwrap();
+    assert!(
+        projects
+            .pick(&db, Some(id), std::slice::from_ref(&nested))
+            .is_err()
+    );
+    assert!(projects.pick(&db, None, &[nested, first.clone()]).is_err());
+    assert!(
+        projects
+            .pick(&db, None, &[first.clone(), second.join("missing")])
+            .is_err()
+    );
+    let selection = projects
+        .pick(&db, Some(id), std::slice::from_ref(&second))
+        .unwrap();
     assert_eq!(selection["paths"].as_array().unwrap().len(), 2);
     assert_eq!(selection["paths"][0], old["path"]);
     assert!(selection["paths"][1].as_str().unwrap().ends_with("two"));
     let current = selection["id"].as_str().unwrap().to_owned();
     assert_ne!(current, id);
-    assert!(projects.append(id, &[first]).is_err());
+    assert_eq!(selection["pendingTrust"], json!([selection["paths"][1]]));
+    projects.decide_trust(&db, &current, false).unwrap();
+    assert!(projects.decide_trust(&db, &current, true).is_err());
+    let again = projects
+        .pick(&db, Some(id), std::slice::from_ref(&second))
+        .unwrap();
+    let current = again["id"].as_str().unwrap().to_owned();
+    projects.decide_trust(&db, &current, true).unwrap();
+    assert!(projects.pick(&db, Some(id), &[first]).is_err());
     let invalid = |_: &str| panic!("unexpected authorization");
     assert!(
         projects
@@ -119,9 +142,9 @@ fn multi_root_identifiers_are_explicit_and_do_not_expose_ancestors() {
     let (root, command) = roots.target("@1/node_test").unwrap();
     assert_eq!(root.read("file.txt").unwrap(), "first");
     assert_eq!(sandbox::command(command).unwrap(), ["node", "--test"]);
-    // Changing one marker invalidates the *whole* set, including the other root.
+    // The grant follows the selected directory, independent of Git metadata.
     fs::create_dir(b.join(".git")).unwrap();
-    assert!(roots.check().is_err());
+    roots.check().unwrap();
 }
 
 #[test]
@@ -146,10 +169,7 @@ fn no_mode_can_expand_a_scoped_or_revoked_grant() {
         (CodexMode::Manual, false, false),
         (CodexMode::FullAccess, false, true),
     ] {
-        let id = projects.select(&root).unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let id = pick_confirmed(&projects, &db, &root);
         let tree = projects
             .submit(id, limited.then(policy), &db, true, |grant| {
                 db.submit_codex(
@@ -194,10 +214,19 @@ fn no_mode_can_expand_a_scoped_or_revoked_grant() {
     }
 }
 
+pub(super) fn pick_confirmed(projects: &Projects, db: &Store, path: &Path) -> String {
+    let project = projects.pick(db, None, &[path.to_owned()]).unwrap();
+    let id = project["id"].as_str().unwrap();
+    if project["pendingTrust"] != json!([]) {
+        projects.decide_trust(db, id, true).unwrap();
+    }
+    id.to_owned()
+}
+
 #[test]
-fn reject_sensitive_roots_and_invalid_git_markers() {
+fn trust_is_not_a_git_permission_or_location_test() {
     let dir = tempfile::tempdir().unwrap();
-    let safe = directory(dir.path(), "safe");
+    let db = Store::open(dir.path().join("state.db")).unwrap();
     let projects = Projects::default();
     for name in [
         ".ssh/repo",
@@ -208,47 +237,146 @@ fn reject_sensitive_roots_and_invalid_git_markers() {
         "credentials",
         "secrets/src",
         "oauth/personal",
+        "com.water555.thousandponds",
     ] {
         let other = directory(dir.path(), name);
-        assert!(projects.select_many(&[safe.clone(), other]).is_err());
+        fs::write(other.join(".git"), "gitdir: ../worktree").unwrap();
+        pick_confirmed(&projects, &db, &other);
     }
-    let other = directory(dir.path(), "other");
+    assert!(
+        projects
+            .pick(&db, None, &[dir.path().join("state.db")])
+            .is_err()
+    );
+    assert!(
+        projects
+            .pick(&db, None, &[dir.path().join("missing")])
+            .is_err()
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let alias = other.with_file_name("link");
-        symlink(&other, &alias).unwrap();
-        assert!(projects.select_many(&[safe.clone(), alias]).is_err());
         let public = directory(dir.path(), "public");
         fs::set_permissions(&public, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(projects.select_many(&[safe.clone(), public]).is_err());
-        symlink(&safe, other.join(".git")).unwrap();
+        symlink("missing", public.join(".git")).unwrap();
+        pick_confirmed(&projects, &db, &public);
+        for path in [std::env::home_dir().unwrap(), "/usr".into(), "/".into()] {
+            let selection = projects.pick(&db, None, &[path]).unwrap();
+            assert_eq!(selection["pendingTrust"], selection["paths"]);
+            projects
+                .decide_trust(&db, selection["id"].as_str().unwrap(), true)
+                .unwrap();
+        }
     }
-    #[cfg(windows)]
-    fs::write(other.join(".git"), "gitdir: ../safe").unwrap();
-    assert!(projects.select_many(&[safe, other]).is_err());
+}
+
+#[test]
+fn inherited_trust_survives_restart_but_never_expands_the_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("state.db");
+    let parent = directory(dir.path(), "app");
+    let child = directory(&parent, "nested/project");
+    let sibling = directory(dir.path(), "app2");
+    let db = Store::open(&file).unwrap();
+    let projects = Projects::default();
+    let pick = projects
+        .pick(&db, None, std::slice::from_ref(&parent))
+        .unwrap();
+    let pending = pick["id"].as_str().unwrap();
+    let never = |_: &str| panic!("unconfirmed project must not submit");
+    assert!(
+        projects
+            .submit(pending.to_owned(), None, &db, true, never)
+            .is_err()
+    );
+    projects.decide_trust(&db, pending, false).unwrap();
+    assert!(projects.decide_trust(&db, pending, true).is_err());
+    assert!(db.trusted_projects().unwrap().is_empty());
+    let old = pick_confirmed(&projects, &db, &parent);
+    assert!(projects.decide_trust(&db, &old, true).is_err());
+    drop(projects);
+    drop(db);
+
+    let db = Store::open(&file).unwrap();
+    let projects = Projects::default();
+    assert!(projects.submit(old, None, &db, true, never).is_err());
+    let project = projects
+        .pick(&db, None, std::slice::from_ref(&child))
+        .unwrap();
+    assert_eq!(project["pendingTrust"], json!([]));
+    assert_eq!(project["paths"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        Path::new(project["path"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        child.canonicalize().unwrap()
+    );
+    let other = projects.pick(&db, None, &[sibling]).unwrap();
+    assert_eq!(other["pendingTrust"], other["paths"]);
+    let entries = db.trusted_projects().unwrap();
+    assert_eq!(entries.len(), 1);
+    projects.revoke_trust(&db, &entries[0].id).unwrap();
+    assert!(
+        projects
+            .submit(
+                project["id"].as_str().unwrap().to_owned(),
+                None,
+                &db,
+                true,
+                never
+            )
+            .is_err()
+    );
+    let fresh = projects.pick(&db, None, &[child]).unwrap();
+    assert_eq!(fresh["pendingTrust"], fresh["paths"]);
 }
 
 #[cfg(unix)]
 #[test]
-fn a_private_agent_profile_cannot_be_selected_or_appended() {
+fn links_and_replaced_directories_never_transfer_trust() {
+    use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().unwrap();
-    let safe = directory(dir.path(), "ordinary");
+    let db = Store::open(dir.path().join("state.db")).unwrap();
     let projects = Projects::default();
-    let selected = projects.select(&safe).unwrap();
-    let id = selected["id"].as_str().unwrap();
-    let profile = crate::interactive::profile().unwrap();
-    let private = profile.path().canonicalize().unwrap();
-    for path in [
-        private.clone(),
-        private.join("config"),
-        private.join("work"),
-    ] {
-        fs::create_dir_all(&path).unwrap();
-        assert!(projects.select_many(&[safe.clone(), path.clone()]).is_err());
-        assert!(projects.append(id, &[path]).is_err());
-    }
-    let second = directory(dir.path(), "thousandponds-tui-example");
-    let appended = projects.append(id, &[second]).unwrap();
-    assert_eq!(appended["paths"].as_array().unwrap().len(), 2);
+    let parent = directory(dir.path(), "repo");
+    let child = directory(&parent, "child");
+    let outside = directory(dir.path(), "outside");
+    let alias = parent.join("alias");
+    pick_confirmed(&projects, &db, &parent);
+    let pick = |path: &Path| projects.pick(&db, None, &[path.to_owned()]).unwrap();
+    symlink(&outside, &alias).unwrap();
+    let offer = trust::PreparedProjects::new(std::slice::from_ref(&alias)).unwrap();
+    let pending = pick(&alias);
+    assert_eq!(pending["pendingTrust"], json!([outside]));
+    fs::remove_file(&alias).unwrap();
+    symlink(&child, &alias).unwrap();
+    assert!(projects.claim(&db, offer).is_err());
+    assert!(
+        projects
+            .decide_trust(&db, pending["id"].as_str().unwrap(), true)
+            .is_err()
+    );
+    let inherited = pick(&alias);
+    assert_eq!(inherited["pendingTrust"], json!([]));
+    assert_eq!(inherited["path"], json!(child));
+    fs::remove_file(&alias).unwrap();
+    symlink(&outside, &alias).unwrap();
+    assert!(
+        projects
+            .submit(
+                inherited["id"].as_str().unwrap().to_owned(),
+                None,
+                &db,
+                true,
+                |_| panic!("changed alias submitted")
+            )
+            .is_err()
+    );
+    pick_confirmed(&projects, &db, &alias);
+    assert_eq!(pick(&outside)["pendingTrust"], json!([]));
+    fs::rename(&parent, dir.path().join("moved")).unwrap();
+    let replaced = directory(dir.path(), "repo/child");
+    let fresh = pick(&replaced);
+    assert_eq!(fresh["pendingTrust"], fresh["paths"]);
+    assert_eq!(db.trusted_projects().unwrap().len(), 2);
 }

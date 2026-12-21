@@ -105,7 +105,7 @@ async fn dispatch<R: tauri::Runtime>(
             };
         }
         if request["op"] == "open_interactive" {
-            return match terminal::open(&app, request) {
+            return match terminal::open(&app, &host, request) {
                 Ok(()) => json!({"ok": true, "id": null}),
                 Err(error) => json!({"ok": false, "error": error}),
             };
@@ -398,6 +398,59 @@ mod tests {
     }
 
     #[test]
+    fn terminal_and_task_picker_share_only_confirmed_directory_trust() {
+        let data = tempfile::tempdir().unwrap();
+        let host = Desktop::open(&data.path().join("private"), NoLogin, data.path()).unwrap();
+        let project = data.path().join("project");
+        let child = project.join("child");
+        std::fs::create_dir(&project).unwrap();
+        let trusted =
+            || host.dispatch(json!({"op":"snapshot"}))["snapshot"]["trustedProjects"].clone();
+
+        assert!(host.trust_interactive(&project, |_| false).is_err());
+        assert_eq!(trusted(), json!([]));
+        // A directory swapped while the native confirmation is visible
+        // cannot inherit the user's answer.
+        let switched = host.trust_interactive(&project, |_| {
+            std::fs::rename(&project, data.path().join("original")).unwrap();
+            std::fs::create_dir_all(&child).unwrap();
+            true
+        });
+        assert!(switched.is_err());
+        assert_eq!(trusted(), json!([]));
+
+        let (target, identity) = host
+            .trust_interactive(&project, |path| {
+                assert_eq!(
+                    path.canonicalize().unwrap(),
+                    project.canonicalize().unwrap()
+                );
+                true
+            })
+            .unwrap();
+        assert!(!identity.is_empty());
+        let records = trusted();
+        assert_eq!(records.as_array().unwrap().len(), 1);
+        assert_eq!(records[0]["path"], json!(target));
+        assert!(records[0].get("identity").is_none());
+        assert_eq!(
+            host.select_project(&child).unwrap()["pendingTrust"],
+            json!([])
+        );
+        let inherited = host
+            .trust_interactive(&child, |_| panic!("unexpected prompt"))
+            .unwrap();
+        assert_eq!(inherited.0, target.join("child"));
+        assert_eq!(trusted(), records);
+
+        let revoked = host.dispatch(json!({"op":"revoke_project_trust","id":records[0]["id"]}));
+        assert_eq!(revoked["ok"], true);
+        assert!(host.trust_interactive(&child, |_| false).is_err());
+        assert_eq!(trusted(), json!([]));
+        host.shutdown();
+    }
+
+    #[test]
     fn packaged_capability_allows_only_the_main_window_to_dispatch() {
         let data = tempfile::tempdir().unwrap();
         let host =
@@ -449,7 +502,22 @@ mod tests {
         let pick = json!({"op":"pick_project"});
         assert!(invoke(&other, local, "dispatch", pick.clone()).is_err());
         assert!(invoke(&main, "https://example.org/", "dispatch", pick).is_err());
+        for op in [
+            "confirm_project_trust",
+            "cancel_project_trust",
+            "revoke_project_trust",
+        ] {
+            let request = if op == "revoke_project_trust" {
+                json!({"op": op, "id":"record"})
+            } else {
+                json!({"op": op, "projectId":"selection"})
+            };
+            assert!(invoke(&other, local, "dispatch", request.clone()).is_err());
+            assert!(invoke(&main, "https://example.org/", "dispatch", request).is_err());
+        }
         for forged in [
+            json!({"op":"confirm_project_trust","projectId":"stale","path":data.path()}),
+            json!({"op":"trust_interactive","path":data.path()}),
             json!({"op":"pick_project","path":data.path()}),
             json!({"op":"pick_project","paths":[data.path()]}),
             json!({"op":"pick_project","previousProjectId":null}),

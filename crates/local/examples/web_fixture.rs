@@ -1,6 +1,6 @@
 //! Network-free executor for the browser test. The real web service, local IPC,
 //! dispatcher, approvals, SQLite and worker are exercised end to end. Only the
-//! vault and the model are synthetic. Never open an existing profile or project.
+//! vault and the model are synthetic. Never open an existing profile.
 use std::{fs, path::PathBuf, sync::Arc};
 
 use serde_json::json;
@@ -69,11 +69,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(std::env::args_os().nth(1).ok_or("需要新的临时目录")?);
     fs::create_dir(&root)?;
     let dir = root.join("local-v1");
-    let project = root.join("web-project");
-    fs::create_dir(&project)?;
-    fs::write(project.join("main.js"), "export default 17;\n")?;
-    #[cfg(unix)]
-    let project = project.canonicalize()?;
     let host = Desktop::with_runtime(
         &dir,
         NoLogin,
@@ -89,6 +84,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if reply["ok"] != true {
         return Err("不能准备离线供应商".into());
     }
-    run_executor(host, &dir, &[project])?;
+    // The browser test offers its synthetic projects through the real console.
+    run_executor(host, &dir, &[])?;
     Ok(())
 }

@@ -9,7 +9,7 @@ import { Connect } from './connect'
 import { ProviderForm, ProviderChoice, useBinding } from './providers'
 import { CodexProcesses } from './processes'
 import { Interactive } from './interactive'
-import { GrantDetails, ProjectGrant, ReviewProject } from './project'
+import { GrantDetails, ProjectGrant, ProjectTrust, ReviewProject, TrustedProjects } from './project'
 import { UpdateSettings } from './updates'
 import { browser } from './transport'
 import { CredentialSettings } from './credentials'
@@ -339,6 +339,7 @@ function Settings() {
             <small className="cut">{provider ? provider.name + ' · ' + provider.defaultModel : browser ? '本机配置说明' : '添加供应商'}</small>
             <ChevronRight size={16} />
           </button>
+          <TrustedProjects />
         </section>
         {browser ? (
           <div className="runtime-settings">
@@ -399,6 +400,8 @@ function Body({ modal }: { modal: Modal }) {
       return <Interactive initial={modal.backend} />
     case 'processes':
       return <CodexProcesses />
+    case 'trust':
+      return <ProjectTrust modal={modal} />
     case 'project':
       return <ProjectGrant modal={modal} />
     case 'review':
@@ -462,7 +465,7 @@ export function Dialogs({ modal }: { modal: Modal }) {
           : modal.name === 'processes' ? 'processes-title'
             : modal.name === 'settings' ? 'settings-title'
               : modal.name === 'provider' || modal.name === 'connect' ? 'provider-title'
-                : ['project', 'review', 'preapproval'].includes(modal.name) ? 'project-title' : 'dialog-title'
+                : ['trust', 'project', 'review', 'preapproval'].includes(modal.name) ? 'project-title' : 'dialog-title'
       }
       ref={dialog}
       onCancel={(e) => {

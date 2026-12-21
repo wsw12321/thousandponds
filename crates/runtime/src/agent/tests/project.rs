@@ -71,13 +71,37 @@ fn review(approval: &Value, approved: bool) -> Value {
 
 impl Case {
     fn new() -> Self {
+        Self::with_shared_project(false)
+    }
+
+    fn with_shared_project(shared: bool) -> Self {
         let (dir, app, provider, assistant, service) = desktop_fixture();
         // Construct an empty Git repository without invoking Git, user
         // configuration or hooks, even in the local-source test's empty PATH.
-        let root = dir.path().join("sample project");
+        let parent = dir.path().join("projects");
+        fs::create_dir(&parent).unwrap();
+        let root = parent.join("sample project");
         #[cfg(windows)]
-        crate::windows_storage::ensure_private(&root).unwrap();
+        if shared && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted") {
+            // Use the same inherited ACL as the standard-user and picker tests,
+            // this time with a real app-server and platform sandbox.
+            assert!(
+                std::process::Command::new("icacls.exe")
+                    .arg(&parent)
+                    .args(["/grant", "*S-1-5-32-545:(OI)(CI)(M)"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        } else {
+            crate::windows_storage::ensure_private(&root).unwrap();
+        }
         fs::create_dir_all(root.join(".git/refs/heads")).unwrap();
+        #[cfg(unix)]
+        if shared {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+        }
         fs::create_dir(root.join(".git/objects")).unwrap();
         fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::write(root.join("main.js"), BEFORE).unwrap();
@@ -120,6 +144,7 @@ class TestProject(unittest.TestCase):
 
     fn request(&self, prompt: &str, recursive: bool) -> Value {
         let selection = self.app.select_project(&self.root).unwrap();
+        super::confirm_project(&self.app, &selection);
         assert!(
             selection["path"]
                 .as_str()
@@ -289,7 +314,12 @@ class TestProject(unittest.TestCase):
 #[test]
 fn picker_and_owner_consent_are_both_required() {
     let c = Case::new();
-    assert!(c.app.select_project(c.dir.path()).is_err());
+    let parent = c.app.select_project(c.dir.path()).unwrap();
+    assert_eq!(parent["pendingTrust"], parent["paths"]);
+    assert_eq!(c.app.dispatch(json!({"op":"submit","assistantId":c.assistant["id"],"sessionId":null,
+        "serviceId":c.service,"prompt":"trust this directory","authorized":true,"projectId":parent["id"],
+        "projectAuthorized":true}))["ok"], false);
+    assert_eq!(c.snapshot()["trustedProjects"], json!([]));
     let request = c.request(CHANGE, false);
     for (key, value) in [
         ("projectAuthorized", json!(false)),
@@ -314,7 +344,10 @@ fn picker_and_owner_consent_are_both_required() {
         use std::os::unix::fs::symlink;
         let alias = c.dir.path().join("alias");
         symlink(&c.root, &alias).unwrap();
-        assert!(c.app.select_project(&alias).is_err());
+        assert_eq!(
+            c.app.select_project(&alias).unwrap()["pendingTrust"],
+            json!([])
+        );
         let stale = c.request(CHANGE, false);
         fs::rename(&c.root, c.dir.path().join("old")).unwrap();
         fs::create_dir_all(c.root.join(".git")).unwrap();
@@ -330,6 +363,13 @@ fn ordinary_edit_then_chat_with_no_project() {
     let id = c.submit(CHANGE, false);
     let (socket, first) = c.next();
     native::assert_request(&first);
+    for op in [
+        "confirm_project_trust",
+        "cancel_project_trust",
+        "revoke_project_trust",
+    ] {
+        assert!(!native::has_tool(&first, op));
+    }
     for tool in [
         "project_list",
         "project_read",
@@ -659,8 +699,11 @@ fn rejection_cancellation_and_restart_revoke_pending_edits() {
 #[ignore = "requires the packaged Codex executable"]
 fn offline_builds_and_tests_or_explicit_sandbox_refusal() {
     for checks in [PYTHON, NODE] {
-        let c = Case::new();
-        let id = c.submit(CHANGE, false);
+        let c = Case::with_shared_project(true);
+        let mut request = c.request(CHANGE, false);
+        request["codexMode"] = json!("manual");
+        request["assistantInteraction"] = json!(false);
+        let id = send(&c.app, request)["id"].take();
         let (socket, _) = c.next();
         let approval = c.pending_write(&id, socket);
         send(&c.app, review(&approval, true));

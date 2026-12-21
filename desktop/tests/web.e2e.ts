@@ -1,9 +1,12 @@
 import { execFileSync, spawn } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { once } from 'node:events'
+import {
+  chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { test as base, expect, type Page } from '@playwright/test'
+import { test as base, expect, type Locator, type Page } from '@playwright/test'
 import { choose, combo, expectOptions } from './choices'
 
 const metadata = execFileSync('cargo', ['metadata', '--locked', '--no-deps', '--format-version=1', '--manifest-path', '../Cargo.toml'])
@@ -17,7 +20,9 @@ const fixture = join(debug, 'examples', 'web_fixture' + ext)
 function start(root: string, bin: string, ...args: string[]) {
   const env: NodeJS.ProcessEnv = { ...process.env, XDG_DATA_HOME: root, TMPDIR: root }
   for (const key of ['DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR']) delete env[key]
-  const child = spawn(bin, args, { env, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] })
+  const child = spawn(bin, args, { env, windowsHide: true })
+  const stderr = createInterface({ input: child.stderr })
+  stderr.on('line', line => console.error(line))
   const closed = new Promise<number | null>((resolve, reject) => {
     child.once('error', reject)
     child.once('close', resolve)
@@ -27,6 +32,12 @@ function start(root: string, bin: string, ...args: string[]) {
     closed,
     input: child.stdin,
     lines,
+    async project(path: string) {
+      // Wait until the console has accepted the selection before picking it.
+      const reply = once(stderr, 'line')
+      child.stdin.write('project ' + path + '\n')
+      expect((await reply)[0]).toContain('已选择目录')
+    },
     async link(renew = false) {
       if (renew) child.stdin.write('open\n')
       for (;;) {
@@ -85,6 +96,16 @@ const test = base.extend<{ services: Services }>({
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 
+async function clickCommand(target: Locator, op: string) {
+  // Closing a trust dialog can hide it before the executor acknowledges cancellation.
+  const response = target.page().waitForResponse(r =>
+    r.url().endsWith('/api/v1/commands') && r.request().postDataJSON().op === op)
+  await target.click()
+  const reply = await (await response).json()
+  expect(reply.ok).toBe(true)
+  return reply
+}
+
 async function login(page: Page, url: URL) {
   const session = page.waitForResponse(url.origin + '/api/v1/session')
   const document = await page.goto(url.href)
@@ -105,6 +126,34 @@ async function create(page: Page) {
   await page.getByLabel('助手名称').fill('网页助手')
   await button(page, '创建助手').click()
   await expect(page.getByRole('heading', { name: '网页助手', exact: true })).toBeVisible()
+}
+
+function sharedProject(root: string) {
+  const parent = join(root, 'shared')
+  mkdirSync(parent)
+  if (windows) execFileSync('icacls.exe', [parent, '/grant', '*S-1-5-32-545:(OI)(CI)(M)'])
+  const plain = join(parent, 'web-project')
+  const git = join(plain, 'git-project')
+  mkdirSync(git, { recursive: true })
+  execFileSync('git', ['init', '--quiet', git])
+  for (const dir of [plain, git]) {
+    if (!windows) chmodSync(dir, 0o777)
+    else {
+      // Assert a real, inherited write grant to BUILTIN\Users regardless of OS language.
+      execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+        $ErrorActionPreference = 'Stop'
+        $acl = [IO.Directory]::GetAccessControl([Environment]::CurrentDirectory)
+        $rules = $acl.GetAccessRules($false,$true,[Security.Principal.SecurityIdentifier])
+        if (!($rules | Where-Object {
+          $_.IdentityReference.Value -eq 'S-1-5-32-545' -and $_.AccessControlType -eq 'Allow' -and
+          ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::WriteData)
+        })) { throw 'Expected inherited write access for Users' }
+      `], { cwd: dir })
+    }
+  }
+  const file = join(plain, 'main.js')
+  writeFileSync(file, 'export default 17;\n', { flag: 'wx' })
+  return { plain: realpathSync.native(plain), git: realpathSync.native(git), file }
 }
 
 const snapshot = { op: 'snapshot' }
@@ -182,9 +231,9 @@ test('无桌面启动、会话边界、单写者、断开重连与退出', async
   await next.stop()
 })
 
-test('离线模型任务和项目逐项审批，正式执行端重新读取历史', async ({ page, services: { run, profile } }) => {
+test('共享目录取消与信任、离线逐项审批、正式执行端重启后 Git 子目录继承和撤销', async ({ page, services: { run, profile, root } }) => {
   const data = join(profile, 'local-v1')
-  const file = join(profile, 'web-project', 'main.js')
+  const { plain, git, file } = sharedProject(root)
   const offline = run(fixture, profile)
   const server = run(web, '--data-dir', data)
   const command = await login(page, await server.link())
@@ -195,6 +244,7 @@ test('离线模型任务和项目逐项审批，正式执行端重新读取历�
   await expect(page.locator('input[type=password]')).toHaveCount(0)
   await create(page)
   const { snapshot: view } = await (await command(snapshot)).json()
+  expect(view.trustedProjects).toEqual([])
   const owner = view.assistants[0]
   const submit = {
     op: 'submit', assistantId: owner.id, serviceId: owner.serviceId, authorized: true,
@@ -215,8 +265,30 @@ test('离线模型任务和项目逐项审批，正式执行端重新读取历�
   await expectOptions(mode, ['自动审核', '手动审批'])
   await choose(mode, '手动审批')
   await draft.fill('修改项目')
+  await offline.project(plain)
+  const { project } = await clickCommand(button(page, '选择项目'), 'pick_project')
+  const trust = page.getByRole('dialog', { name: '信任项目目录？' })
+  await expect(trust.locator('bdi')).toHaveText(plain)
+  expect(project.pendingTrust).toEqual([plain])
+  const confirm = { op: 'confirm_project_trust', projectId: project.id }
+  expect((await command(confirm, { Authorization: 'Bearer invalid' })).status()).toBe(401)
+  expect((await command(confirm, { Origin: 'https://example.invalid' })).status()).toBe(403)
+  expect((await command({ ...confirm, path: root })).status()).toBe(403)
+  expect((await (await command({ ...submit, projectId: project.id, projectAuthorized: true })).json()).ok).toBe(false)
+  await clickCommand(trust.getByRole('button', { name: '取消' }), 'cancel_project_trust')
+  await expect(trust).toHaveCount(0)
+  await expect(page.locator('.project-path')).toHaveCount(0)
+  expect((await (await command(confirm)).json()).ok).toBe(false)
+  const cancelled = (await (await command(snapshot)).json()).snapshot
+  expect(cancelled.trustedProjects).toEqual([])
+  expect(cancelled.tasks).toHaveLength(1)
+  expect(readFileSync(file, 'utf8')).toBe('export default 17;\n')
+
+  await offline.project(plain)
   await button(page, '选择项目').click()
-  await expect(page.locator('.project-path')).toContainText('web-project')
+  await expect(trust.locator('bdi')).toHaveText(plain)
+  await button(page, '信任目录').click()
+  await expect(page.locator('.project-path bdi')).toHaveText(plain)
   await button(page, '发送').click()
   const grant = button(page, '授权并发送')
   await expect(grant).toBeDisabled()
@@ -233,8 +305,9 @@ test('离线模型任务和项目逐项审批，正式执行端重新读取历�
   expect(report).not.toMatch(/web-fixture-only-credential|457afde6-796b-48b9-b225-2940af2fbccb|credentialRef/)
   const before = JSON.parse(report).snapshot
   expect(before.tasks).toHaveLength(2)
+  expect(before.trustedProjects).toEqual([{ id: expect.any(String), path: plain }])
   await offline.stop()
-  const worker = run(executor, '--data-dir', data)
+  const worker = run(executor, '--data-dir', data, '--project', git)
   await page.reload()
   await button(page, '网页助手').click()
   await expect(last).toContainText('离线应答：修改项目')
@@ -242,6 +315,35 @@ test('离线模型任务和项目逐项审批，正式执行端重新读取历�
   for (const field of ['providers', 'assistants', 'services', 'sessions', 'tasks', 'events']) {
     expect(after[field]).toEqual(before[field])
   }
+  const inherited = await clickCommand(button(page, '选择项目'), 'pick_project')
+  expect(inherited.project).toMatchObject({ paths: [git], pendingTrust: [] })
+  await expect(page.locator('.project-path bdi')).toHaveText(git)
+  await expect(trust).toHaveCount(0)
+  await button(page, '移除项目').click()
+
+  // An in-tree link to a same-prefix sibling is a different trust decision.
+  const sibling = plain + '-other'
+  const alias = join(plain, 'outside')
+  mkdirSync(sibling)
+  symlinkSync(sibling, alias, windows ? 'junction' : 'dir')
+  await worker.project(alias)
+  await button(page, '选择项目').click()
+  await expect(trust.locator('bdi')).toHaveText(sibling)
+  await clickCommand(trust.getByRole('button', { name: '取消' }), 'cancel_project_trust')
+
+  // Preselect while inherited trust is active, then revoke it before pickup.
+  await worker.project(git)
+  await button(page, '全局设置').click()
+  const trusted = page.getByRole('region', { name: '已信任的项目目录' })
+  await expect(trusted.locator('bdi')).toHaveText([plain])
+  await clickCommand(trusted.getByRole('button', { name: '撤销信任' }), 'revoke_project_trust')
+  expect((await (await command(snapshot)).json()).snapshot.trustedProjects).toEqual([])
+  await page.reload()
+  await button(page, '网页助手').click()
+  await button(page, '选择项目').click()
+  await expect(trust.locator('bdi')).toHaveText(git)
+  await clickCommand(trust.getByRole('button', { name: '取消' }), 'cancel_project_trust')
+  await expect(trust).toHaveCount(0)
   await worker.stop()
   await server.stop()
 })
@@ -310,6 +412,7 @@ if (process.platform === 'linux' && previous) {
     expect(report).not.toContain(reference)
     expect(report).not.toContain('fixture-only')
     const after = JSON.parse(report).snapshot
+    expect(after.trustedProjects).toEqual([])
     for (const field of ['providers', 'assistants', 'services', 'sessions', 'tasks', 'events', 'memories']) {
       expect(after[field]).toEqual(before[field])
     }

@@ -1,5 +1,5 @@
-//! Windows data and foreground project paths. Never resolve a user-supplied
-//! path through a junction, a network share or a Win32 device alias.
+//! Windows private storage, trusted program paths, and file ACL preservation.
+//! Project selection and trust use the shared project resolver separately.
 use std::{
     ffi::OsStr,
     fs::{self, File},
@@ -14,7 +14,7 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{GENERIC_ALL, GENERIC_WRITE, HLOCAL, LocalFree},
+        Foundation::{HLOCAL, LocalFree},
         Security::{
             ACCESS_ALLOWED_ACE, ACE_HEADER,
             Authorization::{
@@ -29,11 +29,9 @@ use windows_sys::{
             WinLocalSystemSid,
         },
         Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, DELETE, FILE_APPEND_DATA,
-            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-            FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetDriveTypeW,
-            GetFileInformationByHandle, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+            BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, GetDriveTypeW, GetFileInformationByHandle, READ_CONTROL,
         },
         System::{
             Com::CoTaskMemFree,
@@ -47,12 +45,6 @@ use windows_sys::{
 };
 
 const STORAGE: &str = "需要当前用户专属的本机数据目录，请检查文件权限和目录链接。";
-const PROJECT: &str = "请选择本机固定磁盘上的普通项目目录，不支持网络路径或目录链接。";
-const ACCESS: &str = "无法核对项目目录的所有者和访问权限，请检查目录权限。";
-const OWNER: &str = "无法确认当前用户拥有此目录，请选择本人拥有的本机项目目录。";
-const SHARED: &str =
-    "此目录向其他用户授予了写入权限，可能继承自上级目录。请选择非共享可写的项目目录。";
-const SCOPE: &str = "无法确认项目与千潭阁私有数据目录彼此独立，请检查上级目录权限。";
 const FILE_SECURITY: &str = "无法核对项目文件的所有者、所属组或访问权限，已停止写入。";
 
 fn wide(value: &OsStr) -> Vec<u16> {
@@ -278,17 +270,7 @@ impl User {
         }
     }
 
-    fn check_access(&self, file: &File, private: bool) -> Result<(), &'static str> {
-        const WRITE: u32 = GENERIC_WRITE
-            | GENERIC_ALL
-            | FILE_WRITE_DATA
-            | FILE_APPEND_DATA
-            | FILE_WRITE_ATTRIBUTES
-            | FILE_WRITE_EA
-            | FILE_DELETE_CHILD
-            | DELETE
-            | WRITE_DAC
-            | WRITE_OWNER;
+    fn check_private(&self, file: &File) -> Result<(), &'static str> {
         let (mut owner, mut acl, mut sd) = (null_mut(), null_mut(), null_mut());
         // SAFETY: Win32 supplies a self-contained security descriptor and
         // valid owner/DACL pointers. Keep it alive through the last SID check.
@@ -304,11 +286,11 @@ impl User {
                 &mut sd,
             ) != 0
             {
-                return Err(ACCESS);
+                return Err(STORAGE);
             }
             let _buffer = LocalBuffer(sd);
             if owner.is_null() || acl.is_null() {
-                return Err(ACCESS);
+                return Err(STORAGE);
             }
             // An elevated process may create files owned by Administrators.
             let mut member = 0;
@@ -317,26 +299,25 @@ impl User {
                     || CheckTokenMembership(null_mut(), owner, &mut member) == 0
                     || member == 0)
             {
-                return Err(OWNER);
+                return Err(STORAGE);
             }
             // Reject unknown ACE formats and any excessive grant, even if a
             // separate deny entry could mask it. Also check inheritable grants.
             for i in 0..(*acl).AceCount {
                 let mut raw = null_mut();
                 if GetAce(acl, i.into(), &mut raw) == 0 {
-                    return Err(ACCESS);
+                    return Err(STORAGE);
                 }
                 let header = &*raw.cast::<ACE_HEADER>();
                 match u32::from(header.AceType) {
                     ACCESS_DENIED_ACE_TYPE => continue,
                     ACCESS_ALLOWED_ACE_TYPE
                         if usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>() => {}
-                    _ => return Err(ACCESS),
+                    _ => return Err(STORAGE),
                 }
                 let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
                 let sid = (&raw mut (*ace).SidStart).cast();
-                if (private || (*ace).Mask & WRITE != 0)
-                    && EqualSid(sid, self.sid()) == 0
+                if EqualSid(sid, self.sid()) == 0
                     && ![
                         WinLocalSystemSid,
                         WinBuiltinAdministratorsSid,
@@ -346,7 +327,7 @@ impl User {
                     .iter()
                     .any(|&kind| IsWellKnownSid(sid, kind) != 0)
                 {
-                    return Err(SHARED);
+                    return Err(STORAGE);
                 }
             }
         }
@@ -355,12 +336,8 @@ impl User {
 }
 
 fn open_metadata(path: &Path) -> std::io::Result<File> {
-    open_attributes(path, READ_CONTROL)
-}
-
-fn open_attributes(path: &Path, extra_access: u32) -> std::io::Result<File> {
     File::options()
-        .access_mode(FILE_READ_ATTRIBUTES | extra_access)
+        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
 }
@@ -376,27 +353,6 @@ fn inspect(file: &File, dir: bool) -> Option<BY_HANDLE_FILE_INFORMATION> {
         return None;
     }
     Some(info)
-}
-
-fn file_identity(info: &BY_HANDLE_FILE_INFORMATION) -> (u64, u64) {
-    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    (u64::from(info.dwVolumeSerialNumber), index)
-}
-
-pub(crate) fn directory(dir: &Path) -> Result<(PathBuf, (u64, u64)), String> {
-    let path = checked_path(dir)
-        .filter(|p| p.parent().is_some())
-        .ok_or(PROJECT)?;
-    let file = open_metadata(&path).map_err(|_| ACCESS)?;
-    let info = inspect(&file, true).ok_or(PROJECT)?;
-    let identity = file_identity(&info);
-    if identity.1 == 0 {
-        return Err(PROJECT.into());
-    }
-    User::current()
-        .map_err(|_| ACCESS)?
-        .check_access(&file, false)?;
-    Ok((path, identity))
 }
 
 pub(crate) fn ensure_private(dir: &Path) -> Result<(), String> {
@@ -417,7 +373,7 @@ pub(crate) fn ensure_private(dir: &Path) -> Result<(), String> {
         return Err(STORAGE.into());
     }
     let dir = open_metadata(&path).map_err(|_| STORAGE)?;
-    if inspect(&dir, true).is_none() || user.check_access(&dir, true).is_err() {
+    if inspect(&dir, true).is_none() || user.check_private(&dir).is_err() {
         return Err(STORAGE.into());
     }
     Ok(())
@@ -431,20 +387,18 @@ pub(crate) fn private_directory(dir: &Path) -> bool {
         .and_then(|path| open_metadata(&path).ok())
         .is_some_and(|file| {
             inspect(&file, true).is_some()
-                && User::current().is_ok_and(|u| u.check_access(&file, true).is_ok())
+                && User::current().is_ok_and(|u| u.check_private(&file).is_ok())
         })
 }
 
 #[cfg(feature = "local-ipc")]
 pub(crate) fn private_file(file: &File) -> bool {
-    inspect(file, false).is_some()
-        && User::current().is_ok_and(|u| u.check_access(file, true).is_ok())
+    inspect(file, false).is_some() && User::current().is_ok_and(|u| u.check_private(file).is_ok())
 }
 
 pub(crate) fn check_files(dir: &Path, lock: &File) -> Result<(), String> {
     let user = User::current()?;
-    let valid =
-        |file: &File| inspect(file, false).is_some() && user.check_access(file, true).is_ok();
+    let valid = |file: &File| inspect(file, false).is_some() && user.check_private(file).is_ok();
     if !valid(lock) {
         return Err(STORAGE.into());
     }
@@ -454,46 +408,6 @@ pub(crate) fn check_files(dir: &Path, lock: &File) -> Result<(), String> {
             Err(e) if e.kind() == ErrorKind::NotFound => (),
             Ok(file) if valid(&file) => (),
             _ => return Err(STORAGE.into()),
-        }
-    }
-    Ok(())
-}
-
-// Do not put the app's private profile inside the chosen project or let
-// an app-internal folder become the project. Compare file IDs, including
-// short-name aliases, instead of case-sensitive path strings.
-pub(crate) fn check_project_scope(dir: &Path, identity: (u64, u64)) -> Result<(), String> {
-    let app = local_app_data()?.join("com.water555.thousandponds");
-    check_scope(dir, identity, &app)
-}
-
-fn check_scope(dir: &Path, identity: (u64, u64), app: &Path) -> Result<(), String> {
-    if !local_path(app) {
-        return Err(SCOPE.into());
-    }
-    let id = |path: &Path| -> Result<(u64, u64), String> {
-        // Only compare identities here. A user can own the project and read
-        // ancestor attributes without permission to read an ancestor's DACL.
-        // directory() still requires READ_CONTROL on the selected root.
-        let file = open_attributes(path, 0).map_err(|_| SCOPE)?;
-        let info = inspect(&file, true).ok_or(SCOPE)?;
-        let id = file_identity(&info);
-        if id.1 == 0 {
-            return Err(SCOPE.into());
-        }
-        Ok(id)
-    };
-    for ancestor in app.ancestors() {
-        if ancestor.try_exists().map_err(|_| SCOPE)? && id(ancestor)? == identity {
-            return Err(SCOPE.into());
-        }
-    }
-    if app.try_exists().map_err(|_| SCOPE)? {
-        let app_id = id(app)?;
-        for ancestor in dir.ancestors() {
-            if id(ancestor)? == app_id {
-                return Err(SCOPE.into());
-            }
         }
     }
     Ok(())
@@ -522,7 +436,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reject_remote_device_ambiguous_and_spoofed_names_before_io() {
+    fn private_storage_rejects_remote_device_ambiguous_and_spoofed_names_before_io() {
         for path in [
             "",
             "relative",
@@ -550,26 +464,18 @@ mod tests {
     }
 
     #[test]
-    fn private_directory_supports_unicode_and_detects_replacement() {
+    fn private_directory_supports_unicode() {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("项目 & 100% (a)");
         ensure_private(&project).unwrap();
-        let (path, identity) = directory(&project).unwrap();
         assert!(local_path(&project.join(r"future\missing.json")));
-        assert_eq!(
-            directory(&path.canonicalize().unwrap()).unwrap().1,
-            identity
-        );
-        fs::rename(&path, temp.path().join("old")).unwrap();
-        ensure_private(&project).unwrap();
-        assert_ne!(directory(&project).unwrap().1, identity);
-        assert!(directory(path.ancestors().last().unwrap()).is_err());
+        ensure_private(&project.canonicalize().unwrap()).unwrap();
     }
 
     #[test]
     fn staged_security_matches_inherited_but_not_protected_file_rules() {
         use windows_sys::Win32::{
-            Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE},
+            Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
             Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL},
         };
 
@@ -606,22 +512,6 @@ mod tests {
             File::from_raw_handle(handle)
         };
         assert!(file_security(&protected).unwrap() != expected);
-    }
-
-    #[test]
-    fn reject_projects_above_or_inside_the_private_profile() {
-        let temp = tempfile::tempdir().unwrap();
-        let parent = temp.path().join("data");
-        let app = parent.join("app");
-        let child = app.join("terminal-v1");
-        let other = temp.path().join("sibling");
-        for path in [&parent, &app, &child, &other] {
-            ensure_private(path).unwrap();
-        }
-        for path in [&parent, &app, &child] {
-            assert!(check_scope(path, directory(path).unwrap().1, &app).is_err());
-        }
-        check_scope(&other, directory(&other).unwrap().1, &app).unwrap();
     }
 
     #[test]

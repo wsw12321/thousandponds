@@ -28,6 +28,7 @@ export type Modal =
   | { name: 'record'; owner?: ID }
   | { name: 'settings' }
   | { name: 'processes' }
+  | { name: 'trust'; project: Project; select: (project: Project) => void }
   | { name: 'project'; project: Project; command: Extract<Write, { op: 'submit' }>; then: (id: ID | null) => void }
   | { name: 'review'; approval: ProjectApproval }
   | { name: 'preapproval'; treeId: ID }
@@ -135,6 +136,13 @@ export function usePonds() {
   function show(next: Modal | null) {
     if (lock.current) return
     setError('')
+    if (!next && modal?.name === 'trust') {
+      // Finish cancellation before exposing the draft again. A stale ID or
+      // disconnected executor must not trap the user in the trust prompt.
+      void write({ op: 'cancel_project_trust', projectId: modal.project.id }, '')
+        .finally(() => setModal(null))
+      return
+    }
     setModal(next)
   }
   function go(next: View) {
@@ -161,10 +169,12 @@ export function usePonds() {
       if (!reply.ok) setError(reply.error)
       else if (!('project' in reply)) throw Error()
       else if (reply.project !== null) {
-        const { id, path, paths } = reply.project
-        if (!id || !path || !Array.isArray(paths) || paths[0] !== path ||
-          paths.some((p) => typeof p !== 'string' || !p)) throw Error()
-        select(reply.project)
+        const { id, path, paths, pendingTrust } = reply.project
+        if (typeof id !== 'string' || !id || !path || !Array.isArray(paths) || paths[0] !== path ||
+          paths.some((p) => typeof p !== 'string' || !p) ||
+          !Array.isArray(pendingTrust) || pendingTrust.some((p) => !paths.includes(p))) throw Error()
+        if (pendingTrust.length) setModal({ name: 'trust', project: reply.project, select })
+        else select(reply.project)
       }
     } catch {
       setError('无法确认项目目录，请重新选择。')
@@ -188,7 +198,8 @@ export function usePonds() {
         setError(reply.error)
         return
       }
-      if (!('id' in reply) || (request.op === 'open_interactive' && reply.id !== null)) throw Error()
+      if (!('id' in reply) || (request.op === 'open_interactive' && reply.id !== null) ||
+        (request.op === 'confirm_project_trust' && reply.id !== request.projectId)) throw Error()
       id = reply.id
       await refresh()
     } catch {

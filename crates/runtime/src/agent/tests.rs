@@ -622,6 +622,15 @@ fn send(desktop: &Desktop, req: Value) -> Value {
     data
 }
 
+fn confirm_project(desktop: &Desktop, selected: &Value) {
+    if selected["pendingTrust"] != json!([]) {
+        send(
+            desktop,
+            json!({"op":"confirm_project_trust","projectId": selected["id"]}),
+        );
+    }
+}
+
 fn loopback_desktop(dir: &Path, gateway: &Gateway) -> Desktop {
     use crate::{app::Autostart, cli::CliGrants, credentials::Vault, worker::Runtime};
     use std::sync::Arc;

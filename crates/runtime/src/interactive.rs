@@ -1,6 +1,6 @@
 //! A person at a foreground terminal operates the original CLI. No task, transcript,
 //! customer credentials, shell command or file selection crosses the desktop IPC.
-use crate::cli;
+use crate::{cli, project::directory};
 use std::{
     env,
     ffi::OsString,
@@ -28,16 +28,16 @@ pub(crate) use terminal::Job as WindowsJob;
 #[cfg(windows)]
 mod windows_policy;
 #[cfg(windows)]
-use crate::windows_storage::directory;
-#[cfg(windows)]
 use windows_environment::environment;
 #[cfg(windows)]
 pub use windows_environment::windows_helper_environment;
 #[cfg(all(test, unix))]
 mod tests;
 
-#[cfg(unix)]
-const BAD_DIR: &str = "请选择本人拥有、非公开可写的本机项目目录。";
+/// The GUI binds its confirmed target across the terminal handoff. This
+/// value never grants trust and is cleared before starting a vendor CLI.
+pub const PROJECT_IDENTITY: &str = "THOUSANDPONDS_PROJECT_IDENTITY";
+const CHANGED: &str = "项目目录已变化，请重新选择。";
 const BAD_REQUEST: &str = "请明确选择交互工具、连接方式与工作目录。";
 const BAD_PROFILE: &str = "无法建立本次私有配置，已停止。";
 
@@ -59,7 +59,7 @@ struct Launch {
     mode: Mode,
     executable: PathBuf,
     dir: PathBuf,
-    identity: (u64, u64),
+    identity: String,
 }
 
 fn safe_text(name: &str) -> bool {
@@ -70,23 +70,13 @@ fn safe_text(name: &str) -> bool {
     })
 }
 
-#[cfg(unix)]
-fn directory(dir: &Path) -> Result<(PathBuf, (u64, u64)), String> {
-    use std::os::unix::fs::MetadataExt;
-    if !dir.is_absolute() || !dir.to_str().is_some_and(safe_text) {
-        return Err(BAD_DIR.into());
+/// Keep control characters and bidirectional overrides out of the native
+/// confirmation and the terminal without excluding legal directory names.
+pub fn display_directory(path: &Path) -> String {
+    match path.to_str() {
+        Some(text) if safe_text(text) => text.to_owned(),
+        _ => format!("{path:?}"),
     }
-    let path = dir.canonicalize().map_err(|_| BAD_DIR)?;
-    let meta = fs::metadata(&path).map_err(|_| BAD_DIR)?;
-    if !meta.is_dir()
-        || path.parent().is_none()
-        || !path.to_str().is_some_and(safe_text)
-        || meta.mode() & 0o002 != 0
-        || meta.uid() != unsafe { libc::geteuid() }
-    {
-        return Err(BAD_DIR.into());
-    }
-    Ok((path, (meta.dev(), meta.ino())))
 }
 
 fn selection(backend: &str, mode: &str) -> Result<(Backend, Mode), String> {
@@ -107,8 +97,6 @@ fn selection(backend: &str, mode: &str) -> Result<(Backend, Mode), String> {
 fn prepare(backend: &str, mode: &str, dir: &Path) -> Result<Launch, String> {
     let (backend, mode) = selection(backend, mode)?;
     let (dir, identity) = directory(dir)?;
-    #[cfg(windows)]
-    crate::windows_storage::check_project_scope(&dir, identity)?;
     let executable = cli::verified_native(backend).map_err(|e| e.to_string())?;
     Ok(Launch {
         backend,
@@ -120,8 +108,8 @@ fn prepare(backend: &str, mode: &str, dir: &Path) -> Result<Launch, String> {
 }
 
 /// Cheap state is never treated as authority. The terminal process checks again.
-pub fn check(backend: &str, mode: &str, dir: &Path) -> Result<(), String> {
-    prepare(backend, mode, dir).map(drop)
+pub fn check(backend: &str, mode: &str, dir: &Path, identity: &str) -> Result<(), String> {
+    prepare(backend, mode, dir)?.check_target(dir, identity)
 }
 
 pub(crate) fn agent_command(binary: &Path, root: &Path) -> Result<Command, String> {
@@ -243,6 +231,13 @@ fn environment(
 }
 
 impl Launch {
+    fn check_target(&self, expected: &Path, identity: &str) -> Result<(), String> {
+        if self.dir != expected || self.identity != identity {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
     fn command(&self, api: Option<&Api<'_>>) -> Result<Command, String> {
         if api.is_some() != (self.mode == Mode::Api) {
             return Err(BAD_REQUEST.into());
@@ -280,14 +275,13 @@ impl Launch {
             token: &guard.token,
         });
         let cmd = self.command(api.as_ref())?;
-        if directory(&self.dir)? != (self.dir.clone(), self.identity) {
-            return Err("项目目录已变化，请重新选择。".into());
-        }
         #[cfg(unix)]
         cli::verify_native(&self.executable, self.backend).map_err(|e| e.to_string())?;
         #[cfg(windows)]
         let _verified_files =
             cli::verify_native(&self.executable, self.backend).map_err(|e| e.to_string())?;
+        let (target, identity) = directory(&self.dir)?;
+        self.check_target(&target, &identity)?;
         tty.run(
             cmd,
             self.backend,
@@ -300,7 +294,7 @@ impl Launch {
         eprintln!(
             "千潭阁 · {}\n工作目录  {}",
             self.backend.as_str(),
-            self.dir.display()
+            display_directory(&self.dir)
         );
         eprintln!(
             "仅限本人获授权的可信项目。原版工具可能读取其他文件、运行项目配置、向服务方发送代码并产生多次费用。请在原版界面逐项核对权限。"
@@ -379,6 +373,11 @@ pub fn terminal_main(args: Vec<OsString>) -> i32 {
             mode.to_str().ok_or(BAD_REQUEST)?,
             Path::new(dir),
         )?;
+        // A direct --native-tui launch still requires foreground consent and
+        // cannot create or modify a stored trust entry.
+        if let Some(identity) = env::var_os(PROJECT_IDENTITY) {
+            launch.check_target(Path::new(dir), identity.to_str().ok_or(CHANGED)?)?;
+        }
         launch.interact(&tty)
     })();
     match result {
