@@ -145,6 +145,15 @@ enum Request {
         id: String,
         answer: String,
     },
+    ConfirmProjectTrust {
+        project_id: String,
+    },
+    CancelProjectTrust {
+        project_id: String,
+    },
+    RevokeProjectTrust {
+        id: String,
+    },
     RevokePreapproval {
         tree_id: String,
     },
@@ -215,6 +224,9 @@ pub fn browser_command_allowed(value: &Value) -> bool {
             | Retry { .. }
             | AnswerQuestion { .. }
             | ReviewProject { .. }
+            | ConfirmProjectTrust { .. }
+            | CancelProjectTrust { .. }
+            | RevokeProjectTrust { .. }
             | RevokePreapproval { .. }
             | AddMemory { .. }
             | ReviewMemory { .. }
@@ -276,7 +288,6 @@ pub struct Desktop {
     login: Box<dyn Autostart>,
     cli: Box<dyn CliSubmission>,
     // Keep the lock until all workers and CLI grants have been dropped.
-    storage: PathBuf,
     _lock: File,
 }
 
@@ -390,7 +401,6 @@ impl Desktop {
             vault,
             cli,
             login: Box::new(login),
-            storage: dir.canonicalize().map_err(|_| INVALID)?,
             _lock: lock,
         })
     }
@@ -398,39 +408,31 @@ impl Desktop {
     /// Only the native directory picker supplies a path. WebView messages
     /// can reference its opaque selection but cannot provide an arbitrary cwd.
     pub fn select_project(&self, path: &Path) -> Result<Value, String> {
-        let _active = self.worker.begin_mutation()?;
-        self.check_storage(path)?;
-        self.worker.projects().select(path)
+        self.select_projects(&[path.to_owned()])
     }
 
     pub fn select_projects(&self, paths: &[PathBuf]) -> Result<Value, String> {
         let _active = self.worker.begin_mutation()?;
-        for path in paths {
-            self.check_storage(path)?;
-        }
-        self.worker.projects().select_many(paths)
+        self.worker.projects().pick(&self.store, None, paths)
     }
 
     pub fn append_projects(&self, previous_id: &str, paths: &[PathBuf]) -> Result<Value, String> {
         let _active = self.worker.begin_mutation()?;
-        for path in paths {
-            self.check_storage(path)?;
-        }
-        self.worker.projects().append(previous_id, paths)
+        self.worker
+            .projects()
+            .pick(&self.store, Some(previous_id), paths)
     }
 
-    fn check_storage(&self, path: &Path) -> Result<(), String> {
-        // Even a legitimate picker selection must never include our SQLite
-        // files, private credentials or their parent directory.
-        #[cfg(windows)]
-        crate::windows_storage::directory(path)?;
-        let selected = path
-            .canonicalize()
-            .map_err(|_| "项目目录已失效，请重新选择。")?;
-        if selected.starts_with(&self.storage) || self.storage.starts_with(selected) {
-            return Err("项目不能包含千潭阁私有数据目录，或位于该目录内。".into());
-        }
-        Ok(())
+    /// Only the native terminal picker can supply a path and show this dialog.
+    pub fn trust_interactive(
+        &self,
+        path: &Path,
+        confirm: impl FnOnce(&Path) -> bool,
+    ) -> Result<(PathBuf, String), String> {
+        let _active = self.worker.begin_mutation()?;
+        self.worker
+            .projects()
+            .trust_interactive(&self.store, path, confirm)
     }
 
     #[cfg(test)]
@@ -510,6 +512,7 @@ impl Desktop {
                 let mut view = serde_json::to_value(db.snapshot().map_err(|e| e.to_string())?)
                     .map_err(|_| "无法读取本地数据。")?;
                 let projects = self.worker.projects();
+                view["trustedProjects"] = json!(db.trusted_projects().map_err(|e| e.to_string())?);
                 view["projectApprovals"] = projects.inbox.pending(db);
                 view["reviewHistory"] = projects.inbox.history();
                 view["preapprovals"] = projects.preapprovals();
@@ -696,6 +699,20 @@ impl Desktop {
                 )?;
                 None
             }
+            ConfirmProjectTrust { project_id } => {
+                self.worker.projects().decide_trust(db, &project_id, true)?;
+                Some(project_id)
+            }
+            CancelProjectTrust { project_id } => {
+                self.worker
+                    .projects()
+                    .decide_trust(db, &project_id, false)?;
+                None
+            }
+            RevokeProjectTrust { id } => {
+                self.worker.projects().revoke_trust(db, &id)?;
+                None
+            }
             RevokePreapproval { tree_id } => {
                 self.worker.projects().revoke(db, &tree_id)?;
                 None
@@ -784,6 +801,10 @@ mod tests {
             json!({"op":"snapshot","extra":null}),
             json!({"op":"pick_project","previousProjectId":"x"}),
             json!({"op":"pick_project","path":"/"}),
+            json!({"op":"confirm_project_trust","projectId":"x","path":"/"}),
+            json!({"op":"confirm_project_trust","projectId":null}),
+            json!({"op":"revoke_project_trust","path":"/"}),
+            json!({"op":"trust_directory","path":"/"}),
             json!({"op":"submit","assistantId":"a","serviceId":"s","sessionId":null,
                 "prompt":"p","authorized":true}),
             json!({"op":"submit_cli","assistantId":"a","backend":"codex","model":"m",

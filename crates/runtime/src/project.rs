@@ -5,6 +5,8 @@ mod policy;
 pub(crate) use policy::Preapproval;
 use policy::{Operation, Policy};
 mod sandbox;
+mod trust;
+pub(crate) use trust::directory;
 #[cfg(test)]
 mod tests;
 
@@ -13,7 +15,7 @@ use files::Root;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 use thousandponds_core::{CodexMode, Lease, MAX_ROUNDS, Store, Task};
@@ -101,7 +103,8 @@ struct Grant {
 
 #[derive(Default)]
 struct Registry {
-    selected: Option<(String, Roots)>,
+    selected: Option<trust::Selection>,
+    pending: Option<trust::Selection>,
     grants: HashMap<String, Grant>,
 }
 
@@ -114,43 +117,6 @@ pub(crate) struct Projects {
 }
 
 impl Projects {
-    pub fn select(&self, path: &Path) -> std::result::Result<Value, String> {
-        self.select_many(&[path.to_owned()])
-    }
-
-    pub fn select_many(&self, paths: &[PathBuf]) -> std::result::Result<Value, String> {
-        self.pick(None, paths)
-    }
-
-    pub fn append(&self, previous: &str, paths: &[PathBuf]) -> std::result::Result<Value, String> {
-        self.pick(Some(previous), paths)
-    }
-
-    fn pick(
-        &self,
-        previous: Option<&str>,
-        paths: &[PathBuf],
-    ) -> std::result::Result<Value, String> {
-        let mut registry = self.registry.lock().map_err(|_| EXPIRED)?;
-        let mut roots = match previous {
-            None => Roots::default(),
-            Some(key) => registry
-                .selected
-                .as_ref()
-                .filter(|(id, _)| key == id)
-                .ok_or(EXPIRED)?
-                .1
-                .clone(),
-        };
-        roots.extend(paths)?;
-        // Mint a new selection even when appending. A previously displayed
-        // consent must not authorize a larger set of roots.
-        let id = Uuid::new_v4().to_string();
-        let view = json!({"id": id, "path":roots.0[0].path(), "paths":roots.paths()});
-        registry.selected = Some((id, roots));
-        Ok(view)
-    }
-
     pub fn submit(
         &self,
         id: String,
@@ -162,25 +128,25 @@ impl Projects {
         // Hold the registry lock across the database commit. A fast worker
         // must not see the marker before its in-memory capability is ready.
         let mut registry = self.registry.lock().map_err(|_| EXPIRED)?;
-        let (_, roots) = registry
+        let selection = registry
             .selected
             .as_ref()
-            .filter(|(key, _)| key == &id)
+            .filter(|s| s.id == id)
             .ok_or(EXPIRED)?;
+        let roots = selection.bind(store)?;
         // A legacy sender only knows about the first displayed directory.
         if !multi_root_confirmed && roots.0.len() > 1 {
             return Err("请核对全部项目目录和本次 Codex 授权。".into());
         }
-        roots.check()?;
         let policy = match (policy, roots.0.as_slice()) {
             (None, _) => None,
             (Some(policy), [root]) => Some(policy.bind(root)?),
             (Some(_), _) => return Err("限时预授权仅支持单目录项目。".into()),
         };
-        let roots = roots.clone();
         let nonce = Uuid::new_v4().to_string();
         let task = submit(&nonce).map_err(|e| e.to_string())?;
         registry.selected = None;
+        registry.pending = None;
         registry.grants.insert(
             nonce,
             Grant {

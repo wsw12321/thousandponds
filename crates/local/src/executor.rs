@@ -22,7 +22,7 @@ impl Autostart for NoLogin {
 struct Executor {
     host: Desktop,
     // Native choices are held by the runtime. Hand out each opaque ID at most
-    // once. Replacing a choice invalidates the previous ID in the runtime.
+    // once. A pending choice only replaces the previous draft after trust.
     selection: Mutex<Option<Value>>,
 }
 
@@ -71,7 +71,9 @@ pub fn run_executor(host: Desktop, dir: &Path, projects: &[PathBuf]) -> Result<(
             && let Some(exec) = admin.upgrade()
         {
             match exec.select(&[PathBuf::from(path)]) {
-                Ok(()) => eprintln!("已选择目录，请在网页领取并核对本次授权。"),
+                Ok(()) => {
+                    eprintln!("已选择目录，请在网页核对实际路径和信任状态。发送任务时需另行授权。")
+                }
                 Err(message) => eprintln!("{message}"),
             }
         } else {

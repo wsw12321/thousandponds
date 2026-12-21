@@ -355,10 +355,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        let id = projects.select(path).unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let id = super::super::tests::pick_confirmed(projects, db, path);
         assert!(
             projects
                 .submit(
