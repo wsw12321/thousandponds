@@ -5,7 +5,7 @@ mod policy;
 pub(crate) use policy::Preapproval;
 use policy::{Operation, Policy};
 mod sandbox;
-mod trust;
+pub(crate) mod trust;
 pub(crate) use trust::directory;
 #[cfg(test)]
 mod tests;

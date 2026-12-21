@@ -1,6 +1,6 @@
 //! A picker result is a proposal. Only the owner can confirm the exact
 //! displayed targets. Trust records are independent of one-use task grants.
-use super::{EXPIRED, MAX_ROOTS, Projects, Roots, files};
+use super::{EXPIRED, MAX_ROOTS, Projects, Registry, Roots, files};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use thousandponds_core::{Store, TrustedProject};
@@ -140,24 +140,16 @@ impl Selection {
     }
 }
 
-impl Projects {
-    pub fn pick(
-        &self,
-        db: &Store,
-        previous: Option<&str>,
-        paths: &[PathBuf],
-    ) -> Result<Value, String> {
-        let mut registry = self.registry.lock().map_err(|_| EXPIRED)?;
-        let mut choices = match previous {
-            None => Vec::new(),
-            Some(key) => registry
-                .selected
-                .as_ref()
-                .filter(|s| s.id == key)
-                .ok_or(EXPIRED)?
-                .choices
-                .clone(),
-        };
+/// The executor can resolve a console selection well before the user asks
+/// for it in the browser. Keep only those targets here, never a trust decision.
+pub struct PreparedProjects(Vec<Choice>);
+
+impl PreparedProjects {
+    pub fn new(paths: &[PathBuf]) -> Result<Self, String> {
+        Self::extend(Vec::new(), paths)
+    }
+
+    fn extend(mut choices: Vec<Choice>, paths: &[PathBuf]) -> Result<Self, String> {
         if paths.is_empty() || paths.len() > MAX_ROOTS - choices.len() {
             return Err(format!("一个项目请选择 1 到 {MAX_ROOTS} 个目录。"));
         }
@@ -171,9 +163,13 @@ impl Projects {
             }
             choices.push(next);
         }
+        Ok(Self(choices))
+    }
+
+    fn present(self, registry: &mut Registry, db: &Store) -> Result<Value, String> {
         let mut selection = Selection {
             id: Uuid::new_v4().to_string(),
-            choices,
+            choices: self.0,
             pending: Vec::new(),
         };
         selection.pending = selection.missing(db)?;
@@ -188,6 +184,33 @@ impl Projects {
             registry.pending = Some(selection);
         }
         Ok(view)
+    }
+}
+
+impl Projects {
+    pub fn pick(
+        &self,
+        db: &Store,
+        previous: Option<&str>,
+        paths: &[PathBuf],
+    ) -> Result<Value, String> {
+        let Some(key) = previous else {
+            return self.claim(db, PreparedProjects::new(paths)?);
+        };
+        let mut registry = self.registry.lock().map_err(|_| EXPIRED)?;
+        let choices = registry
+            .selected
+            .as_ref()
+            .filter(|s| s.id == key)
+            .ok_or(EXPIRED)?
+            .choices
+            .clone();
+        PreparedProjects::extend(choices, paths)?.present(&mut registry, db)
+    }
+
+    pub fn claim(&self, db: &Store, projects: PreparedProjects) -> Result<Value, String> {
+        let mut registry = self.registry.lock().map_err(|_| EXPIRED)?;
+        projects.present(&mut registry, db)
     }
 
     pub fn decide_trust(&self, db: &Store, id: &str, confirm: bool) -> Result<(), String> {

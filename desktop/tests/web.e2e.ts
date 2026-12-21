@@ -331,6 +331,8 @@ test('共享目录取消与信任、离线逐项审批、正式执行端重启�
   await expect(trust.locator('bdi')).toHaveText(sibling)
   await clickCommand(trust.getByRole('button', { name: '取消' }), 'cancel_project_trust')
 
+  // Preselect while inherited trust is active, then revoke it before pickup.
+  await worker.project(git)
   await button(page, '全局设置').click()
   const trusted = page.getByRole('region', { name: '已信任的项目目录' })
   await expect(trusted.locator('bdi')).toHaveText([plain])
@@ -338,7 +340,6 @@ test('共享目录取消与信任、离线逐项审批、正式执行端重启�
   expect((await (await command(snapshot)).json()).snapshot.trustedProjects).toEqual([])
   await page.reload()
   await button(page, '网页助手').click()
-  await worker.project(git)
   await button(page, '选择项目').click()
   await expect(trust.locator('bdi')).toHaveText(git)
   await clickCommand(trust.getByRole('button', { name: '取消' }), 'cancel_project_trust')

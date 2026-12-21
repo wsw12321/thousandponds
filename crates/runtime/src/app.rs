@@ -19,6 +19,9 @@ mod connect;
 mod providers;
 use providers::ProviderForm;
 
+#[cfg(feature = "local-ipc")]
+pub use crate::project::trust::PreparedProjects;
+
 use crate::{
     cli::{self, CliGrants},
     credentials::{ApiKey, Keychain, Vault},
@@ -414,6 +417,12 @@ impl Desktop {
     pub fn select_projects(&self, paths: &[PathBuf]) -> Result<Value, String> {
         let _active = self.worker.begin_mutation()?;
         self.worker.projects().pick(&self.store, None, paths)
+    }
+
+    #[cfg(feature = "local-ipc")]
+    pub fn claim_projects(&self, projects: PreparedProjects) -> Result<Value, String> {
+        let _active = self.worker.begin_mutation()?;
+        self.worker.projects().claim(&self.store, projects)
     }
 
     pub fn append_projects(&self, previous_id: &str, paths: &[PathBuf]) -> Result<Value, String> {

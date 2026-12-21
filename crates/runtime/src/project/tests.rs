@@ -345,10 +345,12 @@ fn links_and_replaced_directories_never_transfer_trust() {
     pick_confirmed(&projects, &db, &parent);
     let pick = |path: &Path| projects.pick(&db, None, &[path.to_owned()]).unwrap();
     symlink(&outside, &alias).unwrap();
+    let offer = trust::PreparedProjects::new(std::slice::from_ref(&alias)).unwrap();
     let pending = pick(&alias);
     assert_eq!(pending["pendingTrust"], json!([outside]));
     fs::remove_file(&alias).unwrap();
     symlink(&child, &alias).unwrap();
+    assert!(projects.claim(&db, offer).is_err());
     assert!(
         projects
             .decide_trust(&db, pending["id"].as_str().unwrap(), true)
