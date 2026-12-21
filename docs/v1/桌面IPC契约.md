@@ -31,6 +31,8 @@ type Request =
   | { op: 'install_update', channel: UpdateChannel, version: string, authorized: true }
   | { op: 'snapshot' }
   | { op: 'pick_project', previousProjectId?: ID }
+  | { op: 'confirm_project_trust' | 'cancel_project_trust', projectId: ID }
+  | { op: 'revoke_project_trust', id: ID }
   | { op: 'review_project', id: ID, approved: boolean }
   | { op: 'answer_question', id: ID, answer: string }
   | { op: 'revoke_preapproval', treeId: ID }
@@ -57,17 +59,18 @@ type Request =
   | { op: 'set_autostart', enabled: boolean }
 
 type Reply =
-  | { ok: true, project: {id: ID, path: string, paths: string[]} | null }
+  | { ok: true, project: {id: ID, path: string, paths: string[], pendingTrust: string[]} | null }
   | { ok: true, connectionId: ID, redirectOrigin: string } // start_connect
   | { ok: true, connectModels: string[] | null } // connect_status，null 表示等待中
   | { ok: true, models: string[] } // 仅 fetch_models
   | { ok: true, update: UpdateStatus }
   | { ok: true, snapshot: Snapshot } // 仅 snapshot
-  | { ok: true, id: ID|null }        // 写操作返回新建 ID，其他 null
+  | { ok: true, id: ID|null }        // 新建 ID、确认信任的项目选择 ID 或 null
   | { ok: false, error: string }     // 可读中文。IPC 连接中断也可能 reject，不自动补发写操作
 
 type Snapshot = {
   codexSource: 'bundled' | 'local'
+  trustedProjects: {id: ID, path: string}[]
   codexProcesses: {
     id: number, taskId: ID, source: 'bundled' | 'local', pid: number|null,
     startedAt: number, endedAt: number|null, exitCode: number|null,
@@ -96,7 +99,7 @@ type Snapshot = {
 - [软件更新](桌面更新.md)由主进程单独处理。自动读取 `update_status` 只获取进程内状态。检查、切换、下载并安装、打开固定发布页都需用户操作。通道切换清除旧候选。安装须匹配已经验签的候选。网络或校验失败会返回 `phase: 'failed'`，非法请求返回 `ok: false`。成功交给 Windows NSIS 或重启 Linux AppImage 后，原进程不再应答。界面不得依赖成功回执或自动补发。主窗口没有 updater 或 opener 插件权限。
 - 仅 `availability: 'ready'` 允许检查和安装。Linux 的 `linux_manual` 表示安装方式或架构不支持，提示使用原包管理器或手动升级。`appimage_unavailable` 表示无法确认 AppImage 的运行方式、路径或权限安全。两种情况都保留发布页入口，禁止显示“已是最新版本”。WebView 不接收或指定安装路径、更新地址、公钥或启动参数。
 - Windows 主窗口仅允许 WebView2 内置文档 `http://tauri.localhost/` 或其 `index.html`。Windows 原生后端返回 `cliTextSupported: false` 并拒绝单次文本任务 `submit_cli`。此限制不影响 `submit` 使用[内置 Codex 助手](内置Codex助手.md)。
-- [交互式 CLI](交互式CLI使用与验收.md)仅由本人点击启动。本次选择或更改工具、模式后均需确认。主进程仅接收上列四个字段。选目录由 Rust 调用原生对话框，WebView 不获得文件系统、终端或对话框插件权限。返回 `{ok:true,id:null}` 只表示启动请求已提交。取消或失败返回非敏感提示，不自动重试。目录、服务、密钥、模型、开发内容和结果不经此 IPC，也不产生数据库事件。
+- [交互式 CLI](交互式CLI使用与验收.md)仅由本人点击启动。本次选择或更改工具、模式后均需确认。主进程仅接收上列四个字段。选目录及信任确认由 Rust 调用原生对话框，WebView 不获得文件系统、终端或对话框插件权限。返回 `{ok:true,id:null}` 只表示启动请求已提交。取消或失败不自动重试。明确确认的目录可在 `snapshot.trustedProjects` 查看。服务、密钥、模型、开发内容和结果不经此 IPC，也不产生数据库事件。
 - 初始化、写后及窗口恢复时刷新 `snapshot`。窗口可见且有活动进程记录或排队、运行、等待任务时，约每 300 毫秒轮询一次，其他可见时段约每 2.5 秒一次。读请求串行，写操作等待在途读结束。时间戳为 Unix 毫秒，数组顺序及字段含义见[核心接口契约](核心接口契约.md)。
 - `codexProcesses` 先列活动记录，再列最近 64 条结束记录。按 `endedAt === null` 判断记录是否仍活动。`waiting` 表示进程已完成分派，任务可在之后恢复。每次尝试的 `id` 在本次后台运行中唯一。侧栏按 `taskId` 查任务的 `assistantId`，只列已有 PID、运行状态或退出码佐证的进程。详情从当前快照读取，刷新时复核记录编号、任务编号与开始时间。事件和审阅只关联到任务。查看进程不发送写请求。
 - `snapshot.live` 映射任务 ID 到当前累计的可见输出。前端按任务 ID 替换预览内容，优先显示 `task.result`。工作线程结束本次执行时清理预览，包含挂起等待子任务的情形。任务快速结束或 Chat Completions、Claude Messages 返回普通 JSON 时可能没有中间文本。Responses 直连要求供应商支持 [Codex 原生流式事件](内置Codex助手.md)。工具进度从 `events` 中的 `kind='tool'` 读取，子任务按 `parentId` 关联。预览不作为工具授权或持久化结果。
@@ -106,7 +109,10 @@ type Snapshot = {
 - `fetch_models` 仅在用户点击时发起 GET 请求，成功返回去重后的模型 ID。新建时 `id: null`，编辑时传已有供应商 ID。仅当协议和标准化后的端点都不变时，才可传空密钥复用该供应商的凭证。保存前由后端检查默认模型在列表中、所有在用模型仍可选。快照不含密钥和凭证引用。
 - `save_provider` 返回供应商 ID。创建助手省略供应商或模型时使用相应默认值。创建或首次绑定模型时，界面按全局偏好预选管理授权并显式传入 `allowDelegation`，用户可取消。兼容旧调用方，`create_assistant` 缺少此字段时宿主仍按 `false` 处理。未配置供应商可先创建未绑定助手。更改全局默认值不影响已有绑定。`bind_provider` 在同水系内按供应商、模型和授权复用活动版本。更换地址、协议或密钥时轮换受影响的服务版本。
 - `create_assistant` 返回助手 ID，兼容旧版的 `configure` 返回服务 ID，`submit` 和 `submit_cli` 返回任务 ID，`add_memory` 返回记忆 ID。普通聊天点击「发送」或使用发送快捷键即提交 `authorized: true`，不再逐条弹窗。宿主拒绝缺少标记或标记为假的提交。
-- `pick_project` 通过原生多选返回一次性标识、首个展示路径和有序的全部路径，取消返回空值。指定 `previousProjectId` 时仅可追加新一轮原生选择，成功后原标识作废。项目提交需同时提供匹配的 `projectId` 和 `projectAuthorized: true`，另需原有的服务授权。缺字段、空值或不匹配直接拒绝。两字段均省略时只允许原有受限聊天。请求不能直接指定项目根目录、任意命令或自定义启动参数。
+- `pick_project` 通过原生多选返回一次性标识、首个实际路径和有序的全部实际路径，取消选择返回 `project: null`。指定 `previousProjectId` 可以追加新一轮原生选择。追加生效后原标识作废。[网页端](本地执行端与网页服务.md#权限和平台)只领取执行端预选的目录，不接受追加参数。
+- `pendingTrust` 列出还需本人确认的实际路径。非空时不能提交该选择。用户核对并确认后，`confirm_project_trust` 用本次选择的 `projectId` 复核目标并保存信任，返回同一标识。取消时 `cancel_project_trust` 作废待确认选择，返回 `id: null`。这些请求都不接受路径。
+- `snapshot.trustedProjects` 仅列出明确确认的目录。`revoke_project_trust` 使用该列表中的记录 ID，返回 `id: null`。提交时按实际路径组件和目录身份重新核对[目录信任](内置Codex助手.md#目录信任)。撤销不取消已提交的任务。模型工具没有选择、确认或撤销信任的入口。
+- 项目提交需同时提供匹配的 `projectId` 和 `projectAuthorized: true`，另需原有的服务授权。缺字段、空值或不匹配直接拒绝。两字段均省略时只允许原有受限聊天。请求不能直接指定项目根目录、任意命令或自定义启动参数。
 - `review_project` 仅由主窗口提交一次性审批标识和决定。待处理记录包含执行任务、根目录和操作，写入分别展示原内容与待写内容。取消、应用退出或审批失效后不会执行。实际执行结果见 `kind='project'` 的操作摘要，逐级审阅事件为 `kind='review'`。详见[项目开发](内置Codex助手.md#项目开发)。
 - 当前界面显式提交 `codexMode` 和 `assistantInteraction`，默认值为 `auto_review` 和 `true`。Full Access 要求本次选择项目、共享授权和独立的 `fullAccessConfirmed: true`。其他模式不接受该确认字段。旧客户端全部省略三个字段时保留旧行为，不能提交多目录。缺少部分字段、空值、未知模式和显式 `legacy` 均拒绝。
 - `submit.preapproval` 仅同本次项目共享授权一起接受。新任务限自动审核、允许助手交互且只选择一个目录。限定真实项目内的相对写入路径、预设离线命令 ID 和 1 到 60 分钟的期限。提供时替代直接写入，过期或撤销后逐项人工审批。`revoke_preapproval` 仅撤销指定提交任务树的额外预授权。
