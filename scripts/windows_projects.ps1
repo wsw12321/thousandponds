@@ -32,7 +32,10 @@ if ($Child) {
     $env:PONDS_TEST_FOREIGN = Join-Path $PSScriptRoot 'foreign'
     if (Test-Path $env:PONDS_TEST_PROFILE) { throw 'Profile not empty' }
     $null = New-Item -Type Directory $env:PONDS_TEST_PROJECTS
-    foreach ($base in $env:PONDS_TEST_PROJECTS, $env:PONDS_TEST_PARENT) {
+    $shared = New-Item -Type Directory (Join-Path $env:PONDS_TEST_PROJECTS 'shared')
+    icacls $shared.FullName /grant '*S-1-5-32-545:(OI)(CI)(M)' | Out-Null
+    if ($LASTEXITCODE) { throw 'Failed to create shared fixture' }
+    foreach ($base in $env:PONDS_TEST_PROJECTS, $env:PONDS_TEST_PARENT, $shared.FullName) {
         foreach ($name in 'plain','git-project') {
             $dir = New-Item -Type Directory (Join-Path $base $name)
             $acl = Get-Acl -LiteralPath $dir.FullName
@@ -43,11 +46,18 @@ if ($Child) {
         if ($LASTEXITCODE) { throw 'git init failed' }
         Write-Output 'PASS plain and git owned by standard user, inherited ACL'
     }
-    $shared = New-Item -Type Directory (Join-Path $env:PONDS_TEST_PROJECTS 'shared')
-    icacls $shared.FullName /grant '*S-1-5-32-545:(OI)(CI)(M)' | Out-Null
-    if ($LASTEXITCODE) { throw 'Failed to create shared fixture' }
-    $null = New-Item -Type Directory (Join-Path $shared.FullName 'child')
-    $null = New-Item -Type Junction (Join-Path $env:PONDS_TEST_PROJECTS 'junction') -Target (Join-Path $env:PONDS_TEST_PROJECTS 'plain')
+    $null = New-Item -Type Directory (Join-Path $shared.FullName 'plain\child')
+    $outside = New-Item -Type Directory (Join-Path $shared.FullName 'plain-other')
+    $null = New-Item -Type Junction (Join-Path $shared.FullName 'plain\escape') -Target $outside.FullName
+    foreach ($name in 'plain','git-project','plain/child') {
+        $acl = Get-Acl -LiteralPath (Join-Path $shared.FullName $name)
+        $rules = $acl.GetAccessRules($false, $true, [Security.Principal.SecurityIdentifier])
+        if (!($rules | Where-Object {
+            $_.IdentityReference.Value -eq 'S-1-5-32-545' -and $_.AccessControlType -eq 'Allow' -and
+            ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::WriteData)
+        })) { throw "Fixture lacks inherited Users write access: $name" }
+        Write-Output "PASS inherited Users write access: $name"
+    }
     & "$PSScriptRoot/test.exe" windows_picker_authorization --ignored --exact --nocapture
     exit $LASTEXITCODE
 }

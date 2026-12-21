@@ -9,6 +9,13 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     throw 'Expected the disposable Windows picker test'
 }
 
+$acl = Get-Acl -LiteralPath $Folder
+$inherited = $acl.GetAccessRules($false, $true, [Security.Principal.SecurityIdentifier])
+if (!($inherited | Where-Object {
+    $_.IdentityReference.Value -eq 'S-1-5-32-545' -and $_.AccessControlType -eq 'Allow' -and
+    ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::WriteData)
+})) { throw 'Picker fixture lacks inherited Users write access' }
+
 # The common dialog can expose its controls as ordinary child HWNDs even if
 # the runner has no UI Automation tree. No global keys, focus or clipboard.
 Add-Type -TypeDefinition @'
