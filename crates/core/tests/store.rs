@@ -105,6 +105,36 @@ fn update_channel_is_an_additive_owner_setting_for_existing_v1_databases() {
 }
 
 #[test]
+fn explicit_project_trust_is_local_atomic_and_independent_of_other_preferences() {
+    let (dir, db, _) = fixture();
+    let path = dir.path().join("项目");
+    let second = dir.path().join("second");
+    db.set_codex_source(CodexSource::Local).unwrap();
+    assert!(db.trusted_projects().unwrap().is_empty());
+    assert!(db.trust_projects(&[(&path, "1"), (&second, "")]).is_err());
+    assert!(db.trusted_projects().unwrap().is_empty());
+    db.trust_projects(&[(&path, "1"), (&second, "2")]).unwrap();
+    let reopened = Store::open(dir.path().join("store.db")).unwrap();
+    let entries = reopened.trusted_projects().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].path, path.to_str().unwrap());
+    assert_eq!(entries[0].identity, "1");
+    assert!(json!(entries)[0].get("identity").is_none());
+    assert!(
+        !json!(reopened.snapshot().unwrap())
+            .to_string()
+            .contains("项目")
+    );
+    reopened.trust_projects(&[(&path, "replaced")]).unwrap();
+    assert!(db.revoke_project_trust(&entries[0].id).is_err());
+    db.revoke_project_trust(&entries[1].id).unwrap();
+    let remaining = db.trusted_projects().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].identity, "replaced");
+    assert_eq!(reopened.codex_source().unwrap(), CodexSource::Local);
+}
+
+#[test]
 fn update_check_detects_queued_running_and_waiting_even_after_child_interruption() {
     let (_dir, s, owner) = fixture();
     let target = child(&s, &owner, true);

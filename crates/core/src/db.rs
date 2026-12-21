@@ -134,6 +134,51 @@ fn check_channel(channel: &str) -> Result<()> {
 }
 
 impl Store {
+    pub fn trusted_projects(&self) -> Result<Vec<TrustedProject>> {
+        list(
+            &self.connect()?,
+            "SELECT id,path,identity FROM desktop_project_trust ORDER BY rowid",
+            [],
+            |row| {
+                Ok(TrustedProject {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    identity: row.get(2)?,
+                })
+            },
+        )
+    }
+
+    /// Only the trusted host supplies resolved paths and file identities.
+    /// A multi-folder confirmation is a single atomic decision.
+    pub fn trust_projects(&self, projects: &[(&Path, &str)]) -> Result<()> {
+        self.write(|db| {
+            for (path, identity) in projects {
+                require(path.is_absolute() && !identity.is_empty(), "无效的项目目录")?;
+                db.execute(
+                    "INSERT INTO desktop_project_trust(id,path,identity) VALUES(?1,?2,?3)
+                     ON CONFLICT(path) DO UPDATE SET id=excluded.id,identity=excluded.identity
+                     WHERE identity<>excluded.identity",
+                    (
+                        id(),
+                        path.to_str().ok_or(Error::Invalid("无法表示项目路径"))?,
+                        identity,
+                    ),
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn revoke_project_trust(&self, id: &str) -> Result<()> {
+        self.write(|db| {
+            require(
+                db.execute("DELETE FROM desktop_project_trust WHERE id=?1", [id])? == 1,
+                "目录信任已变更，请刷新后重试。",
+            )
+        })
+    }
+
     pub fn codex_source(&self) -> Result<CodexSource> {
         Ok(self
             .connect()?

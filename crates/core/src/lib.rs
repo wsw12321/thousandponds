@@ -144,6 +144,15 @@ impl Store {
                  source TEXT NOT NULL CHECK(source IN ('bundled','local'))
              ) STRICT;",
         )?;
+        // Local owner config only. Existing selections, tasks and grants do
+        // not imply trust and never populate this table.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS desktop_project_trust (
+                 id TEXT PRIMARY KEY,
+                 path TEXT NOT NULL UNIQUE,
+                 identity TEXT NOT NULL
+             ) STRICT;",
+        )?;
         tx.execute_batch(include_str!("providers.sql"))?;
         // Keep v1 single-child records untouched. For a batch, child_id
         // identifies the first task and this table stores the whole ordered set.

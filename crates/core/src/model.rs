@@ -2,6 +2,15 @@ use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, Value
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// A local owner setting, never included in model context or task history.
+#[derive(Debug, Serialize)]
+pub struct TrustedProject {
+    pub id: String,
+    pub path: String,
+    #[serde(skip)]
+    pub identity: String,
+}
+
 // Keep the database and IPC spellings identical.
 macro_rules! text_enum {
     ($ty:ident { $($variant:ident => $name:literal),+ }) => {
