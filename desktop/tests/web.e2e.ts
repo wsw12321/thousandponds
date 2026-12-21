@@ -141,7 +141,9 @@ function sharedProject(root: string) {
     else {
       // Assert a real, inherited write grant to BUILTIN\Users regardless of OS language.
       execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
-        $rules = (Get-Acl -LiteralPath .).GetAccessRules($false,$true,[Security.Principal.SecurityIdentifier])
+        $ErrorActionPreference = 'Stop'
+        $acl = [IO.Directory]::GetAccessControl([Environment]::CurrentDirectory)
+        $rules = $acl.GetAccessRules($false,$true,[Security.Principal.SecurityIdentifier])
         if (!($rules | Where-Object {
           $_.IdentityReference.Value -eq 'S-1-5-32-545' -and $_.AccessControlType -eq 'Allow' -and
           ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::WriteData)

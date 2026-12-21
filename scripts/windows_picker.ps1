@@ -9,7 +9,8 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     throw 'Expected the disposable Windows picker test'
 }
 
-$acl = Get-Acl -LiteralPath $Folder
+# The runner's parent pwsh module path can shadow Windows PowerShell's Get-Acl.
+$acl = [IO.Directory]::GetAccessControl($Folder)
 $inherited = $acl.GetAccessRules($false, $true, [Security.Principal.SecurityIdentifier])
 if (!($inherited | Where-Object {
     $_.IdentityReference.Value -eq 'S-1-5-32-545' -and $_.AccessControlType -eq 'Allow' -and
