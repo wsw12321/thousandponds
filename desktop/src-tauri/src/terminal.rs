@@ -17,13 +17,13 @@ use std::{
     os::unix::fs::PermissionsExt,
 };
 use tauri::{AppHandle, Manager, Runtime};
-use tauri_plugin_dialog::{DialogExt, FilePath};
-use thousandponds_runtime::interactive;
+use tauri_plugin_dialog::{DialogExt, FilePath, MessageDialogButtons};
+use thousandponds_runtime::{app::Desktop, interactive};
 
 const FLAG: &str = "--native-tui";
 const INVALID: &str = "请重新选择工具和连接方式，并确认本次授权。";
 const FAILED: &str = "无法打开受支持的本机终端，请检查安装及图形环境。";
-const DIRECTORY: &str = "请在本机选择有效的工作目录。";
+const DIRECTORY: &str = "请选择有效的工作目录。";
 static PICKING: Mutex<()> = Mutex::new(());
 
 #[derive(Deserialize)]
@@ -74,27 +74,11 @@ pub(super) fn run_helper(mut args: Vec<OsString>) -> Option<i32> {
 }
 
 fn directory(picked: Option<FilePath>) -> Result<PathBuf, &'static str> {
-    let path = match picked {
-        None => return Err("已取消选择工作目录，未打开终端。"),
-        Some(FilePath::Path(p)) if p.is_absolute() => p,
-        _ => return Err(DIRECTORY),
-    };
-    // Windows checks the drive and every reparse point in the runtime.
-    // Do not even stat a network path, or resolve a junction before that check.
-    #[cfg(unix)]
-    let path = path.canonicalize().map_err(|_| DIRECTORY)?;
-    #[cfg(unix)]
-    if !path.is_dir() {
-        return Err(DIRECTORY);
+    match picked {
+        None => Err("已取消选择工作目录，未打开终端。"),
+        Some(FilePath::Path(p)) if p.is_absolute() => Ok(p),
+        _ => Err(DIRECTORY),
     }
-    #[cfg(windows)]
-    if !local_drive(&path) {
-        return Err(DIRECTORY);
-    }
-    if !path.to_str().is_some_and(|s| !s.contains(char::is_control)) {
-        return Err(DIRECTORY);
-    }
-    Ok(path)
 }
 
 fn pick<R: Runtime>(app: &AppHandle<R>, title: &str) -> Result<Option<FilePath>, String> {
@@ -110,14 +94,14 @@ fn pick<R: Runtime>(app: &AppHandle<R>, title: &str) -> Result<Option<FilePath>,
 
 pub(super) fn pick_project<R: Runtime>(app: &AppHandle<R>) -> Result<Option<Vec<PathBuf>>, String> {
     let _guard = PICKING.try_lock().map_err(|_| "请先完成上一次目录选择。")?;
-    // Preserve each original path so runtime checks can reject links and
-    // junctions. Never silently drop an invalid entry from a selection.
+    // Pass the original paths to the shared resolver, including links and
+    // junctions. Never silently drop an entry from a selection.
     let window = app.get_webview_window("main").ok_or(DIRECTORY)?;
     let picked = app
         .dialog()
         .file()
         .set_parent(&window)
-        .set_title("为本次助手任务选择本机项目目录（可多选）")
+        .set_title("为本次助手任务选择项目目录（可多选）")
         .blocking_pick_folders();
     picked
         .map(|items| {
@@ -132,14 +116,30 @@ pub(super) fn pick_project<R: Runtime>(app: &AppHandle<R>) -> Result<Option<Vec<
         .transpose()
 }
 
-pub(super) fn open<R: Runtime>(app: &AppHandle<R>, request: Value) -> Result<(), String> {
+pub(super) fn open<R: Runtime>(
+    app: &AppHandle<R>,
+    host: &Desktop,
+    request: Value,
+) -> Result<(), String> {
     let (backend, mode) = selection(request)?;
     let _guard = PICKING.try_lock().map_err(|_| "请先完成上一次目录选择。")?;
     // Cover the picker, preflight and launch until the child has actually exited.
     #[cfg(any(windows, target_os = "linux"))]
     let session = super::update_platform::shared()?;
-    let dir = directory(pick(app, "选择本人获准操作的项目目录")?)?;
-    interactive::check(&backend, &mode, &dir)?;
+    let picked = directory(pick(app, "选择项目目录")?)?;
+    let window = app.get_webview_window("main").ok_or(DIRECTORY)?;
+    let (dir, identity) = host.trust_interactive(&picked, |target| {
+        app.dialog()
+            .message(format!(
+                "实际目录\n{}\n\n此目录和子目录将自动受信任。其他人可能修改其中的代码或配置。可在全局设置中撤销信任。原版工具的权限仍需单独确认。",
+                interactive::display_directory(target)
+            ))
+            .parent(&window)
+            .title("信任项目目录？")
+            .buttons(MessageDialogButtons::OkCancelCustom("信任目录".into(), "取消".into()))
+            .blocking_show()
+    })?;
+    interactive::check(&backend, &mode, &dir, &identity)?;
     let exe = env::current_exe().map_err(|_| FAILED)?;
     #[cfg(unix)]
     let mut command = launch(
@@ -152,7 +152,10 @@ pub(super) fn open<R: Runtime>(app: &AppHandle<R>, request: Value) -> Result<(),
     )?;
     #[cfg(windows)]
     let mut command = windows_helper(&exe, &backend, &mode, &dir)?;
-    let mut child = command.spawn().map_err(|_| FAILED)?;
+    let mut child = command
+        .env(interactive::PROJECT_IDENTITY, identity)
+        .spawn()
+        .map_err(|_| FAILED)?;
     // A successful spawn acknowledges the request, not the CLI session.
     std::thread::spawn(move || {
         let _ = child.wait();
@@ -174,7 +177,7 @@ fn local_drive(path: &Path) -> bool {
 #[cfg(windows)]
 fn windows_helper(exe: &Path, backend: &str, mode: &str, dir: &Path) -> Result<Command, String> {
     if !supported(backend, mode)
-        || !local_drive(dir)
+        || !dir.is_absolute()
         || !local_drive(exe)
         || !exe
             .extension()
@@ -490,14 +493,17 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_rejects_unc_and_device_paths_before_filesystem_access() {
-        for bad in [
-            r"\\server\share\secret",
+    fn picker_hands_unc_and_verbatim_paths_to_the_shared_resolver() {
+        for path in [
+            r"\\server\share\project",
             r"\\?\C:\special",
-            r"\\.\pipe\name",
-            "C:\\demo\nfolder",
+            r"\\?\UNC\server\share\project",
+            r"C:\",
         ] {
-            assert_eq!(directory(Some(FilePath::Path(bad.into()))), Err(DIRECTORY));
+            assert_eq!(
+                directory(Some(FilePath::Path(path.into()))).unwrap(),
+                Path::new(path)
+            );
         }
     }
 
@@ -533,17 +539,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unix_native_paths_resolve_links_and_reject_control_characters() {
+    fn picker_preserves_links_and_control_characters_for_the_shared_resolver() {
         let data = tempfile::tempdir().unwrap();
         let newline = data.path().join("demo\nfolder");
         fs::create_dir(&newline).unwrap();
-        assert_eq!(directory(Some(FilePath::Path(newline))), Err(DIRECTORY));
+        assert_eq!(
+            directory(Some(FilePath::Path(newline.clone()))).unwrap(),
+            newline
+        );
         let link = data.path().join("link");
         symlink(data.path(), &link).unwrap();
-        assert_eq!(
-            directory(Some(FilePath::Path(link))).unwrap(),
-            data.path().canonicalize().unwrap()
-        );
+        assert_eq!(directory(Some(FilePath::Path(link.clone()))).unwrap(), link);
     }
 
     #[cfg(unix)]

@@ -5,20 +5,13 @@ use std::{
 };
 
 #[test]
-fn reject_unknown_modes_non_local_paths_and_terminal_control() {
+fn interactive_targets_accept_roots_links_and_shared_directories() {
     assert!(selection("responses", "api").is_err());
     assert!(selection("codex", "exec").is_err());
     assert!(selection("opencode", "login --attach").is_err());
     assert!(selection("claude", "login").is_ok());
-    for bad in [
-        "",
-        ".",
-        "..",
-        "/",
-        "file:///work",
-        "/tmp/no\n",
-        "/tmp/\u{202e}abc",
-    ] {
+    assert!(directory(Path::new("/")).is_ok());
+    for bad in ["", ".", "..", "file:///work"] {
         assert!(directory(Path::new(bad)).is_err());
     }
     let base = tempfile::tempdir().unwrap();
@@ -27,12 +20,33 @@ fn reject_unknown_modes_non_local_paths_and_terminal_control() {
     let (path, identity) = directory(&dir).unwrap();
     let alias = base.path().join("alias");
     symlink(&dir, &alias).unwrap();
-    assert_eq!(directory(&alias).unwrap(), (path, identity));
+    assert_eq!(directory(&alias).unwrap(), (path.clone(), identity.clone()));
+    let launch = Launch {
+        backend: Backend::Codex,
+        mode: Mode::Login,
+        executable: env::current_exe().unwrap(),
+        dir: path.clone(),
+        identity: identity.clone(),
+    };
+    launch.check_target(&path, &identity).unwrap();
+    assert!(launch.check_target(&alias, &identity).is_err());
     fs::rename(&dir, base.path().join("old")).unwrap();
     fs::create_dir(&dir).unwrap();
-    assert_ne!(directory(&dir).unwrap().1, identity);
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
-    assert!(directory(&dir).is_err());
+    let (replacement, new_identity) = directory(&dir).unwrap();
+    assert_eq!(replacement, path);
+    assert!(launch.check_target(&replacement, &new_identity).is_err());
+}
+
+#[test]
+fn display_does_not_interpret_terminal_controls_or_direction_overrides() {
+    let dir = Path::new("/tmp/项目");
+    assert_eq!(display_directory(dir), "/tmp/项目");
+    for control in ['\n', '\x1b', '\u{202e}'] {
+        let escaped = display_directory(&dir.join(format!("demo{control}folder")));
+        assert!(!escaped.contains(control));
+        assert!(escaped.contains("demo") && escaped.contains("folder"));
+    }
 }
 
 fn accounts(home: &Path) -> BTreeMap<&'static str, OsString> {
@@ -84,6 +98,7 @@ fn fixture_binary() {
         assert!(env::var_os("CODEX_HOME").is_none() && env::var_os("CLAUDE_CONFIG_DIR").is_none());
         fs::write(path, "test-session").unwrap();
     }
+    assert!(env::var_os(PROJECT_IDENTITY).is_none());
     assert!(env::vars_os().all(|(_, v)| v != "fake-private" && v != "https://invalid.example"));
     assert!(env::current_dir().unwrap().ends_with("我的项目 ; $() ' --"));
     println!("fixture verified");
@@ -105,6 +120,7 @@ fn switching_modes_never_reuses_a_private_profile_or_changes_the_daily_one() {
             assert_eq!(fs::metadata(p).unwrap().mode() & 0o777, 0o700);
         }
         let mut cmd = Command::new(env::current_exe().unwrap());
+        cmd.env(PROJECT_IDENTITY, "fixture-target");
         cmd.current_dir(&project).args([
             "--exact",
             "interactive::tests::fixture_binary",
